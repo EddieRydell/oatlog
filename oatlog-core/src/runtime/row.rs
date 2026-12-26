@@ -117,13 +117,13 @@ impl<T> RadixSortable<T> {
 }
 
 macro_rules! mk_rowsort {
-    (($($tyvar:ident),*), $inner:tt, $rowty:ident, $key:ident, |$arg_radix_key:ident| $expr_radix_key:expr, |$arg_eq_key:ident| $expr_eq_key:expr) => {
+    (($($tyvar:ident),*), $rowty:ident, $key:ident, |$arg_radix_key:ident| $expr_radix_key:expr, |$arg_eq_key:ident| $expr_eq_key:expr) => {
         #[derive(Copy, Clone)]
         #[repr(transparent)]
-        pub struct $rowty {
-            inner: $inner,
+        pub struct $rowty<T> {
+            inner: T,
         }
-        impl crate::runtime::Radixable<$key> for $rowty {
+        impl<$($tyvar: ReprU32),*> crate::runtime::Radixable<$key> for $rowty<($($tyvar,)*)> {
             type Key = $key;
 
             #[inline(always)]
@@ -132,7 +132,7 @@ macro_rules! mk_rowsort {
                 $expr_radix_key
             }
         }
-        impl PartialOrd for $rowty {
+        impl<$($tyvar: ReprU32),*> PartialOrd for $rowty<($($tyvar,)*)> {
             fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
                 {
                     let $arg_eq_key = self.inner;
@@ -144,7 +144,7 @@ macro_rules! mk_rowsort {
                 })
             }
         }
-        impl PartialEq for $rowty {
+        impl<$($tyvar: ReprU32),*> PartialEq for $rowty<($($tyvar,)*)> {
             fn eq(&self, other: &Self) -> bool {
                 (({
                     let $arg_eq_key = self.inner;
@@ -155,23 +155,18 @@ macro_rules! mk_rowsort {
                 }))
             }
         }
-        impl $rowty {
+        impl $rowty<()> {
             #[allow(unused)]
             pub fn sort<'a, $( $tyvar, )*>(slice: &'a mut [($( $tyvar, )*)])
             where
                 $( $tyvar: ReprU32 + RelationElement, )*
             {
-                use std::alloc::Layout;
-                assert_eq!(Layout::new::<($( $tyvar, )*)>(), Layout::new::<Self>());
-
-                // SAFETY: `Self` is `repr(transparent)` around `Self::Repr`.
+                // SAFETY: `$rowty<T>` is `#[repr(transparent)]` around `T`.
                 let slice = unsafe {
-                    let slice: &'a mut [($( $tyvar, )*)] = slice;
                     let ptr: *mut ($( $tyvar, )*) = slice.as_mut_ptr();
                     let len = slice.len();
-                    let ptr: *mut Self = ptr.cast();
-                    let ret: &'a mut [Self] = std::slice::from_raw_parts_mut(ptr, len);
-                    ret
+                    let ptr: *mut $rowty<($( $tyvar, )*)> = ptr.cast();
+                    std::slice::from_raw_parts_mut(ptr, len)
                 };
                 use voracious_radix_sort::RadixSort as _;
 
@@ -186,19 +181,19 @@ macro_rules! mk_rowsort {
 #[rustfmt::skip]
 pub mod mk_rowsort {
     use super::{RelationElement, ReprU32};
-    mk_rowsort!((A, B), (u32, u32,), RowSort1, u32, |s| s.0, |s| s.0);
+    mk_rowsort!((A, B), RowSort1, u32, |s| s.0.into_u32(), |s| s.0);
 
-    mk_rowsort!((A, B, C), (u32, u32, u32,), RowSort10, u32, |s| s.0, |s| s.0);
-    mk_rowsort!((A, B, C), (u32, u32, u32,), RowSort01, u32, |s| s.1, |s| s.1);
-    mk_rowsort!((A, B, C), (u32, u32, u32,), RowSort11, u64, |s| u64::from(s.1) | (u64::from(s.0) << 32), |s| (s.0, s.1));
+    mk_rowsort!((A, B, C), RowSort10, u32, |s| s.0.into_u32(), |s| s.0);
+    mk_rowsort!((A, B, C), RowSort01, u32, |s| s.1.into_u32(), |s| s.1);
+    mk_rowsort!((A, B, C), RowSort11, u64, |s| u64::from(s.1.into_u32()) | (u64::from(s.0.into_u32()) << 32), |s| (s.0, s.1));
 
-    mk_rowsort!((A, B, C, D), (u32, u32, u32, u32,), RowSort100, u32, |s| s.0, |s| s.0);
-    mk_rowsort!((A, B, C, D), (u32, u32, u32, u32,), RowSort010, u32, |s| s.1, |s| s.1);
-    mk_rowsort!((A, B, C, D), (u32, u32, u32, u32,), RowSort001, u32, |s| s.2, |s| s.2);
-    mk_rowsort!((A, B, C, D), (u32, u32, u32, u32,), RowSort110, u64, |s| u64::from(s.1) | (u64::from(s.0) << 32), |s| (s.0, s.1));
-    mk_rowsort!((A, B, C, D), (u32, u32, u32, u32,), RowSort101, u64, |s| u64::from(s.2) | (u64::from(s.0) << 32), |s| (s.0, s.2));
-    mk_rowsort!((A, B, C, D), (u32, u32, u32, u32,), RowSort011, u64, |s| u64::from(s.2) | (u64::from(s.1) << 32), |s| (s.1, s.2));
-    mk_rowsort!((A, B, C, D), (u32, u32, u32, u32,), RowSort111, u128, |s| u128::from(s.2) | (u128::from(s.1) << 32) | (u128::from(s.0) << 64), |s| (s.0, s.1, s.2));
+    mk_rowsort!((A, B, C, D), RowSort100, u32, |s| s.0.into_u32(), |s| s.0);
+    mk_rowsort!((A, B, C, D), RowSort010, u32, |s| s.1.into_u32(), |s| s.1);
+    mk_rowsort!((A, B, C, D), RowSort001, u32, |s| s.2.into_u32(), |s| s.2);
+    mk_rowsort!((A, B, C, D), RowSort110, u64, |s| u64::from(s.1.into_u32()) | (u64::from(s.0.into_u32()) << 32), |s| (s.0, s.1));
+    mk_rowsort!((A, B, C, D), RowSort101, u64, |s| u64::from(s.2.into_u32()) | (u64::from(s.0.into_u32()) << 32), |s| (s.0, s.2));
+    mk_rowsort!((A, B, C, D), RowSort011, u64, |s| u64::from(s.2.into_u32()) | (u64::from(s.1.into_u32()) << 32), |s| (s.1, s.2));
+    mk_rowsort!((A, B, C, D), RowSort111, u128, |s| u128::from(s.2.into_u32()) | (u128::from(s.1.into_u32()) << 32) | (u128::from(s.0.into_u32()) << 64), |s| (s.0, s.1, s.2));
 }
 
 macro_rules! radix_sortable_raw_row {

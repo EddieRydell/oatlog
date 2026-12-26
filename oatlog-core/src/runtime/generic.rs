@@ -20,9 +20,10 @@ pub trait EclassRepr: RelationElement {
     fn inner(self) -> u32;
 }
 
-/// SAFETY:
-/// * repr(transparent) around a u32.
-pub unsafe trait ReprU32 {}
+/// Types backed by a `u32` ID.
+pub trait ReprU32: RelationElement {
+    fn into_u32(self) -> u32;
+}
 
 // f64 not strictly required
 impl RelationElement for i64 {
@@ -52,13 +53,17 @@ macro_rules! relation_element_wrapper_ty {
     ($($(#[$($tt:tt)*])* $name:ident),*) => {
         $(
 
-            /// # Safety
-            /// * we are wrapping a u32.
             $(#[$($tt)*])*
+            #[allow(unreachable_pub)]
             #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Default, Hash, Debug)]
             #[repr(transparent)]
             pub struct $name(pub u32);
-            unsafe impl ReprU32 for $name {}
+            impl ReprU32 for $name {
+                #[inline(always)]
+                fn into_u32(self) -> u32 {
+                    self.0
+                }
+            }
 
             impl RelationElement for $name {
                 const MIN_ID: Self = Self(0);

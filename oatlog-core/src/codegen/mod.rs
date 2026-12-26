@@ -29,6 +29,28 @@ impl_unzip_iter!(A, B, C, D, E, F, G, H, I, J, K, L);
 
 // TODO: emit identifiers with correct spans.
 
+fn collect_non_fd_relations(
+    tries: &[crate::lir::RuleTrie],
+    relations: &crate::typed_vec::TVec<crate::ids::RelationId, Option<RelationData>>,
+    out: &mut BTreeSet<crate::ids::RelationId>,
+) {
+    use crate::lir::{IndexInfo, Premise, PremiseKind};
+    for trie in tries {
+        if let Premise::Relation {
+            relation,
+            kind: PremiseKind::Join { index, .. } | PremiseKind::SemiJoin { index },
+            ..
+        } = &trie.premise
+            && let Some(rel) = relations[*relation].as_ref()
+            && let RelationKind::Table { index_to_info, .. } = &rel.kind
+            && matches!(index_to_info[*index], IndexInfo::NonFd { .. })
+        {
+            out.insert(*relation);
+        }
+        collect_non_fd_relations(&trie.then, relations, out);
+    }
+}
+
 pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     let (uf_ident, uf_ty, uf_ty_names) = theory
         .types
@@ -66,44 +88,120 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         })
         .collect();
 
-    let delta = {
-        let (delta_functions, delta_fields, delta_field_name) = theory
-            .relations
+    let (named_ruleset_fields, named_ruleset_methods): (Vec<TokenStream>, Vec<TokenStream>) =
+        theory
+            .named_rulesets
             .iter()
-            .filter_map(|rel| {
-                let rel = rel.as_ref()?;
-                let field = ident::delta_row(rel);
-                let relation_ty = ident::rel_ty(rel);
-                    Some(match &rel.kind {
-                        RelationKind::Global { .. } => return None,
-                        RelationKind::Table { .. } => {
-                            let insert_ident = ident::delta_insert_row(rel);
+            .map(|plan| {
+                let last_run_field = ident::ruleset_last_run(plan.name);
+                let step_fn = ident::ruleset_step(plan.name);
+                let apply_fn = ident::ruleset_apply(plan.name);
+                let contents: TokenStream = plan
+                    .rule_tries
+                    .iter()
+                    .map(|trie| {
+                        query::CodegenRuleTrieCtx {
+                            types: &theory.types,
+                            relations: &theory.relations,
+                            variables: &plan.rule_variables,
 
-                            (
-                                quote! {
-                                    pub fn #insert_ident(&mut self, x: <#relation_ty as Relation>::Row) {
-                                        self.#field.push(x);
-                                    }
-                                },
-                                quote! { #field : Vec<<#relation_ty as Relation>::Row>, },
-                                field
-                            )
+                            variables_bound: &mut plan.rule_variables.new_same_size(),
+                            variable_bindings: Vec::new(),
+                            global_variable_types: &theory.global_variable_types,
+                            global_idx: &global_variables_map,
                         }
-                        RelationKind::Primitive {..} => {
-                            // it's not possible to make inserts into primitive functions.
-                            return None;
-                        },
+                        .codegen(trie)
                     })
+                    .collect();
+
+                let mut needed_rels = BTreeSet::new();
+                collect_non_fd_relations(&plan.rule_tries, &theory.relations, &mut needed_rels);
+                let needed_rel_idents: Vec<_> = needed_rels
+                    .into_iter()
+                    .filter_map(|id| theory.relations[id].as_ref())
+                    .map(ident::rel_var)
+                    .collect();
+
+                let field = quote! { #last_run_field: TimeStamp, };
+                let methods = quote! {
+                    #[allow(unreachable_pub)]
+                    pub fn #step_fn(&mut self) -> bool {
+                        let since = self.#last_run_field;
+                        self.#last_run_field = self.latest_timestamp;
+                        #(self.#needed_rel_idents.deferred_update();)*
+                        self.#apply_fn(since);
+                        self.canonicalize()
+                    }
+                    #[allow(unreachable_pub, unused_variables, clippy::unwrap_used, clippy::panic)]
+                    #[inline(never)]
+                    pub fn #apply_fn(&mut self, since: TimeStamp) {
+                        #contents
+                    }
+                };
+                (field, methods)
             })
-            .collect_vecs();
+            .unzip();
+
+    let delta = {
+        let mut delta_functions = Vec::new();
+        let mut delta_fields = Vec::new();
+        let mut delta_field_name = Vec::new();
+
+        for rel in &theory.relations {
+            let Some(rel) = rel.as_ref() else { continue };
+            match &rel.kind {
+                RelationKind::Global { .. } | RelationKind::Primitive { .. } => {}
+                RelationKind::Table {
+                    index_to_info,
+                    can_subsume,
+                } => {
+                    let field = ident::delta_row(rel);
+                    let relation_ty = ident::rel_ty(rel);
+                    let insert_ident = ident::delta_insert_row(rel);
+                    delta_functions.push(quote! {
+                        pub fn #insert_ident(&mut self, x: <#relation_ty as Relation>::Row) {
+                            self.#field.push(x);
+                        }
+                    });
+                    delta_fields.push(quote! { #field : Vec<<#relation_ty as Relation>::Row>, });
+                    delta_field_name.push(field);
+
+                    if *can_subsume {
+                        let key_ty = index_to_info
+                            .iter()
+                            .find_map(|info| match info {
+                                IndexInfo::Fd { key_columns, .. } => Some(
+                                    key_columns
+                                        .iter()
+                                        .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
+                                        .collect_vec(),
+                                ),
+                                IndexInfo::NonFd { .. } => None,
+                            })
+                            .expect("subsumable table must have an FD index");
+                        let s_field = ident::delta_subsume_field(rel);
+                        let s_fn = ident::delta_subsume_row(rel);
+                        delta_functions.push(quote! {
+                            pub fn #s_fn(&mut self, x: (#(#key_ty,)*)) {
+                                self.#s_field.push(x);
+                            }
+                        });
+                        delta_fields.push(quote! { #s_field : Vec<(#(#key_ty,)*)>, });
+                        delta_field_name.push(s_field);
+                    }
+                }
+            }
+        }
 
         let theory_delta_ty = ident::theory_delta_ty(theory);
 
         quote! {
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct #theory_delta_ty {
                 #(#delta_fields)*
             }
+            #[allow(unreachable_pub)]
             impl #theory_delta_ty {
                 fn new() -> Self { Self::default() }
                 fn has_new_inserts(&self) -> bool {
@@ -131,6 +229,20 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             })
             .collect_vecs();
 
+        let (subsumable_rel_ident, subsumable_delta_field) = theory
+            .relations
+            .iter()
+            .filter_map(|rel| {
+                let rel = rel.as_ref()?;
+                match &rel.kind {
+                    RelationKind::Table {
+                        can_subsume: true, ..
+                    } => Some((ident::rel_var(rel), ident::delta_subsume_field(rel))),
+                    _ => None,
+                }
+            })
+            .collect_vecs();
+
         let types_used_in_global_variables = theory
             .global_variable_types
             .iter()
@@ -153,13 +265,13 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         quote! {
             #[allow(unused_mut)]
             #[inline(never)]
-            #[inline(never)]
-            pub fn canonicalize(&mut self) {
+            pub fn canonicalize(&mut self) -> bool {
+                let has_pending_globals = false #(|| self.#global_type.has_pending())*;
+                if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                    return false;
+                }
                 self.latest_timestamp.0 += 1;
                 #(self.#relation_ident.clear_new();)*
-                if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                    return;
-                }
 
                 // initial
                 #(self.#relation_ident.update_begin(&mut self.delta.#delta_row, &mut self.uf, self.latest_timestamp);)*
@@ -173,14 +285,20 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     }
                 }
 
+                // apply pending subsumes before finalizing new/all
+                #(self.#subsumable_rel_ident.apply_subsumes(&mut self.delta.#subsumable_delta_field, &mut self.uf);)*
+
                 // finalize
                 #(self.#relation_ident.update_finalize(&mut self.delta.#delta_row, &mut self.uf, self.latest_timestamp);)*
 
                 #(
                     self.#global_type_symbolic.update(&mut self.uf.#global_type_symbolic_uf);
                 )*
-                #( self.#global_type.update_finalize(); )*
+                let mut changed = self.uf.num_uprooted() > 0;
+                #( changed |= self.#global_type.update_finalize(self.latest_timestamp); )*
+                #( changed |= self.#relation_ident.has_new(); )*
                 self.uf.reset_num_uprooted();
+                changed
             }
             fn deferred_update(&mut self) {
                 #(self.#relation_ident.deferred_update();)*
@@ -217,8 +335,9 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
 
         #extract_impl
 
+        #[allow(unreachable_pub, unnameable_types)]
         #[derive(Debug, Default)]
-        struct Unification {
+        pub struct Unification {
             #(pub #uf_ident: UnionFind<#uf_ty>,)*
         }
         impl Unification {
@@ -232,29 +351,37 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             }
         }
 
+        #[allow(unreachable_pub, unnameable_types)]
         #[derive(Debug, Default)]
         pub struct #theory_ty {
             pub latest_timestamp: TimeStamp,
+            last_run: TimeStamp,
+            #(#named_ruleset_fields)*
             pub delta: #theory_delta_ty,
             pub uf: Unification,
             #(#global_variable_fields)*
             #(pub #stored_relations: #stored_relation_types,)*
         }
+        #[allow(unreachable_pub)]
         impl #theory_ty {
-            #[allow(clippy::let_and_return)]
+            #[allow(clippy::let_and_return, clippy::unwrap_used)]
             #[allow(unused_mut)]
             pub fn new() -> Self {
                 let mut theory = Self::default();
                 #(#theory_initial)*
                 theory
             }
-            pub fn step(&mut self) {
+            pub fn step(&mut self) -> bool {
+                let since = self.last_run;
+                self.last_run = self.latest_timestamp;
                 self.deferred_update();
-                self.apply_rules();
-                self.canonicalize();
+                self.apply_rules(since);
+                self.canonicalize()
             }
+            #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
             #[inline(never)]
-            pub fn apply_rules(&mut self) { #rule_contents }
+            pub fn apply_rules(&mut self, since: TimeStamp) { #rule_contents }
+            #(#named_ruleset_methods)*
             pub fn get_total_relation_entry_count(&self) -> usize {
                 self.get_relation_entry_count().values().sum()
             }
@@ -335,7 +462,7 @@ fn codegen_extract(theory: &Theory) -> TokenStream {
             continue;
         };
 
-        let RelationKind::Table { index_to_info } = &rel.kind else {
+        let RelationKind::Table { index_to_info, .. } = &rel.kind else {
             continue;
         };
 
@@ -474,13 +601,13 @@ fn codegen_extract(theory: &Theory) -> TokenStream {
     }
 
     quote! {
-        #[allow(clippy::empty_enum_variants_with_brackets)]
+        #[allow(unreachable_pub, unnameable_types, clippy::empty_enum_variants_with_brackets)]
         #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
         pub enum Enode {
             #enode_ty
         }
 
-        #[allow(clippy::empty_enum_variants_with_brackets)]
+        #[allow(unreachable_pub, unnameable_types, clippy::empty_enum_variants_with_brackets)]
         #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
         pub enum Eclass {
             #eclass_ty
@@ -488,7 +615,7 @@ fn codegen_extract(theory: &Theory) -> TokenStream {
 
         #eclass_into
 
-        #[allow(clippy::empty_enum_variants_with_brackets)]
+        #[allow(unreachable_pub, unnameable_types, clippy::empty_enum_variants_with_brackets)]
         #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
         pub enum ExtractExpr {
             #extract_expr_ty
@@ -545,7 +672,7 @@ fn codegen_globals_and_initial(
                     .expect("only LIR relations (the `Some` case) can be used in `Compute`");
                 match &relation_.kind {
                     RelationKind::Global { .. } => panic!(),
-                    RelationKind::Table { index_to_info: _ } => {
+                    RelationKind::Table { .. } => {
                         // TODO: this just assumes that the last type in the relation is the output and also an eqsort.
 
                         let (row, compute_row) = args
@@ -601,7 +728,32 @@ fn codegen_globals_and_initial(
                     RelationKind::Primitive {
                         codegen: _,
                         out_col: _,
-                    } => todo!("primitive compute global"),
+                    } => {
+                        let (row, compute_row): (Vec<_>, Vec<_>) = args
+                            .iter()
+                            .enumerate()
+                            .map(|(i, arg)| {
+                                let idx = assigned_indices[*arg];
+                                let ty = theory.global_variable_types[*arg];
+                                let ty_ = &theory.types[ty];
+                                let field = ident::type_global(ty_);
+                                let tmp = format_ident!("tmp_{i}");
+                                (
+                                    tmp.clone(),
+                                    quote! {
+                                        let #tmp = theory.#field.get(#idx);
+                                    },
+                                )
+                            })
+                            .collect_vecs();
+                        let rel = ident::rel_get(relation_);
+                        quote! {
+                            {
+                                #(#compute_row)*
+                                #rel(#(#row,)*).next().unwrap().0
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -626,12 +778,16 @@ fn codegen_globals_and_initial(
         .initial
         .iter()
         .map(|initial| match initial {
-            Initial::Run { steps } => {
+            Initial::Run { ruleset, steps } => {
                 let steps = steps.get();
                 let canonicalize = canonicalization(&mut uncanonicalized_globals);
+                let step_fn = match ruleset {
+                    None => format_ident!("step"),
+                    Some(name) => ident::ruleset_step(name),
+                };
                 quote! {
                     #canonicalize
-                    for _ in 0..#steps { theory.step(); }
+                    for _ in 0..#steps { theory.#step_fn(); }
                 }
             }
             Initial::ComputeGlobal { global_id, compute } => {
@@ -686,9 +842,10 @@ fn codegen_relation(rel: &RelationData, theory: &Theory) -> TokenStream {
             // will codegen into a single big struct.
             quote! {}
         }
-        RelationKind::Table { index_to_info } => {
-            table_relation::codegen_table_relation(rel, theory, index_to_info)
-        }
+        RelationKind::Table {
+            index_to_info,
+            can_subsume,
+        } => table_relation::codegen_table_relation(rel, theory, index_to_info, *can_subsume),
         RelationKind::Primitive {
             codegen,
             out_col: _,
@@ -847,5 +1004,27 @@ mod ident {
     pub(crate) fn delta_insert_row(rel: &RelationData) -> Ident {
         let x = rel.name.to_snake_case();
         format_ident!("insert_{x}")
+    }
+    /// `subsume_add_`
+    pub(crate) fn delta_subsume_field(rel: &RelationData) -> Ident {
+        let x = rel.name.to_snake_case();
+        format_ident!("subsume_{x}_")
+    }
+    /// `subsume_add`
+    pub(crate) fn delta_subsume_row(rel: &RelationData) -> Ident {
+        let x = rel.name.to_snake_case();
+        format_ident!("subsume_{x}")
+    }
+    /// `last_run_simplify`
+    pub(crate) fn ruleset_last_run(name: &str) -> Ident {
+        format_ident!("last_run_{}", name.to_snake_case())
+    }
+    /// `step_simplify`
+    pub(crate) fn ruleset_step(name: &str) -> Ident {
+        format_ident!("step_{}", name.to_snake_case())
+    }
+    /// `apply_simplify`
+    pub(crate) fn ruleset_apply(name: &str) -> Ident {
+        format_ident!("apply_{}", name.to_snake_case())
     }
 }

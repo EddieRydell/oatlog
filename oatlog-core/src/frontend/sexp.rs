@@ -81,7 +81,7 @@ impl SexpSpan {
                     s = &s[(end_idx + 2)..];
                     continue;
                 }
-                " " | "\t" | "\n" => {
+                " " | "\t" | "\n" | "\r" => {
                     s = &s[1..];
                     continue;
                 }
@@ -96,7 +96,7 @@ impl SexpSpan {
                 _ => {}
             }
 
-            if let Some(end_idx) = s.find([' ', '\t', '\n', '(', ')', ';', '"']) {
+            if let Some(end_idx) = s.find([' ', '\t', '\n', '\r', '(', ')', ';', '"']) {
                 tokens.push(&s[0..end_idx]);
                 s = &s[end_idx..];
                 continue;
@@ -162,10 +162,14 @@ impl SexpSpan {
         macro_rules! end_token {
             () => {
                 if let Some((_, span, text)) = take(&mut partial) {
-                    let text = text.leak();
+                    let x = match text.as_str() {
+                        "true" => Sexp::Literal(Spanned::new(Literal::Bool(true), Some(span))),
+                        "false" => Sexp::Literal(Spanned::new(Literal::Bool(false), Some(span))),
+                        _ => Sexp::Atom(Spanned::new(text.leak(), Some(span))),
+                    };
                     v.push(SexpSpan {
                         span: Some(span),
-                        x: Sexp::Atom(Spanned::new(text, Some(span))),
+                        x,
                     });
                 }
             };

@@ -340,7 +340,7 @@ fn format_tokens(tokens: &proc_macro2::TokenStream) -> String {
 
     assert!(stderr.is_empty(), "{}", String::from_utf8(stderr).unwrap());
     assert_eq!(status.code(), Some(0));
-    String::from_utf8(stdout).unwrap()
+    String::from_utf8(stdout).unwrap().replace("\r\n", "\n")
 }
 
 trait MultiMapCollect<K, V> {

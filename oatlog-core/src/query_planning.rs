@@ -1,7 +1,7 @@
 //! All query plan *choices* occur here.
 use crate::{
     hir::{self, RelationTy},
-    ids::{ColumnId, ImplicitRuleId, IndexId, RelationId, VariableId},
+    ids::{ColumnId, ImplicitRuleId, IndexId, RelationId},
     index_selection, lir, tir,
     typed_set::TSet,
     typed_vec::{TVec, tvec},
@@ -16,24 +16,60 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
     let mut table_uses: TVec<RelationId, TSet<IndexId, BTreeSet<ColumnId>>> =
         tvec![TSet::new(); non_new_relations];
 
-    let mut lir_variables: TVec<VariableId, lir::VariableData>;
+    let default_rules: Vec<_> = theory
+        .symbolic_rules
+        .iter()
+        .filter(|r| r.meta.ruleset.is_none())
+        .cloned()
+        .collect();
 
-    let mut tries: Vec<lir::RuleTrie>;
-
-    let tir = {
-        let (mut variables, trie) =
-            tir::schedule_rules(theory.symbolic_rules.clone(), &theory.relations);
-
+    let (tir, mut lir_variables, mut tries) = if default_rules.is_empty() {
+        (tir::Trie::default(), TVec::new(), Vec::new())
+    } else {
+        let (mut variables, trie) = tir::schedule_rules(default_rules, &theory.relations);
         let (lir_tries, variables) =
             tir::lowering(&trie, &mut variables, &theory.relations, &mut table_uses);
-
-        lir_variables = variables;
-        tries = lir_tries;
-        trie
+        (trie, variables, lir_tries)
     };
+
+    let mut named_rulesets: Vec<lir::RulesetPlan> = theory
+        .rulesets
+        .iter()
+        .map(|&name| {
+            let rules: Vec<_> = theory
+                .symbolic_rules
+                .iter()
+                .filter(|r| r.meta.ruleset == Some(name))
+                .cloned()
+                .collect();
+            if rules.is_empty() {
+                lir::RulesetPlan {
+                    name,
+                    rule_variables: TVec::new(),
+                    rule_tries: Vec::new(),
+                }
+            } else {
+                let (mut variables, trie) = tir::schedule_rules(rules, &theory.relations);
+                let (rule_tries, rule_variables) =
+                    tir::lowering(&trie, &mut variables, &theory.relations, &mut table_uses);
+                lir::RulesetPlan {
+                    name,
+                    rule_variables,
+                    rule_tries,
+                }
+            }
+        })
+        .collect();
 
     let mut table_index_remap: TVec<RelationId, TVec<IndexId, IndexId>> =
         table_uses.new_same_size();
+
+    let mut table_can_subsume: TVec<RelationId, bool> = tvec![false; non_new_relations];
+    for rule in &theory.symbolic_rules {
+        for &(rel, _) in &rule.subsume {
+            table_can_subsume[rel] = true;
+        }
+    }
 
     // compute indexes for relations.
     let mut lir_relations: TVec<RelationId, Option<lir::RelationData>> = TVec::new();
@@ -86,8 +122,12 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                     relation.implicit_rules.inner(),
                 );
 
-                let lir_relation =
-                    lir::RelationData::new_table(relation.name, relation.columns.clone(), indexes);
+                let lir_relation = lir::RelationData::new_table(
+                    relation.name,
+                    relation.columns.clone(),
+                    indexes,
+                    table_can_subsume[relation_id],
+                );
                 lir_relations.push_expected(relation_id, Some(lir_relation));
 
                 table_index_remap[relation_id] = uses
@@ -124,6 +164,9 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
         }
     }
     fixup_trie_index_ids(&mut tries, &table_index_remap);
+    for plan in &mut named_rulesets {
+        fixup_trie_index_ids(&mut plan.rule_tries, &table_index_remap);
+    }
 
     let types = theory
         .types
@@ -137,6 +180,9 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
         .collect();
 
     remove_variable_collisions(lir_variables.inner_mut().as_mut_slice());
+    for plan in &mut named_rulesets {
+        remove_variable_collisions(plan.rule_variables.inner_mut().as_mut_slice());
+    }
 
     let lir_theory = lir::Theory {
         name: theory.name,
@@ -145,6 +191,7 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
         global_variable_types: theory.global_types.clone(),
         rule_variables: lir_variables,
         rule_tries: tries,
+        named_rulesets,
         initial: theory.initial.clone(),
     };
 

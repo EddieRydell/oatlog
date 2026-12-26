@@ -28,6 +28,7 @@ pub(crate) struct Theory {
     pub(crate) types: TVec<TypeId, Type>,
 
     pub(crate) symbolic_rules: Vec<SymbolicRule>,
+    pub(crate) rulesets: Vec<&'static str>,
 
     pub(crate) relations: TVec<RelationId, Relation>,
 
@@ -411,6 +412,7 @@ pub(crate) enum RelationTy {
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
 pub(crate) struct RuleMeta {
     pub(crate) name: Option<&'static str>,
+    pub(crate) ruleset: Option<&'static str>,
     // Source text for this rule, for debug information.
     pub(crate) src: &'static str,
 }
@@ -576,6 +578,8 @@ pub(crate) struct SymbolicRule {
     pub(crate) atoms: BTreeSet<Atom>,
     /// Unifications to apply in actions.
     pub(crate) unify: UF<VariableId>,
+    /// Constructor/function keys to subsume in actions.
+    pub(crate) subsume: BTreeSet<(RelationId, TVec<ColumnId, VariableId>)>,
     pub(crate) variables: TVec<VariableId, VariableMeta>,
 }
 impl SymbolicRule {
@@ -720,7 +724,15 @@ impl SymbolicRule {
                     .collect();
                 let y: BTreeSet<(VariableId, VariableId)> =
                     other.unify.iter_edges_fully_connected().collect();
-                x == y
+                if x != y {
+                    return false;
+                }
+                let sx: BTreeSet<(RelationId, TVec<ColumnId, VariableId>)> = self
+                    .subsume
+                    .iter()
+                    .map(|(rel, cols)| (*rel, cols.map(|&v| final_map[v].unwrap())))
+                    .collect();
+                sx == other.subsume
             },
         );
 
@@ -844,9 +856,29 @@ impl SymbolicRule {
     }
 
     /// Replace (ALL * ALL * ALL) with (NEW * ALL * ALL) + (OLD * NEW * ALL) + (OLD * OLD * NEW)
-    fn into_semi_naive(self, relations: &TVec<RelationId, Relation>) -> impl Iterator<Item = Self> {
-        let newable =
-            |atom: &Atom| atom.is_premise == Premise && relations[atom.relation].has_new();
+    fn into_semi_naive(
+        self,
+        relations: &TVec<RelationId, Relation>,
+        types: &TVec<TypeId, Type>,
+    ) -> impl Iterator<Item = Self> {
+        let is_prim_global = |atom: &Atom| -> bool {
+            if let RelationTy::Global { .. } = relations[atom.relation].kind {
+                let col_ty = relations[atom.relation].columns[ColumnId(0)];
+                matches!(types[col_ty].kind, TypeKind::Primitive { .. })
+            } else {
+                false
+            }
+        };
+        let has_non_prim_global = self.atoms.iter().any(|atom| {
+            atom.is_premise == Premise
+                && relations[atom.relation].has_new()
+                && !is_prim_global(atom)
+        });
+        let newable = |atom: &Atom| {
+            atom.is_premise == Premise
+                && relations[atom.relation].has_new()
+                && (!has_non_prim_global || !is_prim_global(atom))
+        };
 
         let rules: Vec<_> = self
             .atoms
@@ -1193,6 +1225,11 @@ impl SymbolicRule {
             let used_variables: BTreeSet<VariableId> = working_atoms
                 .iter()
                 .flat_map(|(_, inner)| inner.keys().flatten().copied())
+                .chain(
+                    self.subsume
+                        .iter()
+                        .flat_map(|(_, cols)| cols.iter().map(|&v| to_merge.find(v))),
+                )
                 .collect();
             let mut n: usize = 0;
             let old_to_new: BTreeMap<VariableId, VariableId> = to_merge
@@ -1206,6 +1243,12 @@ impl SymbolicRule {
                 .collect();
             (n, old_to_new)
         };
+
+        let subsume: BTreeSet<(RelationId, TVec<ColumnId, VariableId>)> = self
+            .subsume
+            .into_iter()
+            .map(|(relation, cols)| (relation, cols.map(|&v| old_to_new[&to_merge.find(v)])))
+            .collect();
 
         Self {
             meta: self.meta.clone(),
@@ -1236,6 +1279,7 @@ impl SymbolicRule {
                         Some((*old_to_new.get(&a)?, *old_to_new.get(&b)?))
                     }),
             ),
+            subsume,
             variables: TVec::from_iter_unordered(
                 to_merge
                     .iter_roots()
@@ -1291,6 +1335,7 @@ impl VariableMeta {
 pub(crate) struct RuleArgs {
     /// Name of rule
     pub(crate) name: Option<&'static str>,
+    pub(crate) ruleset: Option<&'static str>,
     pub(crate) src: &'static str,
     /// Set of variables with their types and names
     pub(crate) variables: TVec<VariableId, (TypeId, &'static str)>,
@@ -1302,6 +1347,8 @@ pub(crate) struct RuleArgs {
     pub(crate) action: Vec<(RelationId, Vec<VariableId>, bool)>,
     /// To be unified when action is triggered.
     pub(crate) action_unify: Vec<(VariableId, VariableId)>,
+    /// Key columns to subsume when action is triggered.
+    pub(crate) action_subsume: Vec<(RelationId, Vec<VariableId>)>,
 }
 impl RuleArgs {
     pub(crate) fn build(self) -> SymbolicRule {
@@ -1311,6 +1358,7 @@ impl RuleArgs {
 
         let meta = RuleMeta {
             name: self.name,
+            ruleset: self.ruleset,
             src: self.src,
         };
 
@@ -1355,6 +1403,17 @@ impl RuleArgs {
                 .map(|(a, b)| (to_merge.find(a), to_merge.find(b))),
         );
 
+        let subsume = self
+            .action_subsume
+            .into_iter()
+            .map(|(relation, args)| {
+                (
+                    relation,
+                    args.into_iter().map(|v| to_merge.find(v)).collect(),
+                )
+            })
+            .collect();
+
         let variables = to_merge
             .iter_all()
             .map(|(_, _, meta)| meta)
@@ -1365,6 +1424,7 @@ impl RuleArgs {
             meta,
             atoms,
             unify,
+            subsume,
             variables,
         }
     }
@@ -1378,7 +1438,7 @@ impl Theory {
             .map(|rule| rule.optimize(&self.relations))
             .collect();
 
-        if config.egglog_compat.allow_column_invariant_permutations() {
+        if config.egglog_compat.allow_column_invariant_permutations() && self.rulesets.is_empty() {
             // Currently, insert_* functions do not insert all permutations, so we need to avoid turning
             // (rewrite (Add a b) (Add b a)) into a no-op, since that still does important work.
             //
@@ -1419,7 +1479,7 @@ impl Theory {
     pub(crate) fn transform_into_seminaive(mut self) -> Self {
         self.symbolic_rules = mem::take(&mut self.symbolic_rules)
             .into_iter()
-            .flat_map(|rule| rule.into_semi_naive(&self.relations))
+            .flat_map(|rule| rule.into_semi_naive(&self.relations, &self.types))
             .map(|rule| {
                 rule.optimize(&self.relations)
                     .duplicate_actions_with_invariant_permutations(&self.relations)
@@ -1431,10 +1491,18 @@ impl Theory {
         let mut types_to_keep: TVec<TypeId, bool> = self.types.new_same_size();
         let mut relations_to_keep: TVec<RelationId, bool> = self.relations.new_same_size();
 
+        for (rel, relation) in self.relations.iter_enumerate() {
+            if matches!(relation.kind, RelationTy::Table) {
+                relations_to_keep[rel] = true;
+            }
+        }
         for rule in &self.symbolic_rules {
             rule.atoms
                 .iter()
                 .for_each(|Atom { relation, .. }| relations_to_keep[relation] = true);
+            rule.subsume
+                .iter()
+                .for_each(|(relation, _)| relations_to_keep[relation] = true);
             rule.variables
                 .iter()
                 .for_each(|VariableMeta { ty, .. }| types_to_keep[ty] = true);
@@ -1491,6 +1559,10 @@ impl Theory {
                     atom.relation = remap_relations[atom.relation].unwrap();
                     atom
                 })
+                .collect();
+            rule.subsume = mem::take(&mut rule.subsume)
+                .into_iter()
+                .map(|(relation, cols)| (remap_relations[relation].unwrap(), cols))
                 .collect();
             for variable in &mut rule.variables {
                 variable.ty = remap_types[variable.ty].unwrap();
@@ -1583,6 +1655,7 @@ mod debug_print {
                     name,
                     types,
                     symbolic_rules,
+                    rulesets,
                     relations,
                     global_types,
                     global_to_relation,
@@ -1625,6 +1698,7 @@ mod debug_print {
                     .map(|(id, x)| (id, DbgStr([format!("{:?}", FmtCtx(*this, x))])))
                     .collect::<BTreeMap<_, _>>(),
             );
+            let _: &Vec<&'static str> = rulesets;
             let _: &TVec<GlobalId, TypeId> = global_types;
             let _: &TVec<GlobalId, RelationId> = global_to_relation;
             let _: &crate::runtime::StringIntern = interner;
@@ -1642,6 +1716,7 @@ mod debug_print {
                     meta,
                     atoms,
                     unify,
+                    subsume,
                     variables,
                 },
             ) = self;
@@ -1675,6 +1750,7 @@ mod debug_print {
                     .collect::<Vec<_>>(),
             );
 
+            let _: &BTreeSet<(RelationId, TVec<ColumnId, VariableId>)> = subsume;
             dbg.finish()
         }
     }

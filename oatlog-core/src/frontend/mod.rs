@@ -432,6 +432,7 @@ impl Parser {
             .collect();
         hir::Theory {
             symbolic_rules: self.symbolic_rules.clone(),
+            rulesets: self.rulesets.keys().map(|k| **k).collect(),
             relations: self.hir_relations.clone(),
             name: None,
             types,
@@ -487,6 +488,9 @@ impl Parser {
                     return err!("collections are not supported yet: {primitive:?}");
                 }
                 let _: TypeId = self.add_sort(name, None, None)?;
+            }
+            egglog_ast::Statement::ExternSort { name, type_path } => {
+                let _: TypeId = self.add_sort(name, None, Some(*type_path))?;
             }
             egglog_ast::Statement::Datatype { name, variants } => {
                 let output = self.add_sort(name, None, None)?;
@@ -557,10 +561,6 @@ impl Parser {
                 rewrite,
                 subsume,
             } => {
-                if subsume {
-                    return err!("subsume not implemented");
-                }
-
                 let egglog_ast::Rewrite {
                     lhs,
                     rhs,
@@ -573,13 +573,26 @@ impl Parser {
                     egglog_ast::Fact::Eq(lhs.clone(), spanned!(Expr::Var(internal))),
                     lhs.span,
                 ));
-                let actions = vec![Spanned::new(
+                let mut actions = vec![Spanned::new(
                     egglog_ast::Action::Union {
                         lhs: spanned!(Expr::Var(internal)),
                         rhs: rhs.clone(),
                     },
                     rhs.span,
                 )];
+                if subsume {
+                    let Expr::Call(table, args) = &lhs.x else {
+                        return err!("cannot subsume non-constructor lhs");
+                    };
+                    actions.push(Spanned::new(
+                        egglog_ast::Action::Change {
+                            table: *table,
+                            args: args.clone(),
+                            change: egglog_ast::Change::Subsume,
+                        },
+                        lhs.span,
+                    ));
+                }
                 compile_rule::add_rule(self, None, ruleset, facts, actions, span!())?;
             }
             egglog_ast::Statement::BiRewrite { ruleset, rewrite } => {
@@ -631,11 +644,17 @@ impl Parser {
             egglog_ast::Statement::RunSchedule(schedule) => match schedule.x {
                 egglog_ast::Schedule::Repeat(repeat, inner) => match *inner {
                     egglog_ast::Schedule::Run(egglog_ast::RunConfig {
-                        ruleset: None,
+                        ruleset,
                         until: None,
                     }) => {
+                        if let Some(rs) = ruleset {
+                            if !self.rulesets.contains_key(&rs) {
+                                return err!("unknown ruleset");
+                            }
+                        }
                         if let Some(repeat) = NonZeroU64::new(repeat) {
-                            self.initial.push(lir::Initial::run(repeat));
+                            self.initial
+                                .push(lir::Initial::run(ruleset.map(|x| *x), repeat));
                         }
                     }
                     _ => return unimplemented_msg,
@@ -722,6 +741,41 @@ impl Parser {
                 primitive,
             },
         );
+        // Auto-register `!=` for every sort except `()` and `i64` (which defines `!=` in runtime primitives).
+        if *name != BUILTIN_UNIT && *name != BUILTIN_I64 && collection.is_none() {
+            let rust_ty: proc_macro2::TokenStream = match primitive {
+                Some(path) => path.parse().unwrap(),
+                None => {
+                    use heck::ToPascalCase as _;
+                    let ident = quote::format_ident!("{}", name.to_pascal_case());
+                    quote::quote!(#ident)
+                }
+            };
+            let fn_ident = {
+                use heck::ToSnakeCase as _;
+                quote::format_ident!("oatlog_ne_{}", name.to_snake_case())
+            };
+            let item_fn: syn::ItemFn = syn::parse2(quote::quote! {
+                fn #fn_ident(a: #rust_ty, b: #rust_ty) -> impl Iterator<Item = ()> {
+                    (a != b).then_some(()).into_iter()
+                }
+            })
+            .unwrap();
+            let ne_prim = primitive::PrimFunc {
+                name: Spanned::new("!=", None),
+                columns: [type_id, type_id].into_iter().collect(),
+                indexes: [primitive::PrimIndex {
+                    out: std::collections::BTreeSet::new(),
+                    index_to_main: [ColumnId(0), ColumnId(1)].into_iter().collect(),
+                    fd: true,
+                    syn: item_fn,
+                    ident: fn_ident.to_string(),
+                }]
+                .into_iter()
+                .collect(),
+            };
+            self.add_function(FunctionKind::Primitive(ne_prim))?;
+        }
         // TODO: should collection types have a forall?
         if collection.is_none() && primitive.is_none() {
             let relation_id = self
@@ -1220,7 +1274,7 @@ impl Parser {
     }
     pub(crate) fn parse_primitives(&mut self, prim_funcs: TokenStream) -> MResult<()> {
         let primitive_functions =
-            primitive::parse_prim_funcs(prim_funcs, |s| self.type_ids.lookup(s).unwrap());
+            primitive::parse_prim_funcs(prim_funcs, |s| self.type_ids.lookup(s))?;
 
         for primitive_function in primitive_functions {
             self.add_function(FunctionKind::Primitive(primitive_function))?;
@@ -1343,6 +1397,11 @@ mod compile_rule {
                             vec![relation_id],
                             vec![],
                         ))
+                    } else if **s == "_" {
+                        let _: VariableId = self.type_uf.0.push(None);
+                        let _: VariableId = self.spans.push(span);
+                        let _: VariableId = self.labels.push("");
+                        self.flattened.push(FlatExpr::Var)
                     } else {
                         *self.symbols.entry(*s).or_insert_with(|| {
                             let _: VariableId = self.type_uf.0.push(None);
@@ -1409,7 +1468,12 @@ mod compile_rule {
         actions: Vec<span::Spanned<egglog_ast::Action>>,
         span: Option<QSpan>,
     ) -> MResult<()> {
-        let _: Option<Spanned<&str>> = ruleset;
+        if let Some(rs) = ruleset {
+            if !parser.rulesets.contains_key(&rs) {
+                let name = *rs;
+                return Err(bare_!(rs.span, "unknown ruleset `{name}`"));
+            }
+        }
 
         let mut flat = Flatten {
             flattened: TVec::new(),
@@ -1437,6 +1501,7 @@ mod compile_rule {
         let n_fact = flat.flattened.len();
         let mut action_union = vec![];
         let mut promote_insert = BTreeSet::new();
+        let mut subsume_actions = BTreeSet::new();
         for action in actions {
             register_span!(action.span);
             match action.x {
@@ -1466,7 +1531,18 @@ mod compile_rule {
                 egglog_ast::Action::Expr(expr) => {
                     let _: VariableId = flat.flatten(&expr);
                 }
-                egglog_ast::Action::Change { .. } => return err!("change not implemented"),
+                egglog_ast::Action::Change {
+                    table,
+                    args,
+                    change,
+                } => match change {
+                    egglog_ast::Change::Subsume => {
+                        let id: VariableId =
+                            flat.flatten(&spanned!(Expr::Call(table, args.clone())));
+                        subsume_actions.insert(id);
+                    }
+                    egglog_ast::Change::Delete => return err!("delete not implemented"),
+                },
                 egglog_ast::Action::Extract { .. } => {
                     return err!("extract action will not be implemented");
                 }
@@ -1540,12 +1616,27 @@ mod compile_rule {
             conjunctive_query.push((f, args.clone(), i));
         })?;
         let mut action_inserts = Vec::new();
+        let mut action_subsumes = Vec::new();
         foreach_resolved(parser, &flattened, &type_uf, n_fact..n, |i, f, args| {
-            action_inserts.push((f, args.clone(), i));
+            if subsume_actions.contains(&i) {
+                action_subsumes.push((f, args.clone(), spans[i]));
+            } else {
+                action_inserts.push((f, args.clone(), i));
+            }
         })?;
+        for &(relation, _, span) in &action_subsumes {
+            let rel = &parser.hir_relations[relation];
+            if !matches!(rel.kind, hir::RelationTy::Table) || rel.implicit_rules.len() == 0 {
+                return Err(bare_!(
+                    span,
+                    "subsume is only supported on constructors and functions"
+                ));
+            }
+        }
 
         let rule = hir::RuleArgs {
             name: name.map(|x| *x),
+            ruleset: ruleset.map(|x| *x),
             // TODO: do forall for these.
             // sort_vars: (0..n_fact).map(VariableId).collect(),
             variables: (0..n)
@@ -1579,6 +1670,10 @@ mod compile_rule {
                 })
                 .collect(),
             action_unify: action_union.iter().map(|&(a, b, _)| (a, b)).collect(),
+            action_subsume: action_subsumes
+                .into_iter()
+                .map(|(relation, args, _)| (relation, args))
+                .collect(),
             src: span.map_or("", |x| x.text_compact),
         }
         .build();

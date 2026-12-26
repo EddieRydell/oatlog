@@ -13,6 +13,7 @@ pub(crate) fn codegen_table_relation(
     rel: &RelationData,
     theory: &Theory,
     index_to_info: &TVec<IndexId, IndexInfo>,
+    can_subsume: bool,
 ) -> TokenStream {
     assert!(matches!(rel.kind, RelationKind::Table { .. }));
 
@@ -22,10 +23,11 @@ pub(crate) fn codegen_table_relation(
 
     let query_functions: TokenStream = index_to_info
         .iter()
-        .map(|index| per_index(rel, theory, index))
+        .map(|index| per_index(rel, theory, index, can_subsume))
         .collect();
 
-    let update_impl = update_with_category(rel, theory, index_to_info);
+    let (update_impl, subsume_field, subsume_method) =
+        update_with_category(rel, theory, index_to_info, can_subsume);
 
     let index_fields = index_to_info
         .iter()
@@ -42,8 +44,14 @@ pub(crate) fn codegen_table_relation(
                     .iter()
                     .map(|(col, _)| ident::type_ty(&theory.types[rel.columns[col]]));
                 let field = ident::index_field(index_info);
-                quote! {
-                    #field: runtime::HashMap<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp,)>
+                if can_subsume {
+                    quote! {
+                        #field: runtime::HashMap<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp, bool,)>
+                    }
+                } else {
+                    quote! {
+                        #field: runtime::HashMap<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp,)>
+                    }
                 }
             }
             IndexInfo::NonFd {
@@ -76,11 +84,12 @@ pub(crate) fn codegen_table_relation(
         .iter()
         .map(|ty| ident::type_ty(&theory.types[ty]))
         .collect_vec();
+    let all_cols = rel.columns.enumerate().map(ident::column).collect_vec();
 
     let extract_impl = {
         let mut implementation = quote!();
 
-        if let RelationKind::Table { index_to_info } = &rel.kind {
+        if let RelationKind::Table { index_to_info, .. } = &rel.kind {
             for info in index_to_info {
                 let IndexInfo::Fd {
                     key_columns,
@@ -111,10 +120,22 @@ pub(crate) fn codegen_table_relation(
 
                 let key_idents = key_columns.iter().copied().map(ident::column).collect_vec();
 
-                implementation = quote! {
-                    fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
-                        for (&(#(#key_idents,)*), &(value, _timestamp,)) in self.#index_ident.iter() {
-                            out.push((Enode::#rel_ty(#(#key_idents.into(),)*), value.into()))
+                implementation = if can_subsume {
+                    quote! {
+                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
+                            for (&(#(#key_idents,)*), &(value, _timestamp, subsumed,)) in self.#index_ident.iter() {
+                                if !subsumed {
+                                    out.push((Enode::#rel_ty(#(#key_idents.into(),)*), value.into()))
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    quote! {
+                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
+                            for (&(#(#key_idents,)*), &(value, _timestamp,)) in self.#index_ident.iter() {
+                                out.push((Enode::#rel_ty(#(#key_idents.into(),)*), value.into()))
+                            }
                         }
                     }
                 };
@@ -124,13 +145,16 @@ pub(crate) fn codegen_table_relation(
         implementation
     };
     quote! {
+        #[allow(unreachable_pub, unnameable_types)]
         #[derive(Debug, Default)]
-        struct #rel_ty {
+        pub struct #rel_ty {
             new: Vec<<Self as Relation>::Row>,
             // all is just scratch space to construct indexes
             all: Vec<(#(#col_ty,)* TimeStamp,)>,
             #(#index_fields,)*
+            #subsume_field
             #(#uf_num_uprooted_at_latest_retain: usize,)*
+            dirty: bool,
             deferred: bool,
         }
         impl Relation for #rel_ty {
@@ -153,6 +177,30 @@ pub(crate) fn codegen_table_relation(
             fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                 self.new.iter().copied()
             }
+            fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                self.all
+                    .iter()
+                    .copied()
+                    .map(|(#(#all_cols,)* _timestamp,)| (#(#all_cols,)*))
+            }
+            fn iter_since(
+                &self,
+                since: TimeStamp,
+                latest_timestamp: TimeStamp,
+            ) -> impl '_ + Iterator<Item = Self::Row> {
+                let empty = since >= latest_timestamp;
+                let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                let slow_iter = (!empty && !fast)
+                    .then(|| {
+                        self.all.iter().copied().filter_map(move |(#(#all_cols,)* timestamp,)| {
+                            (timestamp > since).then_some((#(#all_cols,)*))
+                        })
+                    })
+                    .into_iter()
+                    .flatten();
+                fast_iter.chain(slow_iter)
+            }
             fn len(&self) -> usize {
                 self.all.len()
             }
@@ -160,6 +208,7 @@ pub(crate) fn codegen_table_relation(
             #extract_impl
         }
         impl #rel_ty {
+            #subsume_method
             #query_functions
         }
     }
@@ -199,7 +248,8 @@ fn update_with_category(
     rel: &RelationData,
     theory: &Theory,
     index_to_info: &TVec<IndexId, IndexInfo>,
-) -> TokenStream {
+    can_subsume: bool,
+) -> (TokenStream, TokenStream, TokenStream) {
     /// Classify the primary index.
     /// In the case of relations, it is the relation that contains ALL.
     #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -329,16 +379,25 @@ fn update_with_category(
                             }
                         }
                         MergeTy::Panic => {
-                            // TODO: the semantics should be that we only panic IFF the values are
-                            // different.
-                            //
-                            // If the lhs/rhs are sets, we might want to do something like
-                            // ```rust
-                            // if lhs.find() == rhs.find() {
-                            // }
-                            // ```
-                            quote!{
-                                panic!("panic merge");
+                            let val_y = ident::column_alt(column);
+                            let val_x = ident::column(column);
+                            let ty = &theory.types[rel.columns[column]];
+                            match ty.kind {
+                                TypeKind::Symbolic => {
+                                    let uf = ident::type_uf(ty);
+                                    quote! {
+                                        if *#val_y != uf.#uf.find(#val_x) {
+                                            panic!("panic merge");
+                                        }
+                                    }
+                                }
+                                TypeKind::Primitive { .. } => {
+                                    quote! {
+                                        if *#val_y != #val_x {
+                                            panic!("panic merge");
+                                        }
+                                    }
+                                }
                             }
                         }
                         MergeTy::Lattice { call } => {
@@ -367,16 +426,28 @@ fn update_with_category(
                     .copied()
                     .map(ident::column_alt)
                     .collect_vec();
+                let entry_pat = if can_subsume {
+                    quote! { (#(#val_y,)* timestamp, _subsumed,) }
+                } else {
+                    quote! { (#(#val_y,)* timestamp,) }
+                };
                 quote! {
                     {
-                        let (#(#val_y,)* timestamp,) = entry.get_mut();
+                        let #entry_pat = entry.get_mut();
                         let changed = false;
                         #merge
                         if changed {
                             *timestamp = latest_timestamp;
+                            self.dirty = true;
                         }
                     }
                 }
+            };
+
+            let vacant_val = if can_subsume {
+                quote! { (#(#find_values,)* latest_timestamp, false,) }
+            } else {
+                quote! { (#(#find_values,)* latest_timestamp,) }
             };
 
             quote! {
@@ -384,7 +455,8 @@ fn update_with_category(
                     match self.#field_ident.entry((#(#find_keys,)*)) {
                          runtime::HashMapEntry::Occupied(mut entry) => #merge_expr,
                          runtime::HashMapEntry::Vacant(entry) => {
-                             entry.insert((#(#find_values,)* latest_timestamp,));
+                             entry.insert(#vacant_val);
+                             self.dirty = true;
                          }
                     }
                 }
@@ -449,6 +521,33 @@ fn update_with_category(
 
                 let columns = rel.columns.enumerate().map(ident::column).collect_vec();
 
+                let retain_impl = if can_subsume {
+                    quote! {
+                        self.#field_ident.retain(|&(#(mut #key_ident,)*), &mut (#(mut #value_ident,)* _timestamp, subsumed,)| {
+                            if #is_root {
+                                true
+                            } else {
+                                insertions.push((#(#columns,)*));
+                                if subsumed {
+                                    self.pending_subsumes.push((#(#key_ident,)*));
+                                }
+                                false
+                            }
+                        });
+                    }
+                } else {
+                    quote! {
+                        self.#field_ident.retain(|&(#(mut #key_ident,)*), &mut (#(mut #value_ident,)* _timestamp)| {
+                            if #is_root {
+                                true
+                            } else {
+                                insertions.push((#(#columns,)*));
+                                false
+                            }
+                        });
+                    }
+                };
+
                 quote! {
                     if #no_fresh_uprooted {
                         return false;
@@ -456,17 +555,15 @@ fn update_with_category(
                     let offset = insertions.len();
                     #(#update_num_uprooted)*
 
-                    self.#field_ident.retain(|&(#(mut #key_ident,)*), &mut (#(mut #value_ident,)* _timestamp)| {
-                        if #is_root {
-                            true
-                        } else {
-                            insertions.push((#(#columns,)*));
-                            false
-                        }
-                    });
+                    #retain_impl
 
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
             PrimitiveToLattice(..) | PrimitiveRelation(..) | EclassRelation(..) => {
@@ -510,7 +607,9 @@ fn update_with_category(
                         let sort_impl = {
                             let all_symbolic = rel.columns.enumerate().all(is_symbolic);
 
-                            if all_symbolic && rel.columns.len() <= 3 {
+                            if key_columns.is_empty() {
+                                quote! {}
+                            } else if all_symbolic && rel.columns.len() <= 3 {
                                 let mut is_key_col = tvec![false; rel.columns.len()];
                                 for c in key_columns {
                                     is_key_col[*c] = true;
@@ -526,7 +625,7 @@ fn update_with_category(
 
                                 if bit_pattern.chars().any(|c| c == '1') {
                                     quote! {
-                                        #row_ident :: sort ( &mut self.all );
+                                        <#row_ident<()>>::sort(&mut self.all);
                                     }
                                 } else {
                                     // ???
@@ -548,13 +647,11 @@ fn update_with_category(
                         let reconstruct = quote! {
                             #sort_impl
 
-                            unsafe {
-                                self.#field.reconstruct(
-                                    &mut self.all,
-                                    |(#(#columns,)* timestamp,)| (#(#key_ident,)*),
-                                    |(#(#columns,)* timestamp,)| (#(#value_ident,)* timestamp,),
-                                );
-                            }
+                            self.#field.reconstruct(
+                                &mut self.all,
+                                |(#(#columns,)* timestamp,)| (#(#key_ident,)*),
+                                |(#(#columns,)* timestamp,)| (#(#value_ident,)* timestamp,),
+                            );
                         };
                         Some(reconstruct)
                     }
@@ -587,8 +684,7 @@ fn update_with_category(
         let columns = rel.columns.enumerate().map(ident::column).collect_vec();
         let cols_find = find_cols(Box::new(rel.columns.enumerate()));
 
-        // TODO: we can move most of this part to deferred_update too
-        let prepare_new_and_all_impl = match classification {
+        let (prepare_new_and_all_impl, early_return_if_clean) = match classification {
             EclassToEclass(key_columns, value_columns)
             | EclassToLattice(key_columns, value_columns)
             | PrimitiveToEclass(key_columns, value_columns)
@@ -601,52 +697,133 @@ fn update_with_category(
                     .collect_vec();
                 let columns = rel.columns.enumerate().map(ident::column).collect_vec();
 
-                quote! {
-                    // find is not needed because this index is used for congruence closure
+                let body = if can_subsume {
+                    quote! {
+                        // find is not needed because this index is used for congruence closure
 
-                    self.new.extend(
-                        self.#field_ident.iter()
-                        .filter_map(|(&(#(#key_ident,)*), &(#(#value_ident,)* timestamp,))| {
-                            if timestamp == latest_timestamp {
-                                Some((#(#columns,)*))
-                            } else {
-                                None
-                            }
-                        })
-                    );
+                        self.new.extend(
+                            self.#field_ident.iter()
+                            .filter_map(|(&(#(#key_ident,)*), &(#(#value_ident,)* timestamp, subsumed,))| {
+                                if !subsumed && timestamp == latest_timestamp {
+                                    Some((#(#columns,)*))
+                                } else {
+                                    None
+                                }
+                            })
+                        );
 
-                    // NOTE: since we get all elements of new from an index, we already know that it is
-                    // deduplicated.
-                    // we get a regression if it is not sorted.
-                    #sort_new_impl
+                        #sort_new_impl
 
-                    // NOTE: we could just reuse the allocation for insertions to maintain all.
-                    // This is canonical because entire index is canonicalized in update() +
-                    // update_begin().
-                    self.all.clear();
-                    self.all.extend(
-                        self.#field_ident.iter()
-                            .map(|(&(#(#key_ident,)*), &(#(#value_ident,)* timestamp,))| (#(#columns,)* timestamp,))
-                    );
-                }
+                        self.all.clear();
+                        self.all.extend(
+                            self.#field_ident.iter()
+                                .filter_map(|(&(#(#key_ident,)*), &(#(#value_ident,)* timestamp, subsumed,))| {
+                                    (!subsumed).then_some((#(#columns,)* timestamp,))
+                                })
+                        );
+                    }
+                } else {
+                    quote! {
+                        // find is not needed because this index is used for congruence closure
+
+                        self.new.extend(
+                            self.#field_ident.iter()
+                            .filter_map(|(&(#(#key_ident,)*), &(#(#value_ident,)* timestamp,))| {
+                                if timestamp == latest_timestamp {
+                                    Some((#(#columns,)*))
+                                } else {
+                                    None
+                                }
+                            })
+                        );
+
+                        // NOTE: since we get all elements of new from an index, we already know that it is
+                        // deduplicated.
+                        // we get a regression if it is not sorted.
+                        #sort_new_impl
+
+                        // NOTE: we could just reuse the allocation for insertions to maintain all.
+                        // This is canonical because entire index is canonicalized in update() +
+                        // update_begin().
+                        self.all.clear();
+                        self.all.extend(
+                            self.#field_ident.iter()
+                                .map(|(&(#(#key_ident,)*), &(#(#value_ident,)* timestamp,))| (#(#columns,)* timestamp,))
+                        );
+                    }
+                };
+                let guard = quote! {
+                    if !self.dirty {
+                        insertions.clear();
+                        #reset_num_uprooted_at_latest_retain_impl
+                        return;
+                    }
+                    self.dirty = false;
+                };
+                (body, guard)
             }
             PrimitiveRelation(key_columns) | EclassRelation(key_columns) => {
                 let key_ident = key_columns.iter().copied().map(ident::column).collect_vec();
+                let is_eclass = matches!(classification, EclassRelation(_));
 
                 let not_in_old = quote! {
                     !self.#field_ident.contains_key(&(#(#key_ident,)*))
                 };
 
-                quote! {
+                let sym_ufs = rel
+                    .columns
+                    .iter()
+                    .unique()
+                    .filter_map(|ty| {
+                        let type_ = &theory.types[ty];
+                        (type_.kind == TypeKind::Symbolic).then(|| ident::type_uf(type_))
+                    })
+                    .collect_vec();
+                let guard = if is_eclass {
+                    quote! {
+                        let has_uproots = false #(|| uf.#sym_ufs.num_uprooted() > 0)*;
+                        if insertions.is_empty() && !has_uproots {
+                            #reset_num_uprooted_at_latest_retain_impl
+                            return;
+                        }
+                    }
+                } else {
+                    quote! {
+                        if insertions.is_empty() {
+                            return;
+                        }
+                    }
+                };
+
+                let rebuild_from_old = if is_eclass {
+                    quote! {
+                        let mut any_uprooted = false;
+                        self.all.clear();
+                        for ((#(#columns,)*), (timestamp,)) in self.#field_ident.iter_key_value() {
+                            let canon = (#(#cols_find,)*);
+                            if canon == (#(#columns,)*) {
+                                self.all.push((#(#columns,)* timestamp,));
+                            } else {
+                                any_uprooted = true;
+                                insertions.push(canon);
+                            }
+                        }
+                    }
+                } else {
+                    quote! {
+                        let any_uprooted = false;
+                        self.all.clear();
+                        self.all.extend(
+                            self.#field_ident.iter_key_value().map(|((#(#columns,)*), (timestamp,))| {
+                                (#(#columns,)* timestamp,)
+                            })
+                        );
+                    }
+                };
+
+                let body = quote! {
                     assert_eq!(self.new.len(), 0);
-
-                    self.new.extend(
-                        insertions
-                            .iter()
-                            .map(|&(#(#columns,)*)| (#(#cols_find,)*))
-                            .filter(|&(#(#columns,)*)| #not_in_old)
-                    );
-
+                    self.deferred_update();
 
                     #[cfg(debug_assertions)]
                     {
@@ -660,23 +837,29 @@ fn update_with_category(
                         assert_eq!(n, old.len(), "old contains only unique elements");
                     }
 
+                    #rebuild_from_old
+
+                    self.new.extend(
+                        insertions
+                            .iter()
+                            .map(|&(#(#columns,)*)| (#(#cols_find,)*))
+                            .filter(|&(#(#columns,)*)| #not_in_old)
+                    );
+
                     #sort_new_impl
                     self.new.dedup();
 
-                    self.all.clear();
-                    self.all.extend(
-                        self.#field_ident.iter_key_value().map(|((#(#columns,)*),(timestamp,))| {
-                            // We have to use find here because old index is not canonicalized.
-                            (#(#cols_find,)* timestamp,)
-                        })
-                    );
-                    self.all.sort();
-                    // The find above may introduce duplicates.
-                    self.all.dedup_by_key(|&mut (#(#columns, )* _timestamp,)| (#(#columns, )*));
+                    if !any_uprooted && self.new.is_empty() {
+                        insertions.clear();
+                        #reset_num_uprooted_at_latest_retain_impl
+                        return;
+                    }
+
                     self.all.extend(
                         self.new.iter().copied().map(|(#(#columns,)*)| (#(#columns,)* latest_timestamp,))
                     );
-                }
+                };
+                (body, guard)
             }
         };
 
@@ -684,6 +867,7 @@ fn update_with_category(
             quote! {
                 assert!(self.new.is_empty());
 
+                #early_return_if_clean
                 #prepare_new_and_all_impl
                 insertions.clear();
 
@@ -732,31 +916,85 @@ fn update_with_category(
         )
     };
 
-    quote! {
-        // Called once at beginning of canonicalization.
-        #[allow(unreachable_code)]
-        fn update_begin(&mut self, insertions: &[Self::Row], uf: &mut Unification, latest_timestamp: TimeStamp) {
-            // everything in "insertions" is considered new.
-            #update_begin_impl
-        }
-        fn update(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, latest_timestamp: TimeStamp) -> bool {
-            #update_impl
-        }
-        fn update_finalize(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, latest_timestamp: TimeStamp) {
-            // everything in "insertions" is considered new.
-            #update_finalize_impl
-        }
-        fn deferred_update(&mut self) {
-            if self.deferred {
-                self.deferred = false;
-                #deferred_update_impl
+    let (subsume_field, subsume_method) = if can_subsume {
+        match classification {
+            EclassToEclass(key_columns, value_columns)
+            | EclassToLattice(key_columns, value_columns)
+            | PrimitiveToEclass(key_columns, value_columns)
+            | PrimitiveToLattice(key_columns, value_columns) => {
+                let field_ident = ident::index_field(&index_to_info[primary_index]);
+                let key_ty = key_columns
+                    .iter()
+                    .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
+                    .collect_vec();
+                let key_ident = key_columns.iter().copied().map(ident::column).collect_vec();
+                let find_keys = find_cols(Box::new(key_columns.iter().copied()));
+                let val_ignore = value_columns.keys().map(|_| quote!(_)).collect_vec();
+                (
+                    quote! { pending_subsumes: Vec<(#(#key_ty,)*)>, },
+                    quote! {
+                        #[allow(unused_variables)]
+                        fn apply_subsumes(
+                            &mut self,
+                            subsumes: &mut Vec<(#(#key_ty,)*)>,
+                            uf: &mut Unification,
+                        ) {
+                            for (#(#key_ident,)*) in subsumes.drain(..).chain(self.pending_subsumes.drain(..)) {
+                                if let Some((#(#val_ignore,)* _timestamp, subsumed,)) =
+                                    self.#field_ident.get_mut(&(#(#find_keys,)*))
+                                {
+                                    if !*subsumed {
+                                        *subsumed = true;
+                                        self.dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
+            }
+            PrimitiveRelation(..) | EclassRelation(..) => {
+                panic!("subsume is only supported on FD relations")
             }
         }
-    }
+    } else {
+        (quote!(), quote!())
+    };
+
+    (
+        quote! {
+            // Called once at beginning of canonicalization.
+            #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
+            fn update_begin(&mut self, insertions: &[Self::Row], uf: &mut Unification, latest_timestamp: TimeStamp) {
+                // everything in "insertions" is considered new.
+                #update_begin_impl
+            }
+            fn update(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, latest_timestamp: TimeStamp) -> bool {
+                #update_impl
+            }
+            fn update_finalize(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, latest_timestamp: TimeStamp) {
+                // everything in "insertions" is considered new.
+                #update_finalize_impl
+            }
+            fn deferred_update(&mut self) {
+                if self.deferred {
+                    self.deferred = false;
+                    #deferred_update_impl
+                }
+            }
+        },
+        subsume_field,
+        subsume_method,
+    )
 }
 
 /// Generate iter check and entry for a given index.
-fn per_index(rel: &RelationData, theory: &Theory, index: &IndexInfo) -> TokenStream {
+fn per_index(
+    rel: &RelationData,
+    theory: &Theory,
+    index: &IndexInfo,
+    can_subsume: bool,
+) -> TokenStream {
     match index {
         IndexInfo::Fd {
             key_columns,
@@ -794,8 +1032,8 @@ fn per_index(rel: &RelationData, theory: &Theory, index: &IndexInfo) -> TokenStr
                     );
                     let iter_all_ident = ident::index(ident::Q::IterAll, index);
                     quote! {
-                        fn #check_extra_ident(&self, #(#arg: #arg_types,)*) -> bool {
-                            self.#iter_all_ident(#(#key,)*)
+                        fn #check_extra_ident(&self, (#(#arg,)*): (#(#arg_types,)*)) -> bool {
+                            self.#iter_all_ident((#(#key,)*))
                                 .next()
                                 .is_some_and(|(#(#val,)*)| true #(&& #value_subset == #value_subset_alt)*)
                         }
@@ -840,16 +1078,49 @@ fn per_index(rel: &RelationData, theory: &Theory, index: &IndexInfo) -> TokenStr
             let check_ident = ident::index_check(key_columns);
             let relation_delta = ident::delta_row(rel);
 
-            let entry_impl = if let Some(entry_make_value) =
-                entry_make_value.into_iter().collect::<Option<Vec<_>>>()
-            {
-                quote! {
-
-                    #[allow(unreachable_code)]
-                    fn #entry_ident(&self, #(#key: #key_ty,)* delta: &mut Delta, uf: &mut Unification) -> (#(#val_ty,)*) {
-                        if let Some((#(#val,)*)) = self.#iter_all_ident(#(#key,)*).next() {
+            let has_panic_merge = value_columns
+                .values()
+                .any(|m| matches!(m, MergeTy::Panic));
+            let entry_impl = if has_panic_merge {
+                let entry_lookup = if can_subsume {
+                    quote! {
+                        if let Some((#(#val,)* _timestamp, _subsumed,)) = self.#index_field.get(&(#(#key,)*)).copied() {
                             return (#(#val,)*);
                         }
+                    }
+                } else {
+                    quote! {
+                        if let Some((#(#val,)*)) = self.#iter_all_ident((#(#key,)*)).next() {
+                            return (#(#val,)*);
+                        }
+                    }
+                };
+                quote! {
+                    #[allow(clippy::panic)]
+                    fn #entry_ident(&self, (#(#key,)*): (#(#key_ty,)*), _delta: &mut Delta, _uf: &mut Unification) -> (#(#val_ty,)*) {
+                        #entry_lookup
+                        panic!("entry on value not present in database for a panic-merge implicit rule")
+                    }
+                }
+            } else if let Some(entry_make_value) =
+                entry_make_value.into_iter().collect::<Option<Vec<_>>>()
+            {
+                let entry_lookup = if can_subsume {
+                    quote! {
+                        if let Some((#(#val,)* _timestamp, _subsumed,)) = self.#index_field.get(&(#(#key,)*)).copied() {
+                            return (#(#val,)*);
+                        }
+                    }
+                } else {
+                    quote! {
+                        if let Some((#(#val,)*)) = self.#iter_all_ident((#(#key,)*)).next() {
+                            return (#(#val,)*);
+                        }
+                    }
+                };
+                quote! {
+                    fn #entry_ident(&self, (#(#key,)*): (#(#key_ty,)*), delta: &mut Delta, uf: &mut Unification) -> (#(#val_ty,)*) {
+                        #entry_lookup
                         #(let #val = #entry_make_value;)*
                         delta.#relation_delta.push((#(#all,)*));
                         (#(#val,)*)
@@ -859,18 +1130,40 @@ fn per_index(rel: &RelationData, theory: &Theory, index: &IndexInfo) -> TokenStr
                 quote!()
             };
 
+            let (iter_all_body, iter_old_body) = if can_subsume {
+                (
+                    quote! {
+                        self.#index_field.get(&(#(#key,)*)).into_iter().copied()
+                            .filter_map(|(#(#val,)* _timestamp, subsumed,)| (!subsumed).then_some((#(#val,)*)))
+                    },
+                    quote! {
+                        self.#index_field.get(&(#(#key,)*)).into_iter().copied()
+                            .filter_map(move |(#(#val,)* timestamp, subsumed,)| (!subsumed && timestamp <= since).then_some((#(#val,)*)))
+                    },
+                )
+            } else {
+                (
+                    quote! {
+                        self.#index_field.get(&(#(#key,)*)).into_iter().copied()
+                            .map(|(#(#val,)* _timestamp,)| (#(#val,)*))
+                    },
+                    quote! {
+                        self.#index_field.get(&(#(#key,)*)).into_iter().copied()
+                            .filter_map(move |(#(#val,)* timestamp,)| (timestamp <= since).then_some((#(#val,)*)))
+                    },
+                )
+            };
+
             quote! {
-                fn #iter_all_ident(&self, #(#key : #key_ty,)*) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
-                    self.#index_field.get(&(#(#key,)*)).into_iter().copied()
-                        .map(|(#(#val,)* _timestamp,)| (#(#val,)*))
+                fn #iter_all_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
+                    #iter_all_body
                 }
-                fn #iter_old_ident(&self, #(#key: #key_ty,)* latest_timestamp: TimeStamp,) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
-                    self.#index_field.get(&(#(#key,)*)).into_iter().copied()
-                        .filter_map(move |(#(#val,)* timestamp,)| (timestamp < latest_timestamp).then_some((#(#val,)*)))
+                fn #iter_old_ident(&self, (#(#key,)*): (#(#key_ty,)*), since: TimeStamp) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
+                    #iter_old_body
                 }
                 #entry_impl
-                fn #check_ident(&self, #(#key: #key_ty,)*) -> bool {
-                    self.#iter_all_ident(#(#key,)*).next().is_some()
+                fn #check_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> bool {
+                    self.#iter_all_ident((#(#key,)*)).next().is_some()
                 }
                 #(#check_fns)*
             }
@@ -903,16 +1196,16 @@ fn per_index(rel: &RelationData, theory: &Theory, index: &IndexInfo) -> TokenStr
             let iter_old_ident = ident::index(ident::Q::IterOld, index);
             let check_ident = ident::index_check(key_columns);
             quote! {
-                fn #iter_all_ident(&self, #(#key: #key_ty,)*) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
+                fn #iter_all_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
                     self.#index_field.iter((#(#key,)*))
                         .map(|(#(#val,)* _timestamp)| (#(#val,)*))
                 }
-                fn #iter_old_ident(&self, #(#key: #key_ty,)* latest_timestamp: TimeStamp,) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
+                fn #iter_old_ident(&self, (#(#key,)*): (#(#key_ty,)*), since: TimeStamp) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
                     self.#index_field.iter((#(#key,)*))
-                        .filter_map(move |(#(#val,)* timestamp,)| (timestamp < latest_timestamp).then_some((#(#val,)*)))
+                        .filter_map(move |(#(#val,)* timestamp,)| (timestamp <= since).then_some((#(#val,)*)))
                 }
-                fn #check_ident(&self, #(#key: #key_ty,)*) -> bool {
-                    self.#iter_all_ident(#(#key,)*).next().is_some()
+                fn #check_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> bool {
+                    self.#iter_all_ident((#(#key,)*)).next().is_some()
                 }
             }
         }

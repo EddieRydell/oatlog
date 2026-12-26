@@ -23,6 +23,13 @@ use std::{
 // this by placing the iteration over `new` first. Rules that run a few times in sequence, at
 // startup, seem useful though.)
 #[derive(Debug)]
+pub(crate) struct RulesetPlan {
+    pub(crate) name: &'static str,
+    pub(crate) rule_variables: TVec<VariableId, VariableData>,
+    pub(crate) rule_tries: Vec<RuleTrie>,
+}
+
+#[derive(Debug)]
 pub(crate) struct Theory {
     pub(crate) name: Option<&'static str>,
     pub(crate) types: TVec<TypeId, TypeData>,
@@ -34,12 +41,14 @@ pub(crate) struct Theory {
     pub(crate) rule_variables: TVec<VariableId, VariableData>,
     pub(crate) global_variable_types: TVec<GlobalId, TypeId>,
     pub(crate) rule_tries: Vec<RuleTrie>,
+    pub(crate) named_rulesets: Vec<RulesetPlan>,
     pub(crate) initial: Vec<Initial>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum Initial {
     Run {
+        ruleset: Option<&'static str>,
         steps: NonZeroU64,
     },
     ComputeGlobal {
@@ -56,8 +65,8 @@ pub(crate) enum Initial {
     // }
 }
 impl Initial {
-    pub(crate) fn run(steps: NonZeroU64) -> Self {
-        Self::Run { steps }
+    pub(crate) fn run(ruleset: Option<&'static str>, steps: NonZeroU64) -> Self {
+        Self::Run { ruleset, steps }
     }
     // fn global_literal(id: GlobalId, literal: Literal) -> Self {
     //     todo!()
@@ -118,11 +127,15 @@ impl RelationData {
         name: &'static str,
         columns: TVec<ColumnId, TypeId>,
         index_to_info: TVec<IndexId, IndexInfo>,
+        can_subsume: bool,
     ) -> Self {
         Self {
             name,
             columns,
-            kind: RelationKind::Table { index_to_info },
+            kind: RelationKind::Table {
+                index_to_info,
+                can_subsume,
+            },
         }
     }
     pub(crate) fn new_global(name: Option<&'static str>, ty: TypeId, id: GlobalId) -> Self {
@@ -162,6 +175,8 @@ pub enum RelationKind {
     Table {
         /// The actual indexes we need to generate.
         index_to_info: TVec<IndexId, IndexInfo>,
+        /// Whether any rule subsumes rows in this table.
+        can_subsume: bool,
     },
     Global {
         id: GlobalId,
@@ -332,6 +347,11 @@ pub(crate) enum Action {
         args: TVec<ColumnId, VariableId>,
         index: IndexId,
     },
+    /// Subsume tuple by key columns.
+    Subsume {
+        relation: RelationId,
+        args: TVec<ColumnId, VariableId>,
+    },
     /// Panic in the generated rust code.
     #[allow(unused)]
     Panic(&'static str),
@@ -364,10 +384,11 @@ impl Theory {
                     rule_variables,
                     global_variable_types,
                     rule_tries,
+                    named_rulesets,
                     initial,
                 } = self.0;
-                f.debug_struct("Theory")
-                    .field("name", name)
+                let mut dbg = f.debug_struct("Theory");
+                dbg.field("name", name)
                     .field(
                         "types",
                         &types
@@ -401,8 +422,11 @@ impl Theory {
                     .field(
                         "rule_tries",
                         &rule_tries.iter().map(Dbg).collect::<Vec<_>>(),
-                    )
-                    .field("initial", &initial.iter().map(Dbg).collect::<Vec<_>>())
+                    );
+                if !named_rulesets.is_empty() {
+                    dbg.field("named_rulesets", named_rulesets);
+                }
+                dbg.field("initial", &initial.iter().map(Dbg).collect::<Vec<_>>())
                     .finish()
             }
         }
@@ -426,7 +450,10 @@ impl Theory {
         impl Debug for Dbg<'_, RelationKind> {
             fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error> {
                 match self.0 {
-                    RelationKind::Table { index_to_info } => f
+                    RelationKind::Table {
+                        index_to_info,
+                        can_subsume: _,
+                    } => f
                         .debug_struct("Table")
                         .field(
                             "index_to_info",
@@ -624,6 +651,16 @@ impl Theory {
                             ])
                         )
                     }
+                    Action::Subsume { relation, args } => {
+                        write!(
+                            f,
+                            "{:?}",
+                            DbgStr([
+                                "Action::Subsume".to_string(),
+                                format!("{relation}({})", args.iter().join(", "))
+                            ])
+                        )
+                    }
                     Action::Panic(msg) => {
                         write!(f, "{:?}", DbgStr(["Panic".to_string(), (*msg).to_string()]))
                     }
@@ -633,7 +670,13 @@ impl Theory {
         impl Debug for Dbg<'_, Initial> {
             fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), Error> {
                 match self.0 {
-                    Initial::Run { steps } => f.debug_struct("Run").field("steps", steps).finish(),
+                    Initial::Run { ruleset, steps } => {
+                        let mut dbg = f.debug_struct("Run");
+                        if let Some(ruleset) = ruleset {
+                            dbg.field("ruleset", ruleset);
+                        }
+                        dbg.field("steps", steps).finish()
+                    }
                     Initial::ComputeGlobal { global_id, compute } => f
                         .debug_struct("ComputeGlobal")
                         .field("global_id", global_id)

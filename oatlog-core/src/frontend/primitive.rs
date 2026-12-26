@@ -17,10 +17,12 @@ use crate::{
 #[derive(Clone, Debug, FromMeta)]
 struct PrimAttrMeta {
     name: String,
-    id: String,
-    #[darling(rename = "index")]
-    index_to_main: Vec<usize>,
-    fd: bool,
+    #[darling(default)]
+    id: Option<String>,
+    #[darling(rename = "index", default)]
+    index_to_main: Option<Vec<usize>>,
+    #[darling(default)]
+    fd: Option<bool>,
 }
 
 macro_rules! letexp {
@@ -65,8 +67,8 @@ impl std::fmt::Debug for PrimIndex {
 
 pub(crate) fn parse_prim_funcs(
     prim_funcs: proc_macro2::TokenStream,
-    mut get_type: impl FnMut(Str) -> TypeId,
-) -> Vec<PrimFunc> {
+    mut get_type: impl FnMut(Str) -> MResult<TypeId>,
+) -> MResult<Vec<PrimFunc>> {
     syn::parse2::<syn::File>(prim_funcs)
         .unwrap()
         .items
@@ -80,7 +82,11 @@ pub(crate) fn parse_prim_funcs(
             let attr = <PrimAttrMeta as FromMeta>::from_meta(&attr.meta).unwrap();
 
             let span = QSpan::new(item_fn.span(), item_fn.to_token_stream().to_string());
-            (attr.id.clone(), (attr, item_fn, Some(span)))
+            let id = attr
+                .id
+                .clone()
+                .unwrap_or_else(|| item_fn.sig.ident.to_string());
+            (id, (attr, item_fn, Some(span)))
         })
         .collect_multimap()
         .into_values()
@@ -93,8 +99,10 @@ pub(crate) fn parse_prim_funcs(
                     let inputs = parse_input_ty(&item);
                     let outputs = parse_output_ty(&item);
 
-                    let index_to_main: TVec<ColumnId, ColumnId> =
-                        meta.index_to_main.iter().map(|x| ColumnId(*x)).collect();
+                    let index_to_main: TVec<ColumnId, ColumnId> = match &meta.index_to_main {
+                        Some(idx) => idx.iter().map(|x| ColumnId(*x)).collect(),
+                        None => (0..inputs.len() + outputs.len()).map(ColumnId).collect(),
+                    };
 
                     let types_index: TVec<ColumnId, Str> = inputs
                         .iter()
@@ -131,18 +139,25 @@ pub(crate) fn parse_prim_funcs(
                     PrimIndex {
                         out,
                         index_to_main,
-                        fd: meta.fd,
+                        fd: meta.fd.unwrap_or(!outputs.is_empty()),
                         syn: item,
                         ident,
                     }
                 })
                 .collect();
 
-            PrimFunc {
+            let columns: TVec<ColumnId, TypeId> = expected_types
+                .unwrap()
+                .iter()
+                .map(|x| get_type(*x))
+                .collect::<MResult<Vec<_>>>()?
+                .into_iter()
+                .collect();
+            Ok(PrimFunc {
                 name: expected_name.unwrap(),
-                columns: expected_types.unwrap().map(|x| get_type(*x)),
+                columns,
                 indexes,
-            }
+            })
         })
         .collect()
 }
@@ -176,11 +191,16 @@ fn parse_ty(x: &syn::Type) -> Str {
     let syn::Type::Path(syn::TypePath { path: x, qself: _ }) = x else {
         panic!()
     };
-    let ident = &x.segments[0].ident.clone();
+    let ident = &x.segments.last().unwrap().ident;
 
     let span = QSpan::from_tree(ident);
+    let name: &'static str = match ident.to_string().as_str() {
+        "OrdF64" => "f64",
+        "IString" => "String",
+        other => other.to_owned().leak(),
+    };
 
-    Spanned::new(ident.to_string().leak(), Some(span))
+    Spanned::new(name, Some(span))
 }
 
 pub(crate) fn runtime_primitive_functions() -> proc_macro2::TokenStream {
@@ -265,6 +285,27 @@ pub(crate) fn runtime_primitive_functions() -> proc_macro2::TokenStream {
         #[prim_func(name = "=>", id = "bool_implies", index = [0, 1, 2], fd = true)]
         fn bool_implies01(a: bool, b: bool) -> impl Iterator<Item = (bool,)> { once((!a || b,)) }
 
+        #[prim_func(name = "bool-=", id = "i64_bool_eq", index = [0, 1, 2], fd = true)]
+        fn i64_bool_eq012(a: i64, b: i64) -> impl Iterator<Item = (bool,)> { once((a == b,)) }
+
+        #[prim_func(name = "+", id = "f64_add", index = [0, 1, 2], fd = true)]
+        fn f64_add012(a: OrdF64, b: OrdF64) -> impl Iterator<Item = (OrdF64,)> { once((OrdF64(a.0 + b.0),)) }
+
+        #[prim_func(name = "-", id = "f64_sub", index = [0, 1, 2], fd = true)]
+        fn f64_sub012(a: OrdF64, b: OrdF64) -> impl Iterator<Item = (OrdF64,)> { once((OrdF64(a.0 - b.0),)) }
+
+        #[prim_func(name = "*", id = "f64_mul", index = [0, 1, 2], fd = true)]
+        fn f64_mul012(a: OrdF64, b: OrdF64) -> impl Iterator<Item = (OrdF64,)> { once((OrdF64(a.0 * b.0),)) }
+
+        #[prim_func(name = "/", id = "f64_div", index = [0, 1, 2], fd = true)]
+        fn f64_div012(a: OrdF64, b: OrdF64) -> impl Iterator<Item = (OrdF64,)> { (b.0 != 0.0).then(|| (OrdF64(a.0 / b.0),)).into_iter() }
+
+        #[prim_func(name = "to-i64", id = "f64_to_i64", index = [0, 1], fd = true)]
+        fn f64_to_i6401(a: OrdF64) -> impl Iterator<Item = (i64,)> { once((a.0 as i64,)) }
+
+        #[prim_func(name = "to-f64", id = "i64_to_f64", index = [0, 1], fd = true)]
+        fn i64_to_f6401(a: i64) -> impl Iterator<Item = (OrdF64,)> { once((OrdF64(a as f64),)) }
+
     }
 }
 
@@ -342,8 +383,9 @@ mod tests {
             use std::hash::{DefaultHasher, Hash as _, Hasher as _};
             let mut hasher = DefaultHasher::new();
             x.hash(&mut hasher);
-            TypeId(hasher.finish() as usize)
-        });
+            Ok(TypeId(hasher.finish() as usize))
+        })
+        .unwrap();
 
         expect![[r#"
             [

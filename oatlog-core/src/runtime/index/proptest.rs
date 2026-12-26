@@ -105,10 +105,8 @@ fn index_test<
         match action {
             Action::Reconstruct(items) => {
                 let mut rows = items.clone();
-                unsafe {
-                    rows.sort_by_key(|&(key, _)| key);
-                    index1.reconstruct(&mut rows, |(key, _)| key, |(_, value)| value);
-                }
+                rows.sort_by_key(|&(key, _)| key);
+                index1.reconstruct(&mut rows, |(key, _)| key, |(_, value)| value);
 
                 index2.clear();
                 for (key, value) in items {

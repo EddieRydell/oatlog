@@ -111,6 +111,7 @@ pub(crate) struct Trie {
 
     actions: Vec<Atom>,
     unify: Vec<(VariableId, VariableId)>,
+    subsume: Vec<(RelationId, TVec<ColumnId, VariableId>)>,
     map: BTreeMap<TrieLink, Trie>,
 }
 
@@ -271,6 +272,7 @@ mod construction {
         premise: Vec<Atom>,
         action: Vec<Atom>,
         unify: Vec<(VariableId, VariableId)>,
+        subsume: Vec<(RelationId, TVec<ColumnId, VariableId>)>,
         // remaining semi-join
         semi: Vec<Atom>,
     }
@@ -281,6 +283,7 @@ mod construction {
                 premise,
                 action,
                 unify,
+                subsume,
                 semi,
                 meta: _,
             } = self;
@@ -290,6 +293,7 @@ mod construction {
                 .chain(action.iter().flat_map(|x| x.columns.iter().copied()))
                 .chain(semi.iter().flat_map(|x| x.columns.iter().copied()))
                 .chain(unify.iter().copied().flat_map(|(a, b)| [a, b]))
+                .chain(subsume.iter().flat_map(|(_, cols)| cols.iter().copied()))
                 .collect()
         }
         fn map_v(self, mut f: impl FnMut(VariableId) -> VariableId) -> Self {
@@ -297,6 +301,7 @@ mod construction {
                 premise,
                 action,
                 unify,
+                subsume,
                 semi,
                 meta,
             } = self;
@@ -304,6 +309,10 @@ mod construction {
                 premise: premise.into_iter().map(|x| x.map_columns(&mut f)).collect(),
                 action: action.into_iter().map(|x| x.map_columns(&mut f)).collect(),
                 unify: unify.into_iter().map(|(a, b)| (f(a), f(b))).collect(),
+                subsume: subsume
+                    .into_iter()
+                    .map(|(rel, cols)| (rel, cols.map(|&v| f(v))))
+                    .collect(),
                 semi: semi.into_iter().map(|x| x.map_columns(&mut f)).collect(),
                 meta,
             }
@@ -344,6 +353,7 @@ mod construction {
                      meta,
                      atoms,
                      unify,
+                     subsume,
                      variables: local_variables,
                  }| {
                     let n = variables.len();
@@ -353,12 +363,17 @@ mod construction {
                         .map(|x| x.map_columns(f))
                         .partition(|x| x.is_premise == IsPremise::Premise);
                     let unify: Vec<_> = unify.iter_all().map(|(a, b, ())| (f(a), f(b))).collect();
+                    let subsume: Vec<_> = subsume
+                        .into_iter()
+                        .map(|(rel, cols)| (rel, cols.map(|&v| f(v))))
+                        .collect();
                     variables.extend(local_variables);
                     Rule {
                         meta,
                         premise,
                         action,
                         unify,
+                        subsume,
                         semi: vec![],
                     }
                 },
@@ -460,18 +475,21 @@ mod construction {
 
         let mut actions = vec![];
         let mut unify = vec![];
+        let mut subsume = vec![];
         let mut meta = vec![];
 
         for Rule {
             premise: _,
             action: action_,
             unify: unify_,
+            subsume: subsume_,
             semi: _,
             meta: meta_,
         } in finished
         {
             actions.extend(action_);
             unify.extend(unify_);
+            subsume.extend(subsume_);
             meta.push(meta_);
         }
 
@@ -488,6 +506,7 @@ mod construction {
         Trie {
             actions,
             unify,
+            subsume,
             map,
             bound_premise: ctx.bound_premise,
             meta,
@@ -1160,6 +1179,7 @@ mod lowering {
         Trie {
             actions,
             unify,
+            subsume,
             map,
             bound_premise,
             meta,
@@ -1210,6 +1230,10 @@ mod lowering {
                 },
             )
             .chain(unify.iter().map(|&(a, b)| lir::Action::Equate(a, b)))
+            .chain(subsume.iter().map(|(relation, args)| lir::Action::Subsume {
+                relation: *relation,
+                args: args.clone(),
+            }))
             .collect();
 
         let mut premises = match link {
@@ -1374,7 +1398,13 @@ mod lowering {
                     "semi-join on new not supported, (yet?)"
                 );
                 vec![match &relations[atom.relation].kind {
-                    hir::RelationTy::Primitive { .. } => panic!("semi-join primitive"),
+                    hir::RelationTy::Primitive { .. } => lir::Premise::Relation {
+                        relation: atom.relation,
+                        args: atom.columns.clone(),
+                        kind: lir::PremiseKind::SemiJoin {
+                            index: IndexId::bogus(),
+                        },
+                    },
                     hir::RelationTy::Forall { .. } => panic!("semi-join forall"),
                     hir::RelationTy::Alias {} => panic!("semi-join alias"),
                     hir::RelationTy::Table => {

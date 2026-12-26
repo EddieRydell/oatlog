@@ -144,6 +144,14 @@ mod ast {
             name: Str,
             primitive: Option<(Str, Vec<Spanned<Expr>>)>,
         },
+        /// Declare an external `Copy + Eq + Ord + Hash + RelationElement` primitive sort.
+        /// ```egglog
+        /// (extern-sort Band "crate::optimize::native::Band")
+        /// ```
+        ExternSort {
+            name: Str,
+            type_path: Str,
+        },
         /// Declare a datatype.
         /// ```egglog
         /// (datatype Math
@@ -563,6 +571,10 @@ mod parse {
                     }
                 )
             }),
+            "extern-sort" => usage!("(extern-sort <name> \"<rust::path::Type>\")", {
+                pattern!(args, [(Atom name), (String type_path)]);
+                Statement::ExternSort { name, type_path }
+            }),
             "datatype" => usage!("(datatype name <variant>*)", {
                 pattern!(args, [(Atom name), (variants @ .. parse_variant)]);
                 Statement::Datatype { name, variants }
@@ -788,6 +800,7 @@ mod parse {
                 }
             }),
             "subsume" => usage!("(subsume (<table name> <expr>*))", {
+                pattern!(args, [(List args)]);
                 pattern!(args, [(Atom table), (args @ .. parse_expr)]);
                 Action::Change {
                     table,
@@ -1064,6 +1077,9 @@ mod roundtrip {
             match self {
                 Statement::SetOption { name, value } => write!(f, "(set-option {name} {value})"),
                 Statement::Sort { name, primitive: _ } => write!(f, "(sort {name})"),
+                Statement::ExternSort { name, type_path } => {
+                    write!(f, "(extern-sort {name} \"{type_path}\")")
+                }
                 Statement::Datatype { name, variants } => {
                     let variants = comma(variants);
                     write!(f, "(datatype {name} {variants})")
@@ -1216,11 +1232,9 @@ thread_local! {
         u128::from_le_bytes(bytes)
     }));
 }
-use shrink::ShuffleExt;
 mod shrink {
     use super::{
-        Action, Expr, Fact, Program, RNG, RefCell, Rewrite, Rule, Schedule, Spanned, Statement,
-        Variant,
+        Action, Expr, Fact, Program, RNG, Rewrite, Rule, Schedule, Spanned, Statement, Variant,
     };
     type It<T> = Box<dyn Iterator<Item = T>>;
     pub(crate) trait Shrink: Eq + Ord + Clone + 'static {
@@ -1333,6 +1347,10 @@ mod shrink {
                 Statement::Sort {
                     name: _,
                     primitive: _,
+                }
+                | Statement::ExternSort {
+                    name: _,
+                    type_path: _,
                 } => none,
                 Statement::Datatype { name, variants } => {
                     let name = *name;

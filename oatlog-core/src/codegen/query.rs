@@ -200,7 +200,7 @@ impl CodegenRuleTrieCtx<'_> {
                     .expect("only LIR relations (the `Some` case) can be used in `Action`");
 
                 match &relation.kind {
-                    RelationKind::Table { index_to_info } => {
+                    RelationKind::Table { index_to_info, .. } => {
                         let index_info @ IndexInfo::Fd {
                             key_columns,
                             value_columns,
@@ -229,7 +229,7 @@ impl CodegenRuleTrieCtx<'_> {
                         let entry_ident = ident::index(ident::Q::Entry, index_info);
                         let relation_ident = ident::rel_var(relation);
                         quote! {
-                            let (#(#val,)*) =  self.#relation_ident.#entry_ident(#(#key,)* &mut self.delta, &mut self.uf);
+                            let (#(#val,)*) =  self.#relation_ident.#entry_ident((#(#key,)*), &mut self.delta, &mut self.uf);
                         }
                     }
                     RelationKind::Global { id } => {
@@ -277,6 +277,25 @@ impl CodegenRuleTrieCtx<'_> {
                 }
             }
 
+            Action::Subsume { relation, args } => {
+                args.iter()
+                    .for_each(|a| assert!(self.is_bound(*a), "action={action:?}"));
+
+                let relation = &self.relations[relation]
+                    .as_ref()
+                    .expect("only LIR relations (the `Some` case) can be used in `Action::Subsume`");
+
+                match &relation.kind {
+                    RelationKind::Table { .. } => {
+                        let subsume_ident = ident::delta_subsume_row(relation);
+                        let key = args.iter().map(|x| ident::var_var(self.var_of(*x)));
+                        quote! { self.delta.#subsume_ident((#(#key,)*)); }
+                    }
+                    RelationKind::Global { .. } | RelationKind::Primitive { .. } => {
+                        panic!("Subsume is only supported for table relations")
+                    }
+                }
+            }
             Action::Panic(msg) => quote! {
                 panic!("explicit rule panic: {}", #msg)
             },
@@ -302,7 +321,7 @@ impl CodegenRuleTrieCtx<'_> {
                         let name = ident::var_var(&self.variables[var]);
                         self.bind_var(var);
                         quote! {
-                            if let Some(#name) = self.#global_type.get_new(#idx)
+                            if let Some(#name) = self.#global_type.get_since(#idx, since)
                         }
                     }
                     RelationKind::Table { .. } => {
@@ -315,7 +334,7 @@ impl CodegenRuleTrieCtx<'_> {
                             })
                             .collect_vec();
                         quote! {
-                            for (#(#vars,)*) in self.#relation.iter_new()
+                            for (#(#vars,)*) in self.#relation.iter_since(since, self.latest_timestamp)
                         }
                     }
                     RelationKind::Primitive { .. } => {
@@ -342,11 +361,16 @@ impl CodegenRuleTrieCtx<'_> {
                         let name = ident::var_var(&self.variables[var]);
 
                         self.bind_var(*var);
-                        quote! {
-                            if let #name = self.#global_type.get(#idx)
+                        match inclusion {
+                            crate::lir::Inclusion::All => quote! {
+                                if let #name = self.#global_type.get(#idx)
+                            },
+                            crate::lir::Inclusion::Old => quote! {
+                                if let Some(#name) = self.#global_type.get_old(#idx, since)
+                            },
                         }
                     }
-                    RelationKind::Table { index_to_info } => {
+                    RelationKind::Table { index_to_info, .. } => {
                         let index_info = &index_to_info[index];
 
                         let (_, bound_columns_, _, new_columns_) =
@@ -358,12 +382,12 @@ impl CodegenRuleTrieCtx<'_> {
                             }
                             crate::lir::Inclusion::Old => (
                                 ident::index(ident::Q::IterOld, index_info),
-                                vec![quote!(self.latest_timestamp,)],
+                                vec![quote!(since,)],
                             ),
                         };
                         let relation_ident = ident::rel_var(relation);
                         quote! {
-                            for (#(#new_columns_,)*) in self.#relation_ident.#iter_ident(#(#bound_columns_,)* #(#maybe_timestamp)*)
+                            for (#(#new_columns_,)*) in self.#relation_ident.#iter_ident((#(#bound_columns_,)*), #(#maybe_timestamp)*)
                         }
                     }
                     RelationKind::Primitive {
@@ -407,17 +431,49 @@ impl CodegenRuleTrieCtx<'_> {
                             if #name == self.#global_ty.get(#idx)
                         }
                     }
-                    RelationKind::Table { index_to_info } => {
+                    RelationKind::Table { index_to_info, .. } => {
                         let (bound_columns, bound_columns_) =
                             self.bound_columns(args, &index_to_info[index]);
                         let check_ident = ident::index_check(&bound_columns);
                         let relation_ident = ident::rel_var(relation);
                         quote! {
-                            if self.#relation_ident.#check_ident(#(#bound_columns_,)*)
+                            if self.#relation_ident.#check_ident((#(#bound_columns_,)*))
                         }
                     }
-                    RelationKind::Primitive { .. } => {
-                        todo!("fix when new HIR has entry for premises")
+                    RelationKind::Primitive {
+                        codegen: _,
+                        out_col,
+                    } => {
+                        let relation_ident = ident::rel_get(relation);
+                        match out_col {
+                            None => {
+                                let inputs = args
+                                    .iter()
+                                    .map(|v| {
+                                        assert!(self.is_bound(*v));
+                                        ident::var_var(self.var_of(*v))
+                                    })
+                                    .collect_vec();
+                                quote! {
+                                    if #relation_ident(#(#inputs,)*).next().is_some()
+                                }
+                            }
+                            Some(out_col) => {
+                                let inputs = args
+                                    .iter_enumerate()
+                                    .filter_map(|(c, v)| (c != *out_col).then_some(v))
+                                    .map(|v| {
+                                        assert!(self.is_bound(*v));
+                                        ident::var_var(self.var_of(*v))
+                                    })
+                                    .collect_vec();
+                                let expected = ident::var_var(self.var_of(args[*out_col]));
+                                assert!(self.is_bound(args[*out_col]));
+                                quote! {
+                                    if #relation_ident(#(#inputs,)*).any(|(v,)| v == #expected)
+                                }
+                            }
+                        }
                     }
                 }
             }

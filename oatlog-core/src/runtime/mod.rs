@@ -93,24 +93,25 @@ pub struct IndexedSortedList<Key, Value> {
     list: Vec<Value>,
 }
 impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
-    /// # Safety
-    /// * `all_rows` is sorted based on some total order on `extract_key(row)`
-    /// * meaning we don't care about the blocks of rows that are equal based on `extract_key`.
-    pub unsafe fn reconstruct<Row: Copy>(
+    /// Reconstruct from `all_rows` sorted by `extract_key(row)`.
+    pub fn reconstruct<Row: Copy>(
         &mut self,
         all_rows: &mut [Row],
         extract_key: impl Fn(Row) -> Key,
         extract_value: impl Fn(Row) -> Value,
-        // dedup_done: bool
     ) {
         let n = all_rows.len();
-        log_duration!("reconstruct alloc: {}", {
-            // about 1 ms
-            self.map.clear();
+        self.map.clear();
+        self.list.clear();
+        if n == 0 {
+            return;
+        }
+        if std::mem::size_of::<Key>() == 0 {
+            self.map.reserve(1);
+        } else {
             self.map.reserve(n);
-            self.list.clear();
-            self.list.reserve(n);
-        });
+        }
+        self.list.reserve(n);
 
         // TODO erik: can we radix sort by hash?
         // let h = self.map.hasher();
@@ -145,8 +146,7 @@ impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
                     clippy::cast_possible_truncation,
                     reason = "we OOM before exhausting u32 ids"
                 )]
-                self.map
-                    .insert_unique_unchecked(key_i, (i as u32, j as u32));
+                self.map.insert(key_i, (i as u32, j as u32));
                 i = j;
             }
         });
@@ -208,6 +208,12 @@ pub trait Relation {
     fn has_new(&self) -> bool;
     fn clear_new(&mut self);
     fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row>;
+    fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row>;
+    fn iter_since(
+        &self,
+        since: TimeStamp,
+        latest_timestamp: TimeStamp,
+    ) -> impl '_ + Iterator<Item = Self::Row>;
     fn len(&self) -> usize;
     fn update_begin(
         &mut self,

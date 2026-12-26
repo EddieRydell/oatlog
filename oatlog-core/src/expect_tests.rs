@@ -329,12 +329,14 @@ fn test_edgecase3() {
         expected_codegen: Some(expect![[r#"
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(TypeList);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct TNilRelation {
+            pub struct TNilRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(TypeList, TimeStamp)>,
                 fd_index_: runtime::HashMap<(), (TypeList, TimeStamp)>,
                 type_list_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for TNilRelation {
@@ -355,10 +357,32 @@ fn test_edgecase3() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all.iter().copied().map(|(x0, _timestamp)| (x0,))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, timestamp)| (timestamp > since).then_some((x0,)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -374,10 +398,12 @@ fn test_edgecase3() {
                                 let changed = changed | (old_val != uf.type_list_.union_mut(&mut x0, y0));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.type_list_.find(x0), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -401,8 +427,13 @@ fn test_edgecase3() {
                             false
                         }
                     });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -411,6 +442,12 @@ fn test_edgecase3() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.type_list_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new
                         .extend(self.fd_index_.iter().filter_map(|(&(), &(x0, timestamp))| {
                             if timestamp == latest_timestamp {
@@ -467,7 +504,7 @@ fn test_edgecase3() {
                 }
             }
             impl TNilRelation {
-                fn iter_all__to_0(&self) -> impl Iterator<Item = (TypeList,)> + use<'_> {
+                fn iter_all__to_0(&self, (): ()) -> impl Iterator<Item = (TypeList,)> + use<'_> {
                     self.fd_index_
                         .get(&())
                         .into_iter()
@@ -476,34 +513,36 @@ fn test_edgecase3() {
                 }
                 fn iter_old__to_0(
                     &self,
-                    latest_timestamp: TimeStamp,
+                    (): (),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (TypeList,)> + use<'_> {
                     self.fd_index_
                         .get(&())
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x0, timestamp)| (timestamp < latest_timestamp).then_some((x0,)))
+                        .filter_map(move |(x0, timestamp)| (timestamp <= since).then_some((x0,)))
                 }
-                #[allow(unreachable_code)]
-                fn entry__to_0(&self, delta: &mut Delta, uf: &mut Unification) -> (TypeList,) {
-                    if let Some((x0,)) = self.iter_all__to_0().next() {
+                fn entry__to_0(&self, (): (), delta: &mut Delta, uf: &mut Unification) -> (TypeList,) {
+                    if let Some((x0,)) = self.iter_all__to_0(()).next() {
                         return (x0,);
                     }
                     let x0 = uf.type_list_.add_eclass();
                     delta.t_nil_.push((x0,));
                     (x0,)
                 }
-                fn check_(&self) -> bool {
-                    self.iter_all__to_0().next().is_some()
+                fn check_(&self, (): ()) -> bool {
+                    self.iter_all__to_0(()).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct TypeListLengthRelation {
+            pub struct TypeListLengthRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(TypeList, std::primitive::i64, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(TypeList,), (std::primitive::i64, TimeStamp)>,
                 type_list_num_uprooted_at_latest_retain: usize,
                 i64_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for TypeListLengthRelation {
@@ -524,10 +563,35 @@ fn test_edgecase3() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -539,13 +603,17 @@ fn test_edgecase3() {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
-                                panic!("panic merge");
+                                if *y1 != x1 {
+                                    panic!("panic merge");
+                                }
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((x1, latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -570,8 +638,13 @@ fn test_edgecase3() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -580,6 +653,12 @@ fn test_edgecase3() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.type_list_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -640,7 +719,7 @@ fn test_edgecase3() {
             impl TypeListLengthRelation {
                 fn iter_all_0_to_1(
                     &self,
-                    x0: TypeList,
+                    (x0,): (TypeList,),
                 ) -> impl Iterator<Item = (std::primitive::i64,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
@@ -650,38 +729,38 @@ fn test_edgecase3() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: TypeList,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (TypeList,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (std::primitive::i64,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
+                #[allow(clippy::panic)]
                 fn entry_0_to_1(
                     &self,
-                    x0: TypeList,
-                    delta: &mut Delta,
-                    uf: &mut Unification,
+                    (x0,): (TypeList,),
+                    _delta: &mut Delta,
+                    _uf: &mut Unification,
                 ) -> (std::primitive::i64,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
-                    let x1 = panic!("entry on value not present in database for a panic-merge implicit rule");
-                    delta.type_list_length_.push((x0, x1));
-                    (x1,)
+                    panic!("entry on value not present in database for a panic-merge implicit rule")
                 }
-                fn check_0(&self, x0: TypeList) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (TypeList,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 t_nil_: Vec<<TNilRelation as Relation>::Row>,
                 type_list_length_: Vec<<TypeListLengthRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -699,13 +778,21 @@ fn test_edgecase3() {
                     self.type_list_length_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 TNil(),
                 TypeListLength(Eclass),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 TypeList(TypeList),
@@ -715,7 +802,11 @@ fn test_edgecase3() {
                     Eclass::TypeList(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 TNil(),
@@ -740,8 +831,9 @@ fn test_edgecase3() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub type_list_: UnionFind<TypeList>,
             }
             impl Unification {
@@ -754,17 +846,20 @@ fn test_edgecase3() {
                     self.type_list_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 global_i64: GlobalVars<std::primitive::i64>,
                 pub t_nil_: TNilRelation,
                 pub type_list_length_: TypeListLengthRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
@@ -772,14 +867,17 @@ fn test_edgecase3() {
                     theory.canonicalize();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qv0,) in self.t_nil_.iter_new() {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qv0,) in self.t_nil_.iter_since(since, self.latest_timestamp) {
                         #[doc = "( rule ( ( TNil ) ) ( ( set ( TypeList-length ( TNil ) ) 0 ) ) )"]
                         let qv1 = self.global_i64.get(0usize);
                         self.delta.insert_type_list_length((qv0, qv1));
@@ -832,14 +930,14 @@ fn test_edgecase3() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false || self.global_i64.has_pending();
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.t_nil_.clear_new();
                     self.type_list_length_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.t_nil_
                         .update_begin(&mut self.delta.t_nil_, &mut self.uf, self.latest_timestamp);
                     self.type_list_length_.update_begin(
@@ -868,8 +966,12 @@ fn test_edgecase3() {
                         &mut self.uf,
                         self.latest_timestamp,
                     );
-                    self.global_i64.update_finalize();
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.global_i64.update_finalize(self.latest_timestamp);
+                    changed |= self.t_nil_.has_new();
+                    changed |= self.type_list_length_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.t_nil_.deferred_update();
@@ -1169,14 +1271,16 @@ fn test_primitive_in_premise() {
             fn i64_sub012(a: i64, b: i64) -> impl Iterator<Item = (i64,)> {
                 a.checked_sub(b).map(|x| (x,)).into_iter()
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct ConstRelation {
+            pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(std::primitive::i64,), (Math, TimeStamp)>,
                 nofd_index_: runtime::IndexedSortedList<(), (std::primitive::i64, Math, TimeStamp)>,
                 i64_num_uprooted_at_latest_retain: usize,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for ConstRelation {
@@ -1197,10 +1301,35 @@ fn test_primitive_in_premise() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -1216,10 +1345,12 @@ fn test_primitive_in_premise() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -1244,8 +1375,13 @@ fn test_primitive_in_premise() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -1254,6 +1390,12 @@ fn test_primitive_in_premise() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -1308,14 +1450,11 @@ fn test_primitive_in_premise() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        self.all.sort_unstable_by_key(|&(x0, x1, timestamp)| ());
-                        unsafe {
-                            self.nofd_index_.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, timestamp)| (),
-                                |(x0, x1, timestamp)| (x0, x1, timestamp),
-                            );
-                        }
+                        self.nofd_index_.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, timestamp)| (),
+                            |(x0, x1, timestamp)| (x0, x1, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -1325,7 +1464,10 @@ fn test_primitive_in_premise() {
                 }
             }
             impl ConstRelation {
-                fn iter_all_0_to_1(&self, x0: std::primitive::i64) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(
+                    &self,
+                    (x0,): (std::primitive::i64,),
+                ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -1334,55 +1476,58 @@ fn test_primitive_in_premise() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (std::primitive::i64,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
+                    (x0,): (std::primitive::i64,),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.const_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: std::primitive::i64) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (std::primitive::i64,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
-                fn iter_all__to_0_1(&self) -> impl Iterator<Item = (std::primitive::i64, Math)> + use<'_> {
+                fn iter_all__to_0_1(
+                    &self,
+                    (): (),
+                ) -> impl Iterator<Item = (std::primitive::i64, Math)> + use<'_> {
                     self.nofd_index_
                         .iter(())
                         .map(|(x0, x1, _timestamp)| (x0, x1))
                 }
                 fn iter_old__to_0_1(
                     &self,
-                    latest_timestamp: TimeStamp,
+                    (): (),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (std::primitive::i64, Math)> + use<'_> {
                     self.nofd_index_
                         .iter(())
-                        .filter_map(move |(x0, x1, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x1))
-                        })
+                        .filter_map(move |(x0, x1, timestamp)| (timestamp <= since).then_some((x0, x1)))
                 }
-                fn check_(&self) -> bool {
-                    self.iter_all__to_0_1().next().is_some()
+                fn check_(&self, (): ()) -> bool {
+                    self.iter_all__to_0_1(()).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 const_: Vec<<ConstRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -1396,12 +1541,20 @@ fn test_primitive_in_premise() {
                     self.const_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Const(std::primitive::i64),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Math(Math),
@@ -1411,7 +1564,11 @@ fn test_primitive_in_premise() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Const(std::primitive::i64),
@@ -1431,8 +1588,9 @@ fn test_primitive_in_premise() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub math_: UnionFind<Math>,
             }
             impl Unification {
@@ -1445,34 +1603,42 @@ fn test_primitive_in_premise() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 pub const_: ConstRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qa, qv1) in self.const_.iter_new() {
-                        for (qb, qv3) in self.const_.iter_all__to_0_1() {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qa, qv1) in self.const_.iter_since(since, self.latest_timestamp) {
+                        for (qb, qv3) in self.const_.iter_all__to_0_1(()) {
                             for (qv4,) in i64_add012(qa, qb) {
-                                for (qv5,) in self.const_.iter_all_0_to_1(qv4) {
+                                for (qv5,) in self.const_.iter_all_0_to_1((qv4,)) {
                                     #[doc = "( rule ( ( Const a ) ( Const b ) ( Const ( + a b ) ) ) ( ( Const ( - a b ) ) ) )"]
                                     let (qv6,) = i64_sub012(qa, qb).next().unwrap();
-                                    let (qv7,) = self.const_.entry_0_to_1(qv6, &mut self.delta, &mut self.uf);
+                                    let (qv7,) =
+                                        self.const_
+                                            .entry_0_to_1((qv6,), &mut self.delta, &mut self.uf);
                                 }
                             }
                             for () in i64_ne01(qa, qb) {
@@ -1480,36 +1646,36 @@ fn test_primitive_in_premise() {
                                 let (qv28,) = i64_sub012(qa, qb).next().unwrap();
                                 let (qv29,) = self
                                     .const_
-                                    .entry_0_to_1(qv28, &mut self.delta, &mut self.uf);
+                                    .entry_0_to_1((qv28,), &mut self.delta, &mut self.uf);
                             }
-                            for (qa_2, qv9) in self.const_.iter_old__to_0_1(self.latest_timestamp) {
+                            for (qa_2, qv9) in self.const_.iter_old__to_0_1((), since) {
                                 for (qb_6,) in i64_add012(qa_2, qa) {
                                     if qb == qb_6 {
                                         #[doc = "( rule ( ( Const a ) ( Const b ) ( Const ( + a b ) ) ) ( ( Const ( - a b ) ) ) )"]
                                         let (qv14,) = i64_sub012(qa_2, qa).next().unwrap();
                                         let (qv15,) =
                                             self.const_
-                                                .entry_0_to_1(qv14, &mut self.delta, &mut self.uf);
+                                                .entry_0_to_1((qv14,), &mut self.delta, &mut self.uf);
                                     }
                                 }
                             }
                         }
-                        for (qa_2, qv9) in self.const_.iter_old__to_0_1(self.latest_timestamp) {
+                        for (qa_2, qv9) in self.const_.iter_old__to_0_1((), since) {
                             for () in i64_ne01(qa_2, qa) {
                                 #[doc = "( rule ( ( Const a ) ( Const b ) ( != a b ) ) ( ( Const ( - a b ) ) ) )"]
                                 let (qv34,) = i64_sub012(qa_2, qa).next().unwrap();
                                 let (qv35,) = self
                                     .const_
-                                    .entry_0_to_1(qv34, &mut self.delta, &mut self.uf);
+                                    .entry_0_to_1((qv34,), &mut self.delta, &mut self.uf);
                             }
-                            for (qb_3, qv19) in self.const_.iter_old__to_0_1(self.latest_timestamp) {
+                            for (qb_3, qv19) in self.const_.iter_old__to_0_1((), since) {
                                 for (qa_6,) in i64_add012(qa_2, qb_3) {
                                     if qa == qa_6 {
                                         #[doc = "( rule ( ( Const a ) ( Const b ) ( Const ( + a b ) ) ) ( ( Const ( - a b ) ) ) )"]
                                         let (qv22,) = i64_sub012(qa_2, qb_3).next().unwrap();
                                         let (qv23,) =
                                             self.const_
-                                                .entry_0_to_1(qv22, &mut self.delta, &mut self.uf);
+                                                .entry_0_to_1((qv22,), &mut self.delta, &mut self.uf);
                                     }
                                 }
                             }
@@ -1554,13 +1720,13 @@ fn test_primitive_in_premise() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false;
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.const_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.const_
                         .update_begin(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
                     loop {
@@ -1574,7 +1740,10 @@ fn test_primitive_in_premise() {
                     }
                     self.const_
                         .update_finalize(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.const_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.const_.deferred_update();
@@ -1786,17 +1955,18 @@ fn test_frontend_function() {
                 ],
                 relations: {
                     r0: Const { columns: [i64, Math], kind: Table, implicit_rules: {n0: [_, U]} },
-                    r1: evals-to { columns: [Math, i64], kind: Table, implicit_rules: {n0: [_, !]} },
+                    r1: Add { columns: [Math, Math, Math], kind: Table, implicit_rules: {n0: [_, _, U]} },
+                    r2: evals-to { columns: [Math, i64], kind: Table, implicit_rules: {n0: [_, !]} },
                 },
             }"#]]),
-        expected_tir: Some(expect![[r"
+        expected_tir: Some(expect![[r#"
             Trie {
                 map: {
-                    Primary(r1_New(*v1*, *v0*)): Trie {
+                    Primary(r2_New(*v1*, *v0*)): Trie {
                         map: {},
                     },
                 },
-            }"]]),
+            }"#]]),
         expected_lir: Some(expect![[r#"
             Theory {
                 name: None,
@@ -1813,6 +1983,13 @@ fn test_frontend_function() {
                         },
                     },
                     r1: RelationData {
+                        name: "Add",
+                        param_types: {c0: t1, c1: t1, c2: t1},
+                        kind: Table {
+                            index_to_info: {ir0: 0_1=>2:union},
+                        },
+                    },
+                    r2: RelationData {
                         name: "evals-to",
                         param_types: {c0: t1, c1: t0},
                         kind: Table {
@@ -1826,7 +2003,7 @@ fn test_frontend_function() {
                 },
                 global_variable_types: {},
                 rule_tries: [
-                    premise: [IterNew, r1(v1, v0)]
+                    premise: [IterNew, r2(v1, v0)]
                     meta: "( rule ( ( = value ( evals-to eclass ) ) ) ( ( union eclass ( Const value ) ) ) )"
                     actions: [
                         [Action::Insert, r0(v0, v1)],
@@ -2224,12 +2401,13 @@ fn hir_global() {
                     },
                 ],
                 relations: {
-                    r0: Add { columns: [Math, Math, Math], kind: Table, implicit_rules: {n0: [_, _, U]} },
-                    r1: Const { columns: [i64, Math], kind: Table, implicit_rules: {n0: [_, U]} },
-                    r2: Var { columns: [String, Math], kind: Table, implicit_rules: {n0: [_, U]} },
-                    r3: one { columns: [i64], kind: Global(g0), implicit_rules: {n0: [!]} },
-                    r4: g1 { columns: [String], kind: Global(g1), implicit_rules: {n0: [!]} },
-                    r5: g2 { columns: [String], kind: Global(g2), implicit_rules: {n0: [!]} },
+                    r0: Mul { columns: [Math, Math, Math], kind: Table, implicit_rules: {n0: [_, _, U]} },
+                    r1: Add { columns: [Math, Math, Math], kind: Table, implicit_rules: {n0: [_, _, U]} },
+                    r2: Const { columns: [i64, Math], kind: Table, implicit_rules: {n0: [_, U]} },
+                    r3: Var { columns: [String, Math], kind: Table, implicit_rules: {n0: [_, U]} },
+                    r4: one { columns: [i64], kind: Global(g0), implicit_rules: {n0: [!]} },
+                    r5: g1 { columns: [String], kind: Global(g1), implicit_rules: {n0: [!]} },
+                    r6: g2 { columns: [String], kind: Global(g2), implicit_rules: {n0: [!]} },
                 },
             }"#]]),
         expected_tir: None,
@@ -2243,37 +2421,44 @@ fn hir_global() {
                 },
                 relations: {
                     r0: RelationData {
-                        name: "Add",
+                        name: "Mul",
                         param_types: {c0: t2, c1: t2, c2: t2},
                         kind: Table {
                             index_to_info: {ir0: 0_1=>2:union},
                         },
                     },
                     r1: RelationData {
+                        name: "Add",
+                        param_types: {c0: t2, c1: t2, c2: t2},
+                        kind: Table {
+                            index_to_info: {ir0: 0_1=>2:union},
+                        },
+                    },
+                    r2: RelationData {
                         name: "Const",
                         param_types: {c0: t0, c1: t2},
                         kind: Table {
                             index_to_info: {ir0: 0=>1:union},
                         },
                     },
-                    r2: RelationData {
+                    r3: RelationData {
                         name: "Var",
                         param_types: {c0: t1, c1: t2},
                         kind: Table {
                             index_to_info: {ir0: 0=>1:union},
                         },
                     },
-                    r3: RelationData {
+                    r4: RelationData {
                         name: "g0",
                         param_types: {c0: t0},
                         kind: [Global, g0],
                     },
-                    r4: RelationData {
+                    r5: RelationData {
                         name: "g1",
                         param_types: {c0: t1},
                         kind: [Global, g1],
                     },
-                    r5: RelationData {
+                    r6: RelationData {
                         name: "g2",
                         param_types: {c0: t1},
                         kind: [Global, g2],
@@ -2282,16 +2467,10 @@ fn hir_global() {
                 rule_variables: {
                     [v0, qone]: t0,
                     [v1, qv1]: t2,
-                    [v10, qv10]: t1,
-                    [v11, qv11]: t2,
                     [v2, qv2]: t1,
                     [v3, qv3]: t2,
                     [v4, qv4]: t1,
                     [v5, qv5]: t2,
-                    [v6, qone_2]: t0,
-                    [v7, qv7]: t2,
-                    [v8, qv8]: t1,
-                    [v9, qv9]: t2,
                 },
                 global_variable_types: {
                     g0: t0,
@@ -2299,28 +2478,16 @@ fn hir_global() {
                     g2: t1,
                 },
                 rule_tries: [
-                    premise: [IterNew, r1(v0, v1)]
+                    premise: [IterNew, r2(v0, v1)]
                     then: [
-                        premise: [SemiJoin, r3(v0), ir_bogus]
+                        premise: [SemiJoin, r4(v0), ir_bogus]
                         meta: "( rewrite ( Const one ) ( Add ( Var \"a\" ) ( Var \"b\" ) ) )"
                         actions: [
-                            [Action::Entry, r5(v4) on ir_bogus],
-                            [Action::Entry, r4(v2) on ir_bogus],
-                            [Action::Entry, r2(v4, v5) on ir0],
-                            [Action::Entry, r2(v2, v3) on ir0],
-                            [Action::Insert, r0(v3, v5, v1)],
-                        ],
-                    ],
-                    premise: [IterNew, r3(v6)]
-                    then: [
-                        premise: [JoinOld, r1(v6, v7), ir0]
-                        meta: "( rewrite ( Const one ) ( Add ( Var \"a\" ) ( Var \"b\" ) ) )"
-                        actions: [
-                            [Action::Entry, r5(v10) on ir_bogus],
-                            [Action::Entry, r4(v8) on ir_bogus],
-                            [Action::Entry, r2(v10, v11) on ir0],
-                            [Action::Entry, r2(v8, v9) on ir0],
-                            [Action::Insert, r0(v9, v11, v7)],
+                            [Action::Entry, r6(v4) on ir_bogus],
+                            [Action::Entry, r5(v2) on ir_bogus],
+                            [Action::Entry, r3(v4, v5) on ir0],
+                            [Action::Entry, r3(v2, v3) on ir0],
+                            [Action::Insert, r1(v3, v5, v1)],
                         ],
                     ],
                 ],
@@ -2453,16 +2620,12 @@ fn regression_tir2() {
                 rule_variables: {
                     [v0, qx]: t1,
                     [v1, qv1]: t0,
-                    [v10, qv10]: t1,
-                    [v11, qv11]: t1,
                     [v2, qv2]: t1,
                     [v3, qv3]: t1,
                     [v4, qx_2]: t1,
                     [v5, qv5]: t0,
                     [v6, qv6]: t1,
                     [v7, qv7]: t1,
-                    [v8, qx_3]: t1,
-                    [v9, qv9]: t0,
                 },
                 global_variable_types: {
                     g0: t0,
@@ -2492,17 +2655,6 @@ fn regression_tir2() {
                             meta: "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"
                             actions: [
                                 [Action::Insert, r0(v4, v4, v7)],
-                            ],
-                        ],
-                    ],
-                    premise: [IterNew, r3(v9)]
-                    then: [
-                        premise: [JoinOld, r2(v9, v10), ir0]
-                        then: [
-                            premise: [JoinOld, r1(v8, v10, v11), ir1]
-                            meta: "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"
-                            actions: [
-                                [Action::Insert, r0(v8, v8, v11)],
                             ],
                         ],
                     ],
@@ -2537,12 +2689,14 @@ fn regression_tir2() {
         expected_codegen: Some(expect![[r#"
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct MulRelation {
+            pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for MulRelation {
@@ -2563,10 +2717,37 @@ fn regression_tir2() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -2585,10 +2766,12 @@ fn regression_tir2() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -2616,8 +2799,13 @@ fn regression_tir2() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -2626,6 +2814,12 @@ fn regression_tir2() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -2697,7 +2891,7 @@ fn regression_tir2() {
                 }
             }
             impl MulRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -2706,42 +2900,41 @@ fn regression_tir2() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.mul_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct PowRelation {
+            pub struct PowRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_1: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for PowRelation {
@@ -2762,10 +2955,37 @@ fn regression_tir2() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -2784,10 +3004,12 @@ fn regression_tir2() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -2815,8 +3037,13 @@ fn regression_tir2() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -2825,6 +3052,12 @@ fn regression_tir2() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -2887,14 +3120,12 @@ fn regression_tir2() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort010::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x1,),
-                                |(x0, x1, x2, timestamp)| (x0, x2, timestamp),
-                            );
-                        }
+                        <RowSort010<()>>::sort(&mut self.all);
+                        self.nofd_index_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x1,),
+                            |(x0, x1, x2, timestamp)| (x0, x2, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -2904,7 +3135,7 @@ fn regression_tir2() {
                 }
             }
             impl PowRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -2913,61 +3144,58 @@ fn regression_tir2() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.pow_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_1_to_0_2(&self, x1: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_1_to_0_2(&self, (x1,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
                         .map(|(x0, x2, _timestamp)| (x0, x2))
                 }
                 fn iter_old_1_to_0_2(
                     &self,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x1,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
-                        .filter_map(move |(x0, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x2))
-                        })
+                        .filter_map(move |(x0, x2, timestamp)| (timestamp <= since).then_some((x0, x2)))
                 }
-                fn check_1(&self, x1: Math) -> bool {
-                    self.iter_all_1_to_0_2(x1).next().is_some()
+                fn check_1(&self, (x1,): (Math,)) -> bool {
+                    self.iter_all_1_to_0_2((x1,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct ConstRelation {
+            pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(std::primitive::i64,), (Math, TimeStamp)>,
                 i64_num_uprooted_at_latest_retain: usize,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for ConstRelation {
@@ -2988,10 +3216,35 @@ fn regression_tir2() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -3007,10 +3260,12 @@ fn regression_tir2() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -3035,8 +3290,13 @@ fn regression_tir2() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -3045,6 +3305,12 @@ fn regression_tir2() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -3108,7 +3374,10 @@ fn regression_tir2() {
                 }
             }
             impl ConstRelation {
-                fn iter_all_0_to_1(&self, x0: std::primitive::i64) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(
+                    &self,
+                    (x0,): (std::primitive::i64,),
+                ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -3117,44 +3386,45 @@ fn regression_tir2() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (std::primitive::i64,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
+                    (x0,): (std::primitive::i64,),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.const_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: std::primitive::i64) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (std::primitive::i64,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
-                fn check_0_1(&self, x0: std::primitive::i64, x1: Math) -> bool {
-                    self.iter_all_0_to_1(x0)
+                fn check_0_1(&self, (x0, x1): (std::primitive::i64, Math)) -> bool {
+                    self.iter_all_0_to_1((x0,))
                         .next()
                         .is_some_and(|(y1,)| true && x1 == y1)
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 mul_: Vec<<MulRelation as Relation>::Row>,
                 pow_: Vec<<PowRelation as Relation>::Row>,
                 const_: Vec<<ConstRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -3176,14 +3446,22 @@ fn regression_tir2() {
                     self.const_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Mul(Eclass, Eclass),
                 Pow(Eclass, Eclass),
                 Const(std::primitive::i64),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Math(Math),
@@ -3193,7 +3471,11 @@ fn regression_tir2() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Mul(Box<Self>, Box<Self>),
@@ -3225,8 +3507,9 @@ fn regression_tir2() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub math_: UnionFind<Math>,
             }
             impl Unification {
@@ -3239,9 +3522,11 @@ fn regression_tir2() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 global_i64: GlobalVars<std::primitive::i64>,
@@ -3250,8 +3535,9 @@ fn regression_tir2() {
                 pub pow_: PowRelation,
                 pub const_: ConstRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
@@ -3280,34 +3566,29 @@ fn regression_tir2() {
                     theory.canonicalize();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qx, qv2, qv3) in self.pow_.iter_new() {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qx, qv2, qv3) in self.pow_.iter_since(since, self.latest_timestamp) {
                         if let qv1 = self.global_i64.get(0usize) {
-                            if self.const_.check_0_1(qv1, qv2) {
+                            if self.const_.check_0_1((qv1, qv2)) {
                                 #[doc = "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"]
                                 self.delta.insert_mul((qx, qx, qv3));
                             }
                         }
                     }
-                    for (qv5, qv6) in self.const_.iter_new() {
+                    for (qv5, qv6) in self.const_.iter_since(since, self.latest_timestamp) {
                         if qv5 == self.global_i64.get(0usize) {
-                            for (qx_2, qv7) in self.pow_.iter_old_1_to_0_2(qv6, self.latest_timestamp) {
+                            for (qx_2, qv7) in self.pow_.iter_old_1_to_0_2((qv6,), since) {
                                 #[doc = "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"]
                                 self.delta.insert_mul((qx_2, qx_2, qv7));
-                            }
-                        }
-                    }
-                    if let Some(qv9) = self.global_i64.get_new(0usize) {
-                        for (qv10,) in self.const_.iter_old_0_to_1(qv9, self.latest_timestamp) {
-                            for (qx_3, qv11) in self.pow_.iter_old_1_to_0_2(qv10, self.latest_timestamp) {
-                                #[doc = "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"]
-                                self.delta.insert_mul((qx_3, qx_3, qv11));
                             }
                         }
                     }
@@ -3358,15 +3639,16 @@ fn regression_tir2() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals =
+                        false || self.global_i64.has_pending() || self.global_math.has_pending();
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.mul_.clear_new();
                     self.pow_.clear_new();
                     self.const_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.mul_
                         .update_begin(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.pow_
@@ -3395,9 +3677,14 @@ fn regression_tir2() {
                     self.const_
                         .update_finalize(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
                     self.global_math.update(&mut self.uf.math_);
-                    self.global_i64.update_finalize();
-                    self.global_math.update_finalize();
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.global_i64.update_finalize(self.latest_timestamp);
+                    changed |= self.global_math.update_finalize(self.latest_timestamp);
+                    changed |= self.mul_.has_new();
+                    changed |= self.pow_.has_new();
+                    changed |= self.const_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.mul_.deferred_update();
@@ -3550,12 +3837,14 @@ fn regression_tir1() {
         expected_codegen: Some(expect![[r#"
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct SubRelation {
+            pub struct SubRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for SubRelation {
@@ -3576,10 +3865,37 @@ fn regression_tir1() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -3598,10 +3914,12 @@ fn regression_tir1() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -3629,8 +3947,13 @@ fn regression_tir1() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -3639,6 +3962,12 @@ fn regression_tir1() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -3710,7 +4039,7 @@ fn regression_tir1() {
                 }
             }
             impl SubRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -3719,42 +4048,41 @@ fn regression_tir1() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.sub_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct ConstRelation {
+            pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(std::primitive::i64,), (Math, TimeStamp)>,
                 i64_num_uprooted_at_latest_retain: usize,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for ConstRelation {
@@ -3775,10 +4103,35 @@ fn regression_tir1() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -3794,10 +4147,12 @@ fn regression_tir1() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -3822,8 +4177,13 @@ fn regression_tir1() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -3832,6 +4192,12 @@ fn regression_tir1() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -3895,7 +4261,10 @@ fn regression_tir1() {
                 }
             }
             impl ConstRelation {
-                fn iter_all_0_to_1(&self, x0: std::primitive::i64) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(
+                    &self,
+                    (x0,): (std::primitive::i64,),
+                ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -3904,38 +4273,39 @@ fn regression_tir1() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (std::primitive::i64,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
+                    (x0,): (std::primitive::i64,),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.const_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: std::primitive::i64) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (std::primitive::i64,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 sub_: Vec<<SubRelation as Relation>::Row>,
                 const_: Vec<<ConstRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -3953,13 +4323,21 @@ fn regression_tir1() {
                     self.const_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Sub(Eclass, Eclass),
                 Const(std::primitive::i64),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Math(Math),
@@ -3969,7 +4347,11 @@ fn regression_tir1() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Sub(Box<Self>, Box<Self>),
@@ -3995,8 +4377,9 @@ fn regression_tir1() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub math_: UnionFind<Math>,
             }
             impl Unification {
@@ -4009,17 +4392,20 @@ fn regression_tir1() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 global_i64: GlobalVars<std::primitive::i64>,
                 pub sub_: SubRelation,
                 pub const_: ConstRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
@@ -4027,21 +4413,24 @@ fn regression_tir1() {
                     theory.canonicalize();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qa, qa_2, qv1) in self.sub_.iter_new() {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qa, qa_2, qv1) in self.sub_.iter_since(since, self.latest_timestamp) {
                         if qa == qa_2 {
                             #[doc = "( rewrite ( Sub a a ) ( Const 0 ) )"]
                             let qv2 = self.global_i64.get(0usize);
                             self.delta.insert_const((qv2, qv1));
                         }
                     }
-                    for (qf, qg, qv5) in self.sub_.iter_new() {
+                    for (qf, qg, qv5) in self.sub_.iter_since(since, self.latest_timestamp) {
                         #[doc = "( rewrite ( Sub f g ) g )"]
                         self.uf.math_.union(qg, qv5);
                     }
@@ -4087,14 +4476,14 @@ fn regression_tir1() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false || self.global_i64.has_pending();
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.sub_.clear_new();
                     self.const_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.sub_
                         .update_begin(&mut self.delta.sub_, &mut self.uf, self.latest_timestamp);
                     self.const_
@@ -4115,8 +4504,12 @@ fn regression_tir1() {
                         .update_finalize(&mut self.delta.sub_, &mut self.uf, self.latest_timestamp);
                     self.const_
                         .update_finalize(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
-                    self.global_i64.update_finalize();
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.global_i64.update_finalize(self.latest_timestamp);
+                    changed |= self.sub_.has_new();
+                    changed |= self.const_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.sub_.deferred_update();
@@ -5127,14 +5520,16 @@ fn codegen_constant_propagation() {
             fn i64_mul012(a: i64, b: i64) -> impl Iterator<Item = (i64,)> {
                 a.checked_mul(b).map(|x| (x,)).into_iter()
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct AddRelation {
+            pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_0: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 nofd_index_1: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for AddRelation {
@@ -5155,10 +5550,37 @@ fn codegen_constant_propagation() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -5177,10 +5599,12 @@ fn codegen_constant_propagation() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -5208,8 +5632,13 @@ fn codegen_constant_propagation() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -5218,6 +5647,12 @@ fn codegen_constant_propagation() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -5280,22 +5715,18 @@ fn codegen_constant_propagation() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort100::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0,),
-                                |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
-                            );
-                        }
-                        RowSort010::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x1,),
-                                |(x0, x1, x2, timestamp)| (x0, x2, timestamp),
-                            );
-                        }
+                        <RowSort100<()>>::sort(&mut self.all);
+                        self.nofd_index_0.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0,),
+                            |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
+                        );
+                        <RowSort010<()>>::sort(&mut self.all);
+                        self.nofd_index_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x1,),
+                            |(x0, x1, x2, timestamp)| (x0, x2, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -5305,7 +5736,7 @@ fn codegen_constant_propagation() {
                 }
             }
             impl AddRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -5314,81 +5745,76 @@ fn codegen_constant_propagation() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.add_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_0_to_1_2(&self, x0: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_0_to_1_2(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
                         .map(|(x1, x2, _timestamp)| (x1, x2))
                 }
                 fn iter_old_0_to_1_2(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
-                        .filter_map(move |(x1, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x1, x2))
-                        })
+                        .filter_map(move |(x1, x2, timestamp)| (timestamp <= since).then_some((x1, x2)))
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1_2(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1_2((x0,)).next().is_some()
                 }
-                fn iter_all_1_to_0_2(&self, x1: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_1_to_0_2(&self, (x1,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
                         .map(|(x0, x2, _timestamp)| (x0, x2))
                 }
                 fn iter_old_1_to_0_2(
                     &self,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x1,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
-                        .filter_map(move |(x0, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x2))
-                        })
+                        .filter_map(move |(x0, x2, timestamp)| (timestamp <= since).then_some((x0, x2)))
                 }
-                fn check_1(&self, x1: Math) -> bool {
-                    self.iter_all_1_to_0_2(x1).next().is_some()
+                fn check_1(&self, (x1,): (Math,)) -> bool {
+                    self.iter_all_1_to_0_2((x1,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct MulRelation {
+            pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_0: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 nofd_index_1: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for MulRelation {
@@ -5409,10 +5835,37 @@ fn codegen_constant_propagation() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -5431,10 +5884,12 @@ fn codegen_constant_propagation() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -5462,8 +5917,13 @@ fn codegen_constant_propagation() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -5472,6 +5932,12 @@ fn codegen_constant_propagation() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -5534,22 +6000,18 @@ fn codegen_constant_propagation() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort100::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0,),
-                                |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
-                            );
-                        }
-                        RowSort010::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x1,),
-                                |(x0, x1, x2, timestamp)| (x0, x2, timestamp),
-                            );
-                        }
+                        <RowSort100<()>>::sort(&mut self.all);
+                        self.nofd_index_0.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0,),
+                            |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
+                        );
+                        <RowSort010<()>>::sort(&mut self.all);
+                        self.nofd_index_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x1,),
+                            |(x0, x1, x2, timestamp)| (x0, x2, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -5559,7 +6021,7 @@ fn codegen_constant_propagation() {
                 }
             }
             impl MulRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -5568,81 +6030,76 @@ fn codegen_constant_propagation() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.mul_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_0_to_1_2(&self, x0: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_0_to_1_2(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
                         .map(|(x1, x2, _timestamp)| (x1, x2))
                 }
                 fn iter_old_0_to_1_2(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
-                        .filter_map(move |(x1, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x1, x2))
-                        })
+                        .filter_map(move |(x1, x2, timestamp)| (timestamp <= since).then_some((x1, x2)))
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1_2(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1_2((x0,)).next().is_some()
                 }
-                fn iter_all_1_to_0_2(&self, x1: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_1_to_0_2(&self, (x1,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
                         .map(|(x0, x2, _timestamp)| (x0, x2))
                 }
                 fn iter_old_1_to_0_2(
                     &self,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x1,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
-                        .filter_map(move |(x0, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x2))
-                        })
+                        .filter_map(move |(x0, x2, timestamp)| (timestamp <= since).then_some((x0, x2)))
                 }
-                fn check_1(&self, x1: Math) -> bool {
-                    self.iter_all_1_to_0_2(x1).next().is_some()
+                fn check_1(&self, (x1,): (Math,)) -> bool {
+                    self.iter_all_1_to_0_2((x1,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct ConstRelation {
+            pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(std::primitive::i64,), (Math, TimeStamp)>,
                 nofd_index_1: runtime::IndexedSortedList<(Math,), (std::primitive::i64, TimeStamp)>,
                 i64_num_uprooted_at_latest_retain: usize,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for ConstRelation {
@@ -5663,10 +6120,35 @@ fn codegen_constant_propagation() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -5682,10 +6164,12 @@ fn codegen_constant_propagation() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -5710,8 +6194,13 @@ fn codegen_constant_propagation() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -5720,6 +6209,12 @@ fn codegen_constant_propagation() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -5775,13 +6270,11 @@ fn codegen_constant_propagation() {
                     if self.deferred {
                         self.deferred = false;
                         self.all.sort_unstable_by_key(|&(x0, x1, timestamp)| (x1,));
-                        unsafe {
-                            self.nofd_index_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, timestamp)| (x1,),
-                                |(x0, x1, timestamp)| (x0, timestamp),
-                            );
-                        }
+                        self.nofd_index_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, timestamp)| (x1,),
+                            |(x0, x1, timestamp)| (x0, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -5791,7 +6284,10 @@ fn codegen_constant_propagation() {
                 }
             }
             impl ConstRelation {
-                fn iter_all_0_to_1(&self, x0: std::primitive::i64) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(
+                    &self,
+                    (x0,): (std::primitive::i64,),
+                ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -5800,54 +6296,58 @@ fn codegen_constant_propagation() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (std::primitive::i64,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
+                    (x0,): (std::primitive::i64,),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.const_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: std::primitive::i64) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (std::primitive::i64,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
-                fn iter_all_1_to_0(&self, x1: Math) -> impl Iterator<Item = (std::primitive::i64,)> + use<'_> {
+                fn iter_all_1_to_0(
+                    &self,
+                    (x1,): (Math,),
+                ) -> impl Iterator<Item = (std::primitive::i64,)> + use<'_> {
                     self.nofd_index_1.iter((x1,)).map(|(x0, _timestamp)| (x0,))
                 }
                 fn iter_old_1_to_0(
                     &self,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x1,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (std::primitive::i64,)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
-                        .filter_map(move |(x0, timestamp)| (timestamp < latest_timestamp).then_some((x0,)))
+                        .filter_map(move |(x0, timestamp)| (timestamp <= since).then_some((x0,)))
                 }
-                fn check_1(&self, x1: Math) -> bool {
-                    self.iter_all_1_to_0(x1).next().is_some()
+                fn check_1(&self, (x1,): (Math,)) -> bool {
+                    self.iter_all_1_to_0((x1,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 add_: Vec<<AddRelation as Relation>::Row>,
                 mul_: Vec<<MulRelation as Relation>::Row>,
                 const_: Vec<<ConstRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -5869,14 +6369,22 @@ fn codegen_constant_propagation() {
                     self.const_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Add(Eclass, Eclass),
                 Mul(Eclass, Eclass),
                 Const(std::primitive::i64),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Math(Math),
@@ -5886,7 +6394,11 @@ fn codegen_constant_propagation() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Add(Box<Self>, Box<Self>),
@@ -5918,8 +6430,9 @@ fn codegen_constant_propagation() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub math_: UnionFind<Math>,
             }
             impl Unification {
@@ -5932,33 +6445,39 @@ fn codegen_constant_propagation() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 pub add_: AddRelation,
                 pub mul_: MulRelation,
                 pub const_: ConstRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qv2, qv4, qe) in self.add_.iter_new() {
-                        if self.const_.check_1(qv2) {
-                            for (qb,) in self.const_.iter_all_1_to_0(qv4) {
-                                for (qa,) in self.const_.iter_all_1_to_0(qv2) {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qv2, qv4, qe) in self.add_.iter_since(since, self.latest_timestamp) {
+                        if self.const_.check_1((qv2,)) {
+                            for (qb,) in self.const_.iter_all_1_to_0((qv4,)) {
+                                for (qa,) in self.const_.iter_all_1_to_0((qv2,)) {
                                     #[doc = "( rule ( ( = e ( Add ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( + a b ) ) ) ) )"]
                                     let (qv5,) = i64_add012(qa, qb).next().unwrap();
                                     self.delta.insert_const((qv5, qe));
@@ -5966,10 +6485,10 @@ fn codegen_constant_propagation() {
                             }
                         }
                     }
-                    for (qv20, qv22, qe_4) in self.mul_.iter_new() {
-                        if self.const_.check_1(qv20) {
-                            for (qb_4,) in self.const_.iter_all_1_to_0(qv22) {
-                                for (qa_4,) in self.const_.iter_all_1_to_0(qv20) {
+                    for (qv20, qv22, qe_4) in self.mul_.iter_since(since, self.latest_timestamp) {
+                        if self.const_.check_1((qv20,)) {
+                            for (qb_4,) in self.const_.iter_all_1_to_0((qv22,)) {
+                                for (qa_4,) in self.const_.iter_all_1_to_0((qv20,)) {
                                     #[doc = "( rule ( ( = e ( Mul ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( * a b ) ) ) ) )"]
                                     let (qv23,) = i64_mul012(qa_4, qb_4).next().unwrap();
                                     self.delta.insert_const((qv23, qe_4));
@@ -5977,30 +6496,30 @@ fn codegen_constant_propagation() {
                             }
                         }
                     }
-                    for (qa_2, qv8) in self.const_.iter_new() {
-                        for (qv10, qe_2) in self.add_.iter_old_0_to_1_2(qv8, self.latest_timestamp) {
-                            for (qb_2,) in self.const_.iter_all_1_to_0(qv10) {
+                    for (qa_2, qv8) in self.const_.iter_since(since, self.latest_timestamp) {
+                        for (qv10, qe_2) in self.add_.iter_old_0_to_1_2((qv8,), since) {
+                            for (qb_2,) in self.const_.iter_all_1_to_0((qv10,)) {
                                 #[doc = "( rule ( ( = e ( Add ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( + a b ) ) ) ) )"]
                                 let (qv11,) = i64_add012(qa_2, qb_2).next().unwrap();
                                 self.delta.insert_const((qv11, qe_2));
                             }
                         }
-                        for (qv14, qe_3) in self.add_.iter_old_1_to_0_2(qv8, self.latest_timestamp) {
-                            for (qa_3,) in self.const_.iter_old_1_to_0(qv14, self.latest_timestamp) {
+                        for (qv14, qe_3) in self.add_.iter_old_1_to_0_2((qv8,), since) {
+                            for (qa_3,) in self.const_.iter_old_1_to_0((qv14,), since) {
                                 #[doc = "( rule ( ( = e ( Add ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( + a b ) ) ) ) )"]
                                 let (qv17,) = i64_add012(qa_3, qa_2).next().unwrap();
                                 self.delta.insert_const((qv17, qe_3));
                             }
                         }
-                        for (qv28, qe_5) in self.mul_.iter_old_0_to_1_2(qv8, self.latest_timestamp) {
-                            for (qb_5,) in self.const_.iter_all_1_to_0(qv28) {
+                        for (qv28, qe_5) in self.mul_.iter_old_0_to_1_2((qv8,), since) {
+                            for (qb_5,) in self.const_.iter_all_1_to_0((qv28,)) {
                                 #[doc = "( rule ( ( = e ( Mul ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( * a b ) ) ) ) )"]
                                 let (qv29,) = i64_mul012(qa_2, qb_5).next().unwrap();
                                 self.delta.insert_const((qv29, qe_5));
                             }
                         }
-                        for (qv32, qe_6) in self.mul_.iter_old_1_to_0_2(qv8, self.latest_timestamp) {
-                            for (qa_6,) in self.const_.iter_old_1_to_0(qv32, self.latest_timestamp) {
+                        for (qv32, qe_6) in self.mul_.iter_old_1_to_0_2((qv8,), since) {
+                            for (qa_6,) in self.const_.iter_old_1_to_0((qv32,), since) {
                                 #[doc = "( rule ( ( = e ( Mul ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( * a b ) ) ) ) )"]
                                 let (qv35,) = i64_mul012(qa_6, qa_2).next().unwrap();
                                 self.delta.insert_const((qv35, qe_6));
@@ -6054,15 +6573,15 @@ fn codegen_constant_propagation() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false;
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.add_.clear_new();
                     self.mul_.clear_new();
                     self.const_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.add_
                         .update_begin(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
                     self.mul_
@@ -6090,7 +6609,12 @@ fn codegen_constant_propagation() {
                         .update_finalize(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.const_
                         .update_finalize(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.add_.has_new();
+                    changed |= self.mul_.has_new();
+                    changed |= self.const_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.add_.deferred_update();
@@ -6164,12 +6688,14 @@ fn codegen_commutative() {
         expected_codegen: Some(expect![[r#"
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct AddRelation {
+            pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for AddRelation {
@@ -6190,10 +6716,37 @@ fn codegen_commutative() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -6212,10 +6765,12 @@ fn codegen_commutative() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -6243,8 +6798,13 @@ fn codegen_commutative() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -6253,6 +6813,12 @@ fn codegen_commutative() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -6324,7 +6890,7 @@ fn codegen_commutative() {
                 }
             }
             impl AddRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -6333,39 +6899,38 @@ fn codegen_commutative() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.add_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 add_: Vec<<AddRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -6379,12 +6944,20 @@ fn codegen_commutative() {
                     self.add_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Add(Eclass, Eclass),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Math(Math),
@@ -6394,7 +6967,11 @@ fn codegen_commutative() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Add(Box<Self>, Box<Self>),
@@ -6417,8 +6994,9 @@ fn codegen_commutative() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub math_: UnionFind<Math>,
             }
             impl Unification {
@@ -6431,28 +7009,34 @@ fn codegen_commutative() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 pub add_: AddRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qa, qb, qe) in self.add_.iter_new() {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qa, qb, qe) in self.add_.iter_since(since, self.latest_timestamp) {
                         #[doc = "( rule ( ( = e ( Add a b ) ) ) ( ( union e ( Add b a ) ) ) )"]
                         self.delta.insert_add((qb, qa, qe));
                     }
@@ -6495,13 +7079,13 @@ fn codegen_commutative() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false;
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.add_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.add_
                         .update_begin(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
                     loop {
@@ -6515,7 +7099,10 @@ fn codegen_commutative() {
                     }
                     self.add_
                         .update_finalize(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.add_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.add_.deferred_update();
@@ -6641,12 +7228,14 @@ fn regression_entry2() {
         expected_codegen: Some(expect![[r#"
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct SubRelation {
+            pub struct SubRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for SubRelation {
@@ -6667,10 +7256,37 @@ fn regression_entry2() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -6689,10 +7305,12 @@ fn regression_entry2() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -6720,8 +7338,13 @@ fn regression_entry2() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -6730,6 +7353,12 @@ fn regression_entry2() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -6801,7 +7430,7 @@ fn regression_entry2() {
                 }
             }
             impl SubRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -6810,42 +7439,41 @@ fn regression_entry2() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.sub_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct ConstRelation {
+            pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(std::primitive::i64,), (Math, TimeStamp)>,
                 i64_num_uprooted_at_latest_retain: usize,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for ConstRelation {
@@ -6866,10 +7494,35 @@ fn regression_entry2() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -6885,10 +7538,12 @@ fn regression_entry2() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -6913,8 +7568,13 @@ fn regression_entry2() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -6923,6 +7583,12 @@ fn regression_entry2() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -6986,7 +7652,10 @@ fn regression_entry2() {
                 }
             }
             impl ConstRelation {
-                fn iter_all_0_to_1(&self, x0: std::primitive::i64) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(
+                    &self,
+                    (x0,): (std::primitive::i64,),
+                ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -6995,38 +7664,39 @@ fn regression_entry2() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (std::primitive::i64,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
+                    (x0,): (std::primitive::i64,),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.const_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: std::primitive::i64) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (std::primitive::i64,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 sub_: Vec<<SubRelation as Relation>::Row>,
                 const_: Vec<<ConstRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -7044,13 +7714,21 @@ fn regression_entry2() {
                     self.const_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Sub(Eclass, Eclass),
                 Const(std::primitive::i64),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Math(Math),
@@ -7060,7 +7738,11 @@ fn regression_entry2() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Sub(Box<Self>, Box<Self>),
@@ -7086,8 +7768,9 @@ fn regression_entry2() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub math_: UnionFind<Math>,
             }
             impl Unification {
@@ -7100,17 +7783,20 @@ fn regression_entry2() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 global_i64: GlobalVars<std::primitive::i64>,
                 pub sub_: SubRelation,
                 pub const_: ConstRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
@@ -7118,14 +7804,17 @@ fn regression_entry2() {
                     theory.canonicalize();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qa, qb, qv2) in self.sub_.iter_new() {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qa, qb, qv2) in self.sub_.iter_since(since, self.latest_timestamp) {
                         #[doc = "( rewrite ( Sub a b ) ( Const -1 ) )"]
                         let qv3 = self.global_i64.get(0usize);
                         self.delta.insert_const((qv3, qv2));
@@ -7172,14 +7861,14 @@ fn regression_entry2() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false || self.global_i64.has_pending();
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.sub_.clear_new();
                     self.const_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.sub_
                         .update_begin(&mut self.delta.sub_, &mut self.uf, self.latest_timestamp);
                     self.const_
@@ -7200,8 +7889,12 @@ fn regression_entry2() {
                         .update_finalize(&mut self.delta.sub_, &mut self.uf, self.latest_timestamp);
                     self.const_
                         .update_finalize(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
-                    self.global_i64.update_finalize();
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.global_i64.update_finalize(self.latest_timestamp);
+                    changed |= self.sub_.has_new();
+                    changed |= self.const_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.sub_.deferred_update();
@@ -7313,12 +8006,14 @@ fn regression_entry() {
         expected_codegen: Some(expect![[r#"
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct IntegralRelation {
+            pub struct IntegralRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for IntegralRelation {
@@ -7339,10 +8034,37 @@ fn regression_entry() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -7361,10 +8083,12 @@ fn regression_entry() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -7392,8 +8116,13 @@ fn regression_entry() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -7402,6 +8131,12 @@ fn regression_entry() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -7473,7 +8208,7 @@ fn regression_entry() {
                 }
             }
             impl IntegralRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -7482,41 +8217,40 @@ fn regression_entry() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.integral_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct AddRelation {
+            pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for AddRelation {
@@ -7537,10 +8271,37 @@ fn regression_entry() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -7559,10 +8320,12 @@ fn regression_entry() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -7590,8 +8353,13 @@ fn regression_entry() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -7600,6 +8368,12 @@ fn regression_entry() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -7671,7 +8445,7 @@ fn regression_entry() {
                 }
             }
             impl AddRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -7680,40 +8454,39 @@ fn regression_entry() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.add_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 integral_: Vec<<IntegralRelation as Relation>::Row>,
                 add_: Vec<<AddRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -7731,13 +8504,21 @@ fn regression_entry() {
                     self.add_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Integral(Eclass, Eclass),
                 Add(Eclass, Eclass),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Math(Math),
@@ -7747,7 +8528,11 @@ fn regression_entry() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Integral(Box<Self>, Box<Self>),
@@ -7776,8 +8561,9 @@ fn regression_entry() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub math_: UnionFind<Math>,
             }
             impl Unification {
@@ -7790,33 +8576,39 @@ fn regression_entry() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 pub integral_: IntegralRelation,
                 pub add_: AddRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qf, qg, qv2) in self.add_.iter_new() {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qf, qg, qv2) in self.add_.iter_since(since, self.latest_timestamp) {
                         #[doc = "( rewrite ( Add f g ) ( Add ( Integral f f ) g ) )"]
                         let (qv3,) = self
                             .integral_
-                            .entry_0_1_to_2(qf, qf, &mut self.delta, &mut self.uf);
+                            .entry_0_1_to_2((qf, qf), &mut self.delta, &mut self.uf);
                         self.delta.insert_add((qv3, qg, qv2));
                     }
                 }
@@ -7861,14 +8653,14 @@ fn regression_entry() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false;
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.integral_.clear_new();
                     self.add_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.integral_.update_begin(
                         &mut self.delta.integral_,
                         &mut self.uf,
@@ -7897,7 +8689,11 @@ fn regression_entry() {
                     );
                     self.add_
                         .update_finalize(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.integral_.has_new();
+                    changed |= self.add_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.integral_.deferred_update();
@@ -8002,12 +8798,14 @@ fn test_bind_variable_multiple_times() {
         expected_codegen: Some(expect![[r#"
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Foo);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct SameRelation {
+            pub struct SameRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Foo, Foo, Foo, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Foo, Foo), (Foo, TimeStamp)>,
                 foo_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for SameRelation {
@@ -8028,10 +8826,37 @@ fn test_bind_variable_multiple_times() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -8050,10 +8875,12 @@ fn test_bind_variable_multiple_times() {
                                 let changed = changed | (old_val != uf.foo_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.foo_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -8081,8 +8908,13 @@ fn test_bind_variable_multiple_times() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -8091,6 +8923,12 @@ fn test_bind_variable_multiple_times() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.foo_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -8162,7 +9000,7 @@ fn test_bind_variable_multiple_times() {
                 }
             }
             impl SameRelation {
-                fn iter_all_0_1_to_2(&self, x0: Foo, x1: Foo) -> impl Iterator<Item = (Foo,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Foo, Foo)) -> impl Iterator<Item = (Foo,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -8171,33 +9009,38 @@ fn test_bind_variable_multiple_times() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Foo,
-                    x1: Foo,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Foo, Foo),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Foo,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
-                fn entry_0_1_to_2(&self, x0: Foo, x1: Foo, delta: &mut Delta, uf: &mut Unification) -> (Foo,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                fn entry_0_1_to_2(
+                    &self,
+                    (x0, x1): (Foo, Foo),
+                    delta: &mut Delta,
+                    uf: &mut Unification,
+                ) -> (Foo,) {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.foo_.add_eclass();
                     delta.same_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Foo, x1: Foo) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Foo, Foo)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 same_: Vec<<SameRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -8211,12 +9054,20 @@ fn test_bind_variable_multiple_times() {
                     self.same_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Same(Eclass, Eclass),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Foo(Foo),
@@ -8226,7 +9077,11 @@ fn test_bind_variable_multiple_times() {
                     Eclass::Foo(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Same(Box<Self>, Box<Self>),
@@ -8249,8 +9104,9 @@ fn test_bind_variable_multiple_times() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub foo_: UnionFind<Foo>,
             }
             impl Unification {
@@ -8263,28 +9119,34 @@ fn test_bind_variable_multiple_times() {
                     self.foo_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 pub same_: SameRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qx, qx_2, qv1) in self.same_.iter_new() {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qx, qx_2, qv1) in self.same_.iter_since(since, self.latest_timestamp) {
                         if qx == qx_2 {
                             #[doc = "( rewrite ( Same x x ) x )"]
                             self.uf.foo_.union(qx, qv1);
@@ -8329,13 +9191,13 @@ fn test_bind_variable_multiple_times() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false;
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.same_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.same_
                         .update_begin(&mut self.delta.same_, &mut self.uf, self.latest_timestamp);
                     loop {
@@ -8349,7 +9211,10 @@ fn test_bind_variable_multiple_times() {
                     }
                     self.same_
                         .update_finalize(&mut self.delta.same_, &mut self.uf, self.latest_timestamp);
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.same_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.same_.deferred_update();
@@ -8417,10 +9282,13 @@ fn test_negative_i64_tokens() {
                     },
                 ],
                 relations: {
-                    r0: Const { columns: [i64, Math], kind: Table, implicit_rules: {n0: [_, U]} },
-                    r1: g0 { columns: [i64], kind: Global(g0), implicit_rules: {n0: [!]} },
-                    r2: neg_two { columns: [Math], kind: Global(g1), implicit_rules: {n0: [!]} },
-                    r3: g2 { columns: [i64], kind: Global(g2), implicit_rules: {n0: [!]} },
+                    r0: Mul { columns: [Math, Math, Math], kind: Table, implicit_rules: {n0: [_, _, U]} },
+                    r1: Add { columns: [Math, Math, Math], kind: Table, implicit_rules: {n0: [_, _, U]} },
+                    r2: Sub { columns: [Math, Math, Math], kind: Table, implicit_rules: {n0: [_, _, U]} },
+                    r3: Const { columns: [i64, Math], kind: Table, implicit_rules: {n0: [_, U]} },
+                    r4: g0 { columns: [i64], kind: Global(g0), implicit_rules: {n0: [!]} },
+                    r5: neg_two { columns: [Math], kind: Global(g1), implicit_rules: {n0: [!]} },
+                    r6: g2 { columns: [i64], kind: Global(g2), implicit_rules: {n0: [!]} },
                 },
             }"#]]),
         expected_tir: None,
@@ -8535,13 +9403,15 @@ fn codegen_variable_reuse_bug() {
         expected_codegen: Some(expect![[r#"
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct AddRelation {
+            pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_0_2: runtime::IndexedSortedList<(Math, Math), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for AddRelation {
@@ -8562,10 +9432,37 @@ fn codegen_variable_reuse_bug() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -8584,10 +9481,12 @@ fn codegen_variable_reuse_bug() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -8615,8 +9514,13 @@ fn codegen_variable_reuse_bug() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -8625,6 +9529,12 @@ fn codegen_variable_reuse_bug() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -8687,14 +9597,12 @@ fn codegen_variable_reuse_bug() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort101::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0_2.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0, x2),
-                                |(x0, x1, x2, timestamp)| (x1, timestamp),
-                            );
-                        }
+                        <RowSort101<()>>::sort(&mut self.all);
+                        self.nofd_index_0_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0, x2),
+                            |(x0, x1, x2, timestamp)| (x1, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -8704,7 +9612,7 @@ fn codegen_variable_reuse_bug() {
                 }
             }
             impl AddRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -8713,59 +9621,57 @@ fn codegen_variable_reuse_bug() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.add_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_0_2_to_1(&self, x0: Math, x2: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_2_to_1(&self, (x0, x2): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0_2
                         .iter((x0, x2))
                         .map(|(x1, _timestamp)| (x1,))
                 }
                 fn iter_old_0_2_to_1(
                     &self,
-                    x0: Math,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x2): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0_2
                         .iter((x0, x2))
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                fn check_0_2(&self, x0: Math, x2: Math) -> bool {
-                    self.iter_all_0_2_to_1(x0, x2).next().is_some()
+                fn check_0_2(&self, (x0, x2): (Math, Math)) -> bool {
+                    self.iter_all_0_2_to_1((x0, x2)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct ZeroRelation {
+            pub struct ZeroRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, TimeStamp)>,
                 fd_index_: runtime::HashMap<(), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for ZeroRelation {
@@ -8786,10 +9692,32 @@ fn codegen_variable_reuse_bug() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all.iter().copied().map(|(x0, _timestamp)| (x0,))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, timestamp)| (timestamp > since).then_some((x0,)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -8805,10 +9733,12 @@ fn codegen_variable_reuse_bug() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x0, y0));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x0), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -8832,8 +9762,13 @@ fn codegen_variable_reuse_bug() {
                             false
                         }
                     });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -8842,6 +9777,12 @@ fn codegen_variable_reuse_bug() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new
                         .extend(self.fd_index_.iter().filter_map(|(&(), &(x0, timestamp))| {
                             if timestamp == latest_timestamp {
@@ -8898,41 +9839,39 @@ fn codegen_variable_reuse_bug() {
                 }
             }
             impl ZeroRelation {
-                fn iter_all__to_0(&self) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all__to_0(&self, (): ()) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_
                         .get(&())
                         .into_iter()
                         .copied()
                         .map(|(x0, _timestamp)| (x0,))
                 }
-                fn iter_old__to_0(
-                    &self,
-                    latest_timestamp: TimeStamp,
-                ) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_old__to_0(&self, (): (), since: TimeStamp) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_
                         .get(&())
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x0, timestamp)| (timestamp < latest_timestamp).then_some((x0,)))
+                        .filter_map(move |(x0, timestamp)| (timestamp <= since).then_some((x0,)))
                 }
-                #[allow(unreachable_code)]
-                fn entry__to_0(&self, delta: &mut Delta, uf: &mut Unification) -> (Math,) {
-                    if let Some((x0,)) = self.iter_all__to_0().next() {
+                fn entry__to_0(&self, (): (), delta: &mut Delta, uf: &mut Unification) -> (Math,) {
+                    if let Some((x0,)) = self.iter_all__to_0(()).next() {
                         return (x0,);
                     }
                     let x0 = uf.math_.add_eclass();
                     delta.zero_.push((x0,));
                     (x0,)
                 }
-                fn check_(&self) -> bool {
-                    self.iter_all__to_0().next().is_some()
+                fn check_(&self, (): ()) -> bool {
+                    self.iter_all__to_0(()).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 add_: Vec<<AddRelation as Relation>::Row>,
                 zero_: Vec<<ZeroRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -8950,13 +9889,21 @@ fn codegen_variable_reuse_bug() {
                     self.zero_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Add(Eclass, Eclass),
                 Zero(),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Math(Math),
@@ -8966,7 +9913,11 @@ fn codegen_variable_reuse_bug() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Add(Box<Self>, Box<Self>),
@@ -8992,8 +9943,9 @@ fn codegen_variable_reuse_bug() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub math_: UnionFind<Math>,
             }
             impl Unification {
@@ -9006,17 +9958,20 @@ fn codegen_variable_reuse_bug() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 global_math: GlobalVars<Math>,
                 pub add_: AddRelation,
                 pub zero_: ZeroRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
@@ -9028,14 +9983,17 @@ fn codegen_variable_reuse_bug() {
                     theory.canonicalize();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qzerozero, qx, qzerozero_3) in self.add_.iter_new() {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qzerozero, qx, qzerozero_3) in self.add_.iter_since(since, self.latest_timestamp) {
                         if qzerozero == qzerozero_3 {
                             if qzerozero == self.global_math.get(0usize) {
                                 #[doc = "( rule ( ( = zero ( Add zero x ) ) ) ( ( union x ( Zero ) ) ) )"]
@@ -9043,10 +10001,10 @@ fn codegen_variable_reuse_bug() {
                             }
                         }
                     }
-                    if let Some(qzerozero_2) = self.global_math.get_new(0usize) {
-                        for (qx_2,) in
-                            self.add_
-                                .iter_old_0_2_to_1(qzerozero_2, qzerozero_2, self.latest_timestamp)
+                    if let Some(qzerozero_2) = self.global_math.get_since(0usize, since) {
+                        for (qx_2,) in self
+                            .add_
+                            .iter_old_0_2_to_1((qzerozero_2, qzerozero_2), since)
                         {
                             #[doc = "( rule ( ( = zero ( Add zero x ) ) ) ( ( union x ( Zero ) ) ) )"]
                             self.delta.insert_zero((qx_2,));
@@ -9094,14 +10052,14 @@ fn codegen_variable_reuse_bug() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false || self.global_math.has_pending();
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.add_.clear_new();
                     self.zero_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.add_
                         .update_begin(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
                     self.zero_
@@ -9123,8 +10081,12 @@ fn codegen_variable_reuse_bug() {
                     self.zero_
                         .update_finalize(&mut self.delta.zero_, &mut self.uf, self.latest_timestamp);
                     self.global_math.update(&mut self.uf.math_);
-                    self.global_math.update_finalize();
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.global_math.update_finalize(self.latest_timestamp);
+                    changed |= self.add_.has_new();
+                    changed |= self.zero_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.add_.deferred_update();
@@ -9199,12 +10161,14 @@ fn initial_exprs() {
         expected_codegen: Some(expect![[r#"
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct AddRelation {
+            pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for AddRelation {
@@ -9225,10 +10189,37 @@ fn initial_exprs() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -9247,10 +10238,12 @@ fn initial_exprs() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -9278,8 +10271,13 @@ fn initial_exprs() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -9288,6 +10286,12 @@ fn initial_exprs() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -9359,7 +10363,7 @@ fn initial_exprs() {
                 }
             }
             impl AddRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -9368,41 +10372,40 @@ fn initial_exprs() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.add_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct MulRelation {
+            pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for MulRelation {
@@ -9423,10 +10426,37 @@ fn initial_exprs() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -9445,10 +10475,12 @@ fn initial_exprs() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -9476,8 +10508,13 @@ fn initial_exprs() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -9486,6 +10523,12 @@ fn initial_exprs() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -9557,7 +10600,7 @@ fn initial_exprs() {
                 }
             }
             impl MulRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -9566,42 +10609,41 @@ fn initial_exprs() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.mul_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct ConstRelation {
+            pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(std::primitive::i64,), (Math, TimeStamp)>,
                 i64_num_uprooted_at_latest_retain: usize,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for ConstRelation {
@@ -9622,10 +10664,35 @@ fn initial_exprs() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -9641,10 +10708,12 @@ fn initial_exprs() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -9669,8 +10738,13 @@ fn initial_exprs() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -9679,6 +10753,12 @@ fn initial_exprs() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -9742,7 +10822,10 @@ fn initial_exprs() {
                 }
             }
             impl ConstRelation {
-                fn iter_all_0_to_1(&self, x0: std::primitive::i64) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(
+                    &self,
+                    (x0,): (std::primitive::i64,),
+                ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -9751,40 +10834,41 @@ fn initial_exprs() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (std::primitive::i64,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
+                    (x0,): (std::primitive::i64,),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.const_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: std::primitive::i64) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (std::primitive::i64,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct VarRelation {
+            pub struct VarRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(runtime::IString, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(runtime::IString,), (Math, TimeStamp)>,
                 string_num_uprooted_at_latest_retain: usize,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for VarRelation {
@@ -9805,10 +10889,35 @@ fn initial_exprs() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -9824,10 +10933,12 @@ fn initial_exprs() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -9852,8 +10963,13 @@ fn initial_exprs() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -9862,6 +10978,12 @@ fn initial_exprs() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -9925,7 +11047,10 @@ fn initial_exprs() {
                 }
             }
             impl VarRelation {
-                fn iter_all_0_to_1(&self, x0: runtime::IString) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(
+                    &self,
+                    (x0,): (runtime::IString,),
+                ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -9934,33 +11059,33 @@ fn initial_exprs() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: runtime::IString,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (runtime::IString,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_to_1(
                     &self,
-                    x0: runtime::IString,
+                    (x0,): (runtime::IString,),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.var_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: runtime::IString) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (runtime::IString,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 add_: Vec<<AddRelation as Relation>::Row>,
@@ -9968,6 +11093,7 @@ fn initial_exprs() {
                 const_: Vec<<ConstRelation as Relation>::Row>,
                 var_: Vec<<VarRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -9993,7 +11119,11 @@ fn initial_exprs() {
                     self.var_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Add(Eclass, Eclass),
@@ -10001,7 +11131,11 @@ fn initial_exprs() {
                 Const(std::primitive::i64),
                 Var(runtime::IString),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Math(Math),
@@ -10011,7 +11145,11 @@ fn initial_exprs() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Add(Box<Self>, Box<Self>),
@@ -10046,8 +11184,9 @@ fn initial_exprs() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub math_: UnionFind<Math>,
             }
             impl Unification {
@@ -10060,9 +11199,11 @@ fn initial_exprs() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 global_i64: GlobalVars<std::primitive::i64>,
@@ -10073,8 +11214,9 @@ fn initial_exprs() {
                 pub const_: ConstRelation,
                 pub var_: VarRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
@@ -10123,13 +11265,16 @@ fn initial_exprs() {
                     theory.canonicalize();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {}
+                pub fn apply_rules(&mut self, since: TimeStamp) {}
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
                 }
@@ -10178,16 +11323,19 @@ fn initial_exprs() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false
+                        || self.global_i64.has_pending()
+                        || self.global_string.has_pending()
+                        || self.global_math.has_pending();
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.add_.clear_new();
                     self.mul_.clear_new();
                     self.const_.clear_new();
                     self.var_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.add_
                         .update_begin(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
                     self.mul_
@@ -10223,10 +11371,16 @@ fn initial_exprs() {
                     self.var_
                         .update_finalize(&mut self.delta.var_, &mut self.uf, self.latest_timestamp);
                     self.global_math.update(&mut self.uf.math_);
-                    self.global_i64.update_finalize();
-                    self.global_string.update_finalize();
-                    self.global_math.update_finalize();
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.global_i64.update_finalize(self.latest_timestamp);
+                    changed |= self.global_string.update_finalize(self.latest_timestamp);
+                    changed |= self.global_math.update_finalize(self.latest_timestamp);
+                    changed |= self.add_.has_new();
+                    changed |= self.mul_.has_new();
+                    changed |= self.const_.has_new();
+                    changed |= self.var_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.add_.deferred_update();
@@ -10473,34 +11627,295 @@ fn codegen_bug1() {
             (sort T2)
             (relation Foo (T0 T1 T2))
         ",
-        expected_hir: Some(expect![[r"
+        expected_hir: Some(expect![[r#"
             Theory {
-                types: {},
+                types: {
+                    [t0, T0]: [symbolic],
+                    [t1, T1]: [symbolic],
+                    [t2, T2]: [symbolic],
+                },
                 symbolic_rules: [],
-                relations: {},
-            }"]]),
+                relations: {
+                    r0: Foo { columns: [T0, T1, T2], kind: Table, implicit_rules: {} },
+                },
+            }"#]]),
         expected_tir: None,
         expected_lir: None,
         expected_codegen: Some(expect![[r#"
             use oatlog::runtime::{self, *};
+            eclass_wrapper_ty!(T0);
+            eclass_wrapper_ty!(T1);
+            eclass_wrapper_ty!(T2);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            pub struct Delta {}
+            pub struct FooRelation {
+                new: Vec<<Self as Relation>::Row>,
+                all: Vec<(T0, T1, T2, TimeStamp)>,
+                nofd_index_0_1_2: runtime::IndexedSortedList<(T0, T1, T2), (TimeStamp,)>,
+                t0_num_uprooted_at_latest_retain: usize,
+                t1_num_uprooted_at_latest_retain: usize,
+                t2_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
+                deferred: bool,
+            }
+            impl Relation for FooRelation {
+                type Row = (T0, T1, T2);
+                type Unification = Unification;
+                type Enode = Enode;
+                type Eclass = Eclass;
+                const COST: u32 = 3u32;
+                fn new() -> Self {
+                    Self::default()
+                }
+                fn has_new(&self) -> bool {
+                    !self.new.is_empty()
+                }
+                fn clear_new(&mut self) {
+                    self.new.clear();
+                }
+                fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.new.iter().copied()
+                }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
+                fn len(&self) -> usize {
+                    self.all.len()
+                }
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
+                fn update_begin(
+                    &mut self,
+                    insertions: &[Self::Row],
+                    uf: &mut Unification,
+                    latest_timestamp: TimeStamp,
+                ) {
+                }
+                fn update(
+                    &mut self,
+                    insertions: &mut Vec<Self::Row>,
+                    uf: &mut Unification,
+                    latest_timestamp: TimeStamp,
+                ) -> bool {
+                    return false;
+                }
+                fn update_finalize(
+                    &mut self,
+                    insertions: &mut Vec<Self::Row>,
+                    uf: &mut Unification,
+                    latest_timestamp: TimeStamp,
+                ) {
+                    assert!(self.new.is_empty());
+                    let has_uproots = false
+                        || uf.t0_.num_uprooted() > 0
+                        || uf.t1_.num_uprooted() > 0
+                        || uf.t2_.num_uprooted() > 0;
+                    if insertions.is_empty() && !has_uproots {
+                        self.t0_num_uprooted_at_latest_retain = 0;
+                        self.t1_num_uprooted_at_latest_retain = 0;
+                        self.t2_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    assert_eq!(self.new.len(), 0);
+                    self.deferred_update();
+                    #[cfg(debug_assertions)]
+                    {
+                        let mut old: Vec<_> = self
+                            .nofd_index_0_1_2
+                            .iter_key_value()
+                            .map(|((x0, x1, x2), _)| (x0, x1, x2))
+                            .collect();
+                        let n = old.len();
+                        old.sort();
+                        old.dedup();
+                        assert_eq!(n, old.len(), "old contains only unique elements");
+                    }
+                    let mut any_uprooted = false;
+                    self.all.clear();
+                    for ((x0, x1, x2), (timestamp,)) in self.nofd_index_0_1_2.iter_key_value() {
+                        let canon = (uf.t0_.find(x0), uf.t1_.find(x1), uf.t2_.find(x2));
+                        if canon == (x0, x1, x2) {
+                            self.all.push((x0, x1, x2, timestamp));
+                        } else {
+                            any_uprooted = true;
+                            insertions.push(canon);
+                        }
+                    }
+                    self.new.extend(
+                        insertions
+                            .iter()
+                            .map(|&(x0, x1, x2)| (uf.t0_.find(x0), uf.t1_.find(x1), uf.t2_.find(x2)))
+                            .filter(|&(x0, x1, x2)| !self.nofd_index_0_1_2.contains_key(&(x0, x1, x2))),
+                    );
+                    RadixSortable::wrap(&mut self.new).voracious_sort();
+                    self.new.dedup();
+                    if !any_uprooted && self.new.is_empty() {
+                        insertions.clear();
+                        self.t0_num_uprooted_at_latest_retain = 0;
+                        self.t1_num_uprooted_at_latest_retain = 0;
+                        self.t2_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.all.extend(
+                        self.new
+                            .iter()
+                            .copied()
+                            .map(|(x0, x1, x2)| (x0, x1, x2, latest_timestamp)),
+                    );
+                    insertions.clear();
+                    #[cfg(debug_assertions)]
+                    {
+                        self.new.iter().for_each(|&(x0, x1, x2)| {
+                            assert_eq!(
+                                (x0, x1, x2,),
+                                (uf.t0_.find(x0), uf.t1_.find(x1), uf.t2_.find(x2),),
+                                "new is canonical"
+                            );
+                        });
+                        let mut new = self.new.clone();
+                        new.sort();
+                        new.dedup();
+                        assert_eq!(new.len(), self.new.len(), "new only has unique elements");
+                        self.all.iter().for_each(|&(x0, x1, x2, _timestamp)| {
+                            assert_eq!(
+                                (x0, x1, x2,),
+                                (uf.t0_.find(x0), uf.t1_.find(x1), uf.t2_.find(x2),),
+                                "all is canonical"
+                            );
+                        });
+                        let mut all_: Vec<_> = self.all.clone();
+                        all_.sort();
+                        all_.dedup();
+                        assert_eq!(all_.len(), self.all.len(), "all only has unique elements");
+                        let mut all_: Vec<_> = self
+                            .all
+                            .iter()
+                            .map(|&(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                            .collect();
+                        all_.sort();
+                        all_.dedup();
+                        assert_eq!(
+                            all_.len(),
+                            self.all.len(),
+                            "all does not have duplicate timestamps"
+                        );
+                    }
+                    self.deferred = true;
+                    self.t0_num_uprooted_at_latest_retain = 0;
+                    self.t1_num_uprooted_at_latest_retain = 0;
+                    self.t2_num_uprooted_at_latest_retain = 0;
+                }
+                fn deferred_update(&mut self) {
+                    if self.deferred {
+                        self.deferred = false;
+                        <RowSort111<()>>::sort(&mut self.all);
+                        self.nofd_index_0_1_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0, x1, x2),
+                            |(x0, x1, x2, timestamp)| (timestamp,),
+                        );
+                    }
+                }
+            }
+            impl FooRelation {
+                fn iter_all_0_1_2_to_(&self, (x0, x1, x2): (T0, T1, T2)) -> impl Iterator<Item = ()> + use<'_> {
+                    self.nofd_index_0_1_2
+                        .iter((x0, x1, x2))
+                        .map(|(_timestamp)| ())
+                }
+                fn iter_old_0_1_2_to_(
+                    &self,
+                    (x0, x1, x2): (T0, T1, T2),
+                    since: TimeStamp,
+                ) -> impl Iterator<Item = ()> + use<'_> {
+                    self.nofd_index_0_1_2
+                        .iter((x0, x1, x2))
+                        .filter_map(move |(timestamp,)| (timestamp <= since).then_some(()))
+                }
+                fn check_0_1_2(&self, (x0, x1, x2): (T0, T1, T2)) -> bool {
+                    self.iter_all_0_1_2_to_((x0, x1, x2)).next().is_some()
+                }
+            }
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Debug, Default)]
+            pub struct Delta {
+                foo_: Vec<<FooRelation as Relation>::Row>,
+            }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
                 }
                 fn has_new_inserts(&self) -> bool {
                     let mut has_new_inserts = false;
+                    has_new_inserts |= !self.foo_.is_empty();
                     has_new_inserts
                 }
+                pub fn insert_foo(&mut self, x: <FooRelation as Relation>::Row) {
+                    self.foo_.push(x);
+                }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {}
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
-            pub enum Eclass {}
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            pub enum Eclass {
+                T0(T0),
+                T1(T1),
+                T2(T2),
+            }
+            impl Into<Eclass> for T0 {
+                fn into(self) -> Eclass {
+                    Eclass::T0(self)
+                }
+            }
+            impl Into<Eclass> for T1 {
+                fn into(self) -> Eclass {
+                    Eclass::T1(self)
+                }
+            }
+            impl Into<Eclass> for T2 {
+                fn into(self) -> Eclass {
+                    Eclass::T2(self)
+                }
+            }
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {}
             impl EnodeInputs<Eclass> for Enode {
@@ -10514,40 +11929,59 @@ fn codegen_bug1() {
                     Some(match extract(self)? {})
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {}
+            pub struct Unification {
+                pub t0_: UnionFind<T0>,
+                pub t1_: UnionFind<T1>,
+                pub t2_: UnionFind<T2>,
+            }
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
+                    ret += self.t0_.num_uprooted();
+                    ret += self.t1_.num_uprooted();
+                    ret += self.t2_.num_uprooted();
                     ret
                 }
-                fn reset_num_uprooted(&mut self) {}
+                fn reset_num_uprooted(&mut self) {
+                    self.t0_.reset_num_uprooted();
+                    self.t1_.reset_num_uprooted();
+                    self.t2_.reset_num_uprooted();
+                }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub foo_: FooRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {}
+                pub fn apply_rules(&mut self, since: TimeStamp) {}
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
                 }
                 pub fn get_relation_entry_count(&self) -> std::collections::BTreeMap<&'static str, usize> {
-                    [].into_iter().collect()
+                    [("Foo", self.foo_.len())].into_iter().collect()
                 }
                 pub fn get_total_uf_count(&self) -> (usize, usize) {
                     self.get_uf_count()
@@ -10555,11 +11989,19 @@ fn codegen_bug1() {
                         .fold((0, 0), |(at, ar), (t, r)| (at + t, ar + r))
                 }
                 pub fn get_uf_count(&self) -> std::collections::BTreeMap<&'static str, (usize, usize)> {
-                    [].into_iter().collect()
+                    [
+                        ("T0", (self.uf.t0_.len(), self.uf.t0_.num_roots())),
+                        ("T1", (self.uf.t1_.len(), self.uf.t1_.num_roots())),
+                        ("T2", (self.uf.t2_.len(), self.uf.t2_.num_roots())),
+                    ]
+                    .into_iter()
+                    .collect()
                 }
                 #[allow(clippy::let_and_return)]
                 #[allow(unused_variables)]
-                pub fn serialize(&self, out: &mut Vec<(Enode, Eclass)>) {}
+                pub fn serialize(&self, out: &mut Vec<(Enode, Eclass)>) {
+                    self.foo_.serialize(out);
+                }
                 #[doc = r" Perform DAG extraction"]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
@@ -10577,21 +12019,67 @@ fn codegen_bug1() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
-                    self.latest_timestamp.0 += 1;
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false;
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
                     }
+                    self.latest_timestamp.0 += 1;
+                    self.foo_.clear_new();
+                    self.foo_
+                        .update_begin(&mut self.delta.foo_, &mut self.uf, self.latest_timestamp);
                     loop {
                         let mut progress = false;
+                        progress |= self
+                            .foo_
+                            .update(&mut self.delta.foo_, &mut self.uf, self.latest_timestamp);
                         if !progress {
                             break;
                         }
                     }
+                    self.foo_
+                        .update_finalize(&mut self.delta.foo_, &mut self.uf, self.latest_timestamp);
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.foo_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
-                fn deferred_update(&mut self) {}
+                fn deferred_update(&mut self) {
+                    self.foo_.deferred_update();
+                }
+            }
+            impl EclassProvider<T0> for Theory {
+                fn make(&mut self) -> T0 {
+                    self.uf.t0_.add_eclass()
+                }
+                fn find(&mut self, t: T0) -> T0 {
+                    self.uf.t0_.find(t)
+                }
+                fn union(&mut self, a: T0, b: T0) {
+                    self.uf.t0_.union(a, b);
+                }
+            }
+            impl EclassProvider<T1> for Theory {
+                fn make(&mut self) -> T1 {
+                    self.uf.t1_.add_eclass()
+                }
+                fn find(&mut self, t: T1) -> T1 {
+                    self.uf.t1_.find(t)
+                }
+                fn union(&mut self, a: T1, b: T1) {
+                    self.uf.t1_.union(a, b);
+                }
+            }
+            impl EclassProvider<T2> for Theory {
+                fn make(&mut self) -> T2 {
+                    self.uf.t2_.add_eclass()
+                }
+                fn find(&mut self, t: T2) -> T2 {
+                    self.uf.t2_.find(t)
+                }
+                fn union(&mut self, a: T2, b: T2) {
+                    self.uf.t2_.union(a, b);
+                }
             }
             impl std::ops::Deref for Theory {
                 type Target = Delta;
@@ -10619,64 +12107,340 @@ fn initial() {
             )
             (run 42)
         ",
-        expected_hir: Some(expect![[r"
+        expected_hir: Some(expect![[r#"
             Theory {
-                types: {},
+                types: {
+                    [t0, i64]: std::primitive::i64,
+                    [t1, Math]: [symbolic],
+                },
                 symbolic_rules: [],
-                relations: {},
-            }"]]),
+                relations: {
+                    r0: Const { columns: [i64, Math], kind: Table, implicit_rules: {n0: [_, U]} },
+                },
+            }"#]]),
         expected_tir: None,
         expected_lir: None,
         expected_codegen: Some(expect![[r#"
             use oatlog::runtime::{self, *};
+            eclass_wrapper_ty!(Math);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            pub struct Delta {}
+            pub struct ConstRelation {
+                new: Vec<<Self as Relation>::Row>,
+                all: Vec<(std::primitive::i64, Math, TimeStamp)>,
+                fd_index_0: runtime::HashMap<(std::primitive::i64,), (Math, TimeStamp)>,
+                i64_num_uprooted_at_latest_retain: usize,
+                math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
+                deferred: bool,
+            }
+            impl Relation for ConstRelation {
+                type Row = (std::primitive::i64, Math);
+                type Unification = Unification;
+                type Enode = Enode;
+                type Eclass = Eclass;
+                const COST: u32 = 2u32;
+                fn new() -> Self {
+                    Self::default()
+                }
+                fn has_new(&self) -> bool {
+                    !self.new.is_empty()
+                }
+                fn clear_new(&mut self) {
+                    self.new.clear();
+                }
+                fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.new.iter().copied()
+                }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
+                fn len(&self) -> usize {
+                    self.all.len()
+                }
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
+                fn update_begin(
+                    &mut self,
+                    insertions: &[Self::Row],
+                    uf: &mut Unification,
+                    latest_timestamp: TimeStamp,
+                ) {
+                    for &(mut x0, mut x1) in insertions {
+                        match self.fd_index_0.entry((x0,)) {
+                            runtime::HashMapEntry::Occupied(mut entry) => {
+                                let (y1, timestamp) = entry.get_mut();
+                                let changed = false;
+                                let old_val = *y1;
+                                let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
+                                if changed {
+                                    *timestamp = latest_timestamp;
+                                    self.dirty = true;
+                                }
+                            }
+                            runtime::HashMapEntry::Vacant(entry) => {
+                                entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+                fn update(
+                    &mut self,
+                    insertions: &mut Vec<Self::Row>,
+                    uf: &mut Unification,
+                    latest_timestamp: TimeStamp,
+                ) -> bool {
+                    if self.math_num_uprooted_at_latest_retain == uf.math_.num_uprooted() {
+                        return false;
+                    }
+                    let offset = insertions.len();
+                    self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
+                    self.fd_index_0
+                        .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            if uf.math_.is_root_mut(&mut x1) {
+                                true
+                            } else {
+                                insertions.push((x0, x1));
+                                false
+                            }
+                        });
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                fn update_finalize(
+                    &mut self,
+                    insertions: &mut Vec<Self::Row>,
+                    uf: &mut Unification,
+                    latest_timestamp: TimeStamp,
+                ) {
+                    assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
+                    self.new.extend(
+                        self.fd_index_0
+                            .iter()
+                            .filter_map(|(&(x0,), &(x1, timestamp))| {
+                                if timestamp == latest_timestamp {
+                                    Some((x0, x1))
+                                } else {
+                                    None
+                                }
+                            }),
+                    );
+                    self.new.sort_unstable();
+                    self.all.clear();
+                    self.all.extend(
+                        self.fd_index_0
+                            .iter()
+                            .map(|(&(x0,), &(x1, timestamp))| (x0, x1, timestamp)),
+                    );
+                    insertions.clear();
+                    #[cfg(debug_assertions)]
+                    {
+                        self.new.iter().for_each(|&(x0, x1)| {
+                            assert_eq!((x0, x1,), (x0, uf.math_.find(x1),), "new is canonical");
+                        });
+                        let mut new = self.new.clone();
+                        new.sort();
+                        new.dedup();
+                        assert_eq!(new.len(), self.new.len(), "new only has unique elements");
+                        self.all.iter().for_each(|&(x0, x1, _timestamp)| {
+                            assert_eq!((x0, x1,), (x0, uf.math_.find(x1),), "all is canonical");
+                        });
+                        let mut all_: Vec<_> = self.all.clone();
+                        all_.sort();
+                        all_.dedup();
+                        assert_eq!(all_.len(), self.all.len(), "all only has unique elements");
+                        let mut all_: Vec<_> = self
+                            .all
+                            .iter()
+                            .map(|&(x0, x1, _timestamp)| (x0, x1))
+                            .collect();
+                        all_.sort();
+                        all_.dedup();
+                        assert_eq!(
+                            all_.len(),
+                            self.all.len(),
+                            "all does not have duplicate timestamps"
+                        );
+                    }
+                    self.deferred = true;
+                    self.math_num_uprooted_at_latest_retain = 0;
+                }
+                fn deferred_update(&mut self) {
+                    if self.deferred {
+                        self.deferred = false;
+                    }
+                }
+                fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
+                    for (&(x0,), &(value, _timestamp)) in self.fd_index_0.iter() {
+                        out.push((Enode::Const(x0.into()), value.into()))
+                    }
+                }
+            }
+            impl ConstRelation {
+                fn iter_all_0_to_1(
+                    &self,
+                    (x0,): (std::primitive::i64,),
+                ) -> impl Iterator<Item = (Math,)> + use<'_> {
+                    self.fd_index_0
+                        .get(&(x0,))
+                        .into_iter()
+                        .copied()
+                        .map(|(x1, _timestamp)| (x1,))
+                }
+                fn iter_old_0_to_1(
+                    &self,
+                    (x0,): (std::primitive::i64,),
+                    since: TimeStamp,
+                ) -> impl Iterator<Item = (Math,)> + use<'_> {
+                    self.fd_index_0
+                        .get(&(x0,))
+                        .into_iter()
+                        .copied()
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
+                }
+                fn entry_0_to_1(
+                    &self,
+                    (x0,): (std::primitive::i64,),
+                    delta: &mut Delta,
+                    uf: &mut Unification,
+                ) -> (Math,) {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
+                        return (x1,);
+                    }
+                    let x1 = uf.math_.add_eclass();
+                    delta.const_.push((x0, x1));
+                    (x1,)
+                }
+                fn check_0(&self, (x0,): (std::primitive::i64,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
+                }
+            }
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Debug, Default)]
+            pub struct Delta {
+                const_: Vec<<ConstRelation as Relation>::Row>,
+            }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
                 }
                 fn has_new_inserts(&self) -> bool {
                     let mut has_new_inserts = false;
+                    has_new_inserts |= !self.const_.is_empty();
                     has_new_inserts
                 }
+                pub fn insert_const(&mut self, x: <ConstRelation as Relation>::Row) {
+                    self.const_.push(x);
+                }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
-            pub enum Enode {}
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            pub enum Enode {
+                Const(std::primitive::i64),
+            }
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
-            pub enum Eclass {}
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            pub enum Eclass {
+                Math(Math),
+            }
+            impl Into<Eclass> for Math {
+                fn into(self) -> Eclass {
+                    Eclass::Math(self)
+                }
+            }
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
-            pub enum ExtractExpr {}
+            pub enum ExtractExpr {
+                Const(std::primitive::i64),
+            }
             impl EnodeInputs<Eclass> for Enode {
                 fn inputs(self) -> Vec<Eclass> {
-                    match self {}
+                    match self {
+                        Enode::Const(x0) => vec![],
+                    }
                 }
             }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
-                    Some(match extract(self)? {})
+                    Some(match extract(self)? {
+                        Enode::Const(x0) => ExtractExpr::Const(x0),
+                    })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {}
+            pub struct Unification {
+                pub math_: UnionFind<Math>,
+            }
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
+                    ret += self.math_.num_uprooted();
                     ret
                 }
-                fn reset_num_uprooted(&mut self) {}
+                fn reset_num_uprooted(&mut self) {
+                    self.math_.reset_num_uprooted();
+                }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub const_: ConstRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
@@ -10685,18 +12449,21 @@ fn initial() {
                     }
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {}
+                pub fn apply_rules(&mut self, since: TimeStamp) {}
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
                 }
                 pub fn get_relation_entry_count(&self) -> std::collections::BTreeMap<&'static str, usize> {
-                    [].into_iter().collect()
+                    [("Const", self.const_.len())].into_iter().collect()
                 }
                 pub fn get_total_uf_count(&self) -> (usize, usize) {
                     self.get_uf_count()
@@ -10704,11 +12471,15 @@ fn initial() {
                         .fold((0, 0), |(at, ar), (t, r)| (at + t, ar + r))
                 }
                 pub fn get_uf_count(&self) -> std::collections::BTreeMap<&'static str, (usize, usize)> {
-                    [].into_iter().collect()
+                    [("Math", (self.uf.math_.len(), self.uf.math_.num_roots()))]
+                        .into_iter()
+                        .collect()
                 }
                 #[allow(clippy::let_and_return)]
                 #[allow(unused_variables)]
-                pub fn serialize(&self, out: &mut Vec<(Enode, Eclass)>) {}
+                pub fn serialize(&self, out: &mut Vec<(Enode, Eclass)>) {
+                    self.const_.serialize(out);
+                }
                 #[doc = r" Perform DAG extraction"]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
@@ -10726,21 +12497,45 @@ fn initial() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
-                    self.latest_timestamp.0 += 1;
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false;
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
                     }
+                    self.latest_timestamp.0 += 1;
+                    self.const_.clear_new();
+                    self.const_
+                        .update_begin(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
                     loop {
                         let mut progress = false;
+                        progress |=
+                            self.const_
+                                .update(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
                         if !progress {
                             break;
                         }
                     }
+                    self.const_
+                        .update_finalize(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.const_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
-                fn deferred_update(&mut self) {}
+                fn deferred_update(&mut self) {
+                    self.const_.deferred_update();
+                }
+            }
+            impl EclassProvider<Math> for Theory {
+                fn make(&mut self) -> Math {
+                    self.uf.math_.add_eclass()
+                }
+                fn find(&mut self, t: Math) -> Math {
+                    self.uf.math_.find(t)
+                }
+                fn union(&mut self, a: Math, b: Math) {
+                    self.uf.math_.union(a, b);
+                }
             }
             impl std::ops::Deref for Theory {
                 type Target = Delta;
@@ -10873,13 +12668,15 @@ fn test_primitives_simple() {
         expected_codegen : Some(expect![[r#"
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct MulRelation {
+            pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_1: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for MulRelation {
@@ -10900,10 +12697,37 @@ fn test_primitives_simple() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -10922,10 +12746,12 @@ fn test_primitives_simple() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -10953,8 +12779,13 @@ fn test_primitives_simple() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -10963,6 +12794,12 @@ fn test_primitives_simple() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -11025,14 +12862,12 @@ fn test_primitives_simple() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort010::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x1,),
-                                |(x0, x1, x2, timestamp)| (x0, x2, timestamp),
-                            );
-                        }
+                        <RowSort010<()>>::sort(&mut self.all);
+                        self.nofd_index_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x1,),
+                            |(x0, x1, x2, timestamp)| (x0, x2, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -11042,7 +12877,7 @@ fn test_primitives_simple() {
                 }
             }
             impl MulRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -11051,60 +12886,57 @@ fn test_primitives_simple() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.mul_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_1_to_0_2(&self, x1: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_1_to_0_2(&self, (x1,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
                         .map(|(x0, x2, _timestamp)| (x0, x2))
                 }
                 fn iter_old_1_to_0_2(
                     &self,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x1,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
-                        .filter_map(move |(x0, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x2))
-                        })
+                        .filter_map(move |(x0, x2, timestamp)| (timestamp <= since).then_some((x0, x2)))
                 }
-                fn check_1(&self, x1: Math) -> bool {
-                    self.iter_all_1_to_0_2(x1).next().is_some()
+                fn check_1(&self, (x1,): (Math,)) -> bool {
+                    self.iter_all_1_to_0_2((x1,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct AddRelation {
+            pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for AddRelation {
@@ -11125,10 +12957,37 @@ fn test_primitives_simple() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -11147,10 +13006,12 @@ fn test_primitives_simple() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -11178,8 +13039,13 @@ fn test_primitives_simple() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -11188,6 +13054,12 @@ fn test_primitives_simple() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -11259,7 +13131,7 @@ fn test_primitives_simple() {
                 }
             }
             impl AddRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -11268,42 +13140,41 @@ fn test_primitives_simple() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.add_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct ConstRelation {
+            pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(std::primitive::i64,), (Math, TimeStamp)>,
                 i64_num_uprooted_at_latest_retain: usize,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for ConstRelation {
@@ -11324,10 +13195,35 @@ fn test_primitives_simple() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -11343,10 +13239,12 @@ fn test_primitives_simple() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -11371,8 +13269,13 @@ fn test_primitives_simple() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -11381,6 +13284,12 @@ fn test_primitives_simple() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -11444,7 +13353,10 @@ fn test_primitives_simple() {
                 }
             }
             impl ConstRelation {
-                fn iter_all_0_to_1(&self, x0: std::primitive::i64) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(
+                    &self,
+                    (x0,): (std::primitive::i64,),
+                ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -11453,45 +13365,46 @@ fn test_primitives_simple() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (std::primitive::i64,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
+                    (x0,): (std::primitive::i64,),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.const_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: std::primitive::i64) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (std::primitive::i64,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
-                fn check_0_1(&self, x0: std::primitive::i64, x1: Math) -> bool {
-                    self.iter_all_0_to_1(x0)
+                fn check_0_1(&self, (x0, x1): (std::primitive::i64, Math)) -> bool {
+                    self.iter_all_0_to_1((x0,))
                         .next()
                         .is_some_and(|(y1,)| true && x1 == y1)
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct VarRelation {
+            pub struct VarRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(runtime::IString, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(runtime::IString,), (Math, TimeStamp)>,
                 string_num_uprooted_at_latest_retain: usize,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for VarRelation {
@@ -11512,10 +13425,35 @@ fn test_primitives_simple() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -11531,10 +13469,12 @@ fn test_primitives_simple() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -11559,8 +13499,13 @@ fn test_primitives_simple() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -11569,6 +13514,12 @@ fn test_primitives_simple() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -11632,7 +13583,10 @@ fn test_primitives_simple() {
                 }
             }
             impl VarRelation {
-                fn iter_all_0_to_1(&self, x0: runtime::IString) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(
+                    &self,
+                    (x0,): (runtime::IString,),
+                ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -11641,33 +13595,33 @@ fn test_primitives_simple() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: runtime::IString,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (runtime::IString,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_to_1(
                     &self,
-                    x0: runtime::IString,
+                    (x0,): (runtime::IString,),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.var_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: runtime::IString) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (runtime::IString,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 mul_: Vec<<MulRelation as Relation>::Row>,
@@ -11675,6 +13629,7 @@ fn test_primitives_simple() {
                 const_: Vec<<ConstRelation as Relation>::Row>,
                 var_: Vec<<VarRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -11700,7 +13655,11 @@ fn test_primitives_simple() {
                     self.var_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Mul(Eclass, Eclass),
@@ -11708,7 +13667,11 @@ fn test_primitives_simple() {
                 Const(std::primitive::i64),
                 Var(runtime::IString),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Math(Math),
@@ -11718,7 +13681,11 @@ fn test_primitives_simple() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Mul(Box<Self>, Box<Self>),
@@ -11753,8 +13720,9 @@ fn test_primitives_simple() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub math_: UnionFind<Math>,
             }
             impl Unification {
@@ -11767,9 +13735,11 @@ fn test_primitives_simple() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 global_i64: GlobalVars<std::primitive::i64>,
@@ -11780,8 +13750,9 @@ fn test_primitives_simple() {
                 pub const_: ConstRelation,
                 pub var_: VarRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
@@ -11801,77 +13772,53 @@ fn test_primitives_simple() {
                     theory.canonicalize();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qa, qv24, qv25) in self.mul_.iter_new() {
-                        if let qv23 = self.global_i64.get(2usize) {
-                            if self.const_.check_0_1(qv23, qv24) {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qa, qv13, qv14) in self.mul_.iter_since(since, self.latest_timestamp) {
+                        if let qv12 = self.global_i64.get(2usize) {
+                            if self.const_.check_0_1((qv12, qv13)) {
                                 #[doc = "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"]
-                                self.uf.math_.union(qv24, qv25);
+                                self.uf.math_.union(qv13, qv14);
                             }
                         }
                     }
-                    for (qone, qv1) in self.const_.iter_new() {
+                    for (qone, qv1) in self.const_.iter_since(since, self.latest_timestamp) {
                         if qone == self.global_i64.get(0usize) {
                             #[doc = "( rewrite ( Const 2 ) ( Add ( Var \"z\" ) ( Var \"z\" ) ) )"]
-                            let qv10 = self.global_string.get(1usize);
-                            let (qv11,) = self.var_.entry_0_to_1(qv10, &mut self.delta, &mut self.uf);
-                            self.delta.insert_add((qv11, qv11, qv1));
+                            let qv6 = self.global_string.get(1usize);
+                            let (qv7,) = self
+                                .var_
+                                .entry_0_to_1((qv6,), &mut self.delta, &mut self.uf);
+                            self.delta.insert_add((qv7, qv7, qv1));
                         }
                         if qone == self.global_i64.get(1usize) {
                             #[doc = "( rewrite ( Const one ) ( Add ( Var \"q\" ) ( Var \"q\" ) ) )"]
                             let qv2 = self.global_string.get(0usize);
-                            let (qv3,) = self.var_.entry_0_to_1(qv2, &mut self.delta, &mut self.uf);
+                            let (qv3,) = self
+                                .var_
+                                .entry_0_to_1((qv2,), &mut self.delta, &mut self.uf);
                             self.delta.insert_add((qv3, qv3, qv1));
                         }
                         if qone == self.global_i64.get(2usize) {
-                            for (qa_2, qv29) in self.mul_.iter_old_1_to_0_2(qv1, self.latest_timestamp) {
+                            for (qa_2, qv18) in self.mul_.iter_old_1_to_0_2((qv1,), since) {
                                 #[doc = "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"]
-                                self.uf.math_.union(qv1, qv29);
+                                self.uf.math_.union(qv1, qv18);
                             }
                         }
                     }
-                    for (qv16, qv17) in self.var_.iter_new() {
-                        if qv16 == self.global_string.get(2usize) {
+                    for (qv8, qv9) in self.var_.iter_since(since, self.latest_timestamp) {
+                        if qv8 == self.global_string.get(2usize) {
                             #[doc = "( rewrite ( Var \"x\" ) ( Var \"y\" ) )"]
-                            let qv18 = self.global_string.get(3usize);
-                            self.delta.insert_var((qv18, qv17));
-                        }
-                    }
-                    if let Some(qv12) = self.global_i64.get_new(0usize) {
-                        for (qv13,) in self.const_.iter_old_0_to_1(qv12, self.latest_timestamp) {
-                            #[doc = "( rewrite ( Const 2 ) ( Add ( Var \"z\" ) ( Var \"z\" ) ) )"]
-                            let qv14 = self.global_string.get(1usize);
-                            let (qv15,) = self.var_.entry_0_to_1(qv14, &mut self.delta, &mut self.uf);
-                            self.delta.insert_add((qv15, qv15, qv13));
-                        }
-                    }
-                    if let Some(qone_2) = self.global_i64.get_new(1usize) {
-                        for (qv5,) in self.const_.iter_old_0_to_1(qone_2, self.latest_timestamp) {
-                            #[doc = "( rewrite ( Const one ) ( Add ( Var \"q\" ) ( Var \"q\" ) ) )"]
-                            let qv6 = self.global_string.get(0usize);
-                            let (qv7,) = self.var_.entry_0_to_1(qv6, &mut self.delta, &mut self.uf);
-                            self.delta.insert_add((qv7, qv7, qv5));
-                        }
-                    }
-                    if let Some(qv19) = self.global_string.get_new(2usize) {
-                        for (qv20,) in self.var_.iter_old_0_to_1(qv19, self.latest_timestamp) {
-                            #[doc = "( rewrite ( Var \"x\" ) ( Var \"y\" ) )"]
-                            let qv21 = self.global_string.get(3usize);
-                            self.delta.insert_var((qv21, qv20));
-                        }
-                    }
-                    if let Some(qv31) = self.global_i64.get_new(2usize) {
-                        for (qv32,) in self.const_.iter_old_0_to_1(qv31, self.latest_timestamp) {
-                            for (qa_3, qv33) in self.mul_.iter_old_1_to_0_2(qv32, self.latest_timestamp) {
-                                #[doc = "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"]
-                                self.uf.math_.union(qv32, qv33);
-                            }
+                            let qv10 = self.global_string.get(3usize);
+                            self.delta.insert_var((qv10, qv9));
                         }
                     }
                 }
@@ -11923,16 +13870,19 @@ fn test_primitives_simple() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false
+                        || self.global_i64.has_pending()
+                        || self.global_string.has_pending()
+                        || self.global_math.has_pending();
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.mul_.clear_new();
                     self.add_.clear_new();
                     self.const_.clear_new();
                     self.var_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.mul_
                         .update_begin(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.add_
@@ -11968,10 +13918,16 @@ fn test_primitives_simple() {
                     self.var_
                         .update_finalize(&mut self.delta.var_, &mut self.uf, self.latest_timestamp);
                     self.global_math.update(&mut self.uf.math_);
-                    self.global_i64.update_finalize();
-                    self.global_string.update_finalize();
-                    self.global_math.update_finalize();
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.global_i64.update_finalize(self.latest_timestamp);
+                    changed |= self.global_string.update_finalize(self.latest_timestamp);
+                    changed |= self.global_math.update_finalize(self.latest_timestamp);
+                    changed |= self.mul_.has_new();
+                    changed |= self.add_.has_new();
+                    changed |= self.const_.has_new();
+                    changed |= self.var_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.mul_.deferred_update();
@@ -12197,14 +14153,16 @@ fn triangle_join() {
         expected_codegen: Some(expect![[r#"
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct FooRelation {
+            pub struct FooRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, TimeStamp)>,
                 nofd_index_0: runtime::IndexedSortedList<(Math,), (Math, TimeStamp)>,
                 nofd_index_0_1: runtime::IndexedSortedList<(Math, Math), (TimeStamp,)>,
                 nofd_index_1: runtime::IndexedSortedList<(Math,), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for FooRelation {
@@ -12225,10 +14183,35 @@ fn triangle_join() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -12251,13 +14234,13 @@ fn triangle_join() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    let has_uproots = false || uf.math_.num_uprooted() > 0;
+                    if insertions.is_empty() && !has_uproots {
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
                     assert_eq!(self.new.len(), 0);
-                    self.new.extend(
-                        insertions
-                            .iter()
-                            .map(|&(x0, x1)| (uf.math_.find(x0), uf.math_.find(x1)))
-                            .filter(|&(x0, x1)| !self.nofd_index_0_1.contains_key(&(x0, x1))),
-                    );
+                    self.deferred_update();
                     #[cfg(debug_assertions)]
                     {
                         let mut old: Vec<_> = self
@@ -12270,16 +14253,30 @@ fn triangle_join() {
                         old.dedup();
                         assert_eq!(n, old.len(), "old contains only unique elements");
                     }
+                    let mut any_uprooted = false;
+                    self.all.clear();
+                    for ((x0, x1), (timestamp,)) in self.nofd_index_0_1.iter_key_value() {
+                        let canon = (uf.math_.find(x0), uf.math_.find(x1));
+                        if canon == (x0, x1) {
+                            self.all.push((x0, x1, timestamp));
+                        } else {
+                            any_uprooted = true;
+                            insertions.push(canon);
+                        }
+                    }
+                    self.new.extend(
+                        insertions
+                            .iter()
+                            .map(|&(x0, x1)| (uf.math_.find(x0), uf.math_.find(x1)))
+                            .filter(|&(x0, x1)| !self.nofd_index_0_1.contains_key(&(x0, x1))),
+                    );
                     RadixSortable::wrap(&mut self.new).voracious_sort();
                     self.new.dedup();
-                    self.all.clear();
-                    self.all.extend(
-                        self.nofd_index_0_1
-                            .iter_key_value()
-                            .map(|((x0, x1), (timestamp,))| (uf.math_.find(x0), uf.math_.find(x1), timestamp)),
-                    );
-                    self.all.sort();
-                    self.all.dedup_by_key(|&mut (x0, x1, _timestamp)| (x0, x1));
+                    if !any_uprooted && self.new.is_empty() {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
                     self.all.extend(
                         self.new
                             .iter()
@@ -12330,89 +14327,84 @@ fn triangle_join() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort10::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, timestamp)| (x0,),
-                                |(x0, x1, timestamp)| (x1, timestamp),
-                            );
-                        }
-                        RowSort11::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, timestamp)| (x0, x1),
-                                |(x0, x1, timestamp)| (timestamp,),
-                            );
-                        }
-                        RowSort01::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, timestamp)| (x1,),
-                                |(x0, x1, timestamp)| (x0, timestamp),
-                            );
-                        }
+                        <RowSort10<()>>::sort(&mut self.all);
+                        self.nofd_index_0.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, timestamp)| (x0,),
+                            |(x0, x1, timestamp)| (x1, timestamp),
+                        );
+                        <RowSort11<()>>::sort(&mut self.all);
+                        self.nofd_index_0_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, timestamp)| (x0, x1),
+                            |(x0, x1, timestamp)| (timestamp,),
+                        );
+                        <RowSort01<()>>::sort(&mut self.all);
+                        self.nofd_index_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, timestamp)| (x1,),
+                            |(x0, x1, timestamp)| (x0, timestamp),
+                        );
                     }
                 }
             }
             impl FooRelation {
-                fn iter_all_0_to_1(&self, x0: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0.iter((x0,)).map(|(x1, _timestamp)| (x1,))
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
-                fn iter_all_0_1_to_(&self, x0: Math, x1: Math) -> impl Iterator<Item = ()> + use<'_> {
+                fn iter_all_0_1_to_(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = ()> + use<'_> {
                     self.nofd_index_0_1.iter((x0, x1)).map(|(_timestamp)| ())
                 }
                 fn iter_old_0_1_to_(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = ()> + use<'_> {
                     self.nofd_index_0_1
                         .iter((x0, x1))
-                        .filter_map(move |(timestamp,)| (timestamp < latest_timestamp).then_some(()))
+                        .filter_map(move |(timestamp,)| (timestamp <= since).then_some(()))
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_((x0, x1)).next().is_some()
                 }
-                fn iter_all_1_to_0(&self, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_1_to_0(&self, (x1,): (Math,)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_1.iter((x1,)).map(|(x0, _timestamp)| (x0,))
                 }
                 fn iter_old_1_to_0(
                     &self,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x1,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
-                        .filter_map(move |(x0, timestamp)| (timestamp < latest_timestamp).then_some((x0,)))
+                        .filter_map(move |(x0, timestamp)| (timestamp <= since).then_some((x0,)))
                 }
-                fn check_1(&self, x1: Math) -> bool {
-                    self.iter_all_1_to_0(x1).next().is_some()
+                fn check_1(&self, (x1,): (Math,)) -> bool {
+                    self.iter_all_1_to_0((x1,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct BarRelation {
+            pub struct BarRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, TimeStamp)>,
                 nofd_index_0: runtime::IndexedSortedList<(Math,), (Math, TimeStamp)>,
                 nofd_index_0_1: runtime::IndexedSortedList<(Math, Math), (TimeStamp,)>,
                 nofd_index_1: runtime::IndexedSortedList<(Math,), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for BarRelation {
@@ -12433,10 +14425,35 @@ fn triangle_join() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -12459,13 +14476,13 @@ fn triangle_join() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    let has_uproots = false || uf.math_.num_uprooted() > 0;
+                    if insertions.is_empty() && !has_uproots {
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
                     assert_eq!(self.new.len(), 0);
-                    self.new.extend(
-                        insertions
-                            .iter()
-                            .map(|&(x0, x1)| (uf.math_.find(x0), uf.math_.find(x1)))
-                            .filter(|&(x0, x1)| !self.nofd_index_0_1.contains_key(&(x0, x1))),
-                    );
+                    self.deferred_update();
                     #[cfg(debug_assertions)]
                     {
                         let mut old: Vec<_> = self
@@ -12478,16 +14495,30 @@ fn triangle_join() {
                         old.dedup();
                         assert_eq!(n, old.len(), "old contains only unique elements");
                     }
+                    let mut any_uprooted = false;
+                    self.all.clear();
+                    for ((x0, x1), (timestamp,)) in self.nofd_index_0_1.iter_key_value() {
+                        let canon = (uf.math_.find(x0), uf.math_.find(x1));
+                        if canon == (x0, x1) {
+                            self.all.push((x0, x1, timestamp));
+                        } else {
+                            any_uprooted = true;
+                            insertions.push(canon);
+                        }
+                    }
+                    self.new.extend(
+                        insertions
+                            .iter()
+                            .map(|&(x0, x1)| (uf.math_.find(x0), uf.math_.find(x1)))
+                            .filter(|&(x0, x1)| !self.nofd_index_0_1.contains_key(&(x0, x1))),
+                    );
                     RadixSortable::wrap(&mut self.new).voracious_sort();
                     self.new.dedup();
-                    self.all.clear();
-                    self.all.extend(
-                        self.nofd_index_0_1
-                            .iter_key_value()
-                            .map(|((x0, x1), (timestamp,))| (uf.math_.find(x0), uf.math_.find(x1), timestamp)),
-                    );
-                    self.all.sort();
-                    self.all.dedup_by_key(|&mut (x0, x1, _timestamp)| (x0, x1));
+                    if !any_uprooted && self.new.is_empty() {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
                     self.all.extend(
                         self.new
                             .iter()
@@ -12538,89 +14569,84 @@ fn triangle_join() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort10::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, timestamp)| (x0,),
-                                |(x0, x1, timestamp)| (x1, timestamp),
-                            );
-                        }
-                        RowSort11::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, timestamp)| (x0, x1),
-                                |(x0, x1, timestamp)| (timestamp,),
-                            );
-                        }
-                        RowSort01::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, timestamp)| (x1,),
-                                |(x0, x1, timestamp)| (x0, timestamp),
-                            );
-                        }
+                        <RowSort10<()>>::sort(&mut self.all);
+                        self.nofd_index_0.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, timestamp)| (x0,),
+                            |(x0, x1, timestamp)| (x1, timestamp),
+                        );
+                        <RowSort11<()>>::sort(&mut self.all);
+                        self.nofd_index_0_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, timestamp)| (x0, x1),
+                            |(x0, x1, timestamp)| (timestamp,),
+                        );
+                        <RowSort01<()>>::sort(&mut self.all);
+                        self.nofd_index_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, timestamp)| (x1,),
+                            |(x0, x1, timestamp)| (x0, timestamp),
+                        );
                     }
                 }
             }
             impl BarRelation {
-                fn iter_all_0_to_1(&self, x0: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0.iter((x0,)).map(|(x1, _timestamp)| (x1,))
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
-                fn iter_all_0_1_to_(&self, x0: Math, x1: Math) -> impl Iterator<Item = ()> + use<'_> {
+                fn iter_all_0_1_to_(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = ()> + use<'_> {
                     self.nofd_index_0_1.iter((x0, x1)).map(|(_timestamp)| ())
                 }
                 fn iter_old_0_1_to_(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = ()> + use<'_> {
                     self.nofd_index_0_1
                         .iter((x0, x1))
-                        .filter_map(move |(timestamp,)| (timestamp < latest_timestamp).then_some(()))
+                        .filter_map(move |(timestamp,)| (timestamp <= since).then_some(()))
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_((x0, x1)).next().is_some()
                 }
-                fn iter_all_1_to_0(&self, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_1_to_0(&self, (x1,): (Math,)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_1.iter((x1,)).map(|(x0, _timestamp)| (x0,))
                 }
                 fn iter_old_1_to_0(
                     &self,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x1,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
-                        .filter_map(move |(x0, timestamp)| (timestamp < latest_timestamp).then_some((x0,)))
+                        .filter_map(move |(x0, timestamp)| (timestamp <= since).then_some((x0,)))
                 }
-                fn check_1(&self, x1: Math) -> bool {
-                    self.iter_all_1_to_0(x1).next().is_some()
+                fn check_1(&self, (x1,): (Math,)) -> bool {
+                    self.iter_all_1_to_0((x1,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct BazRelation {
+            pub struct BazRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, TimeStamp)>,
                 nofd_index_0: runtime::IndexedSortedList<(Math,), (Math, TimeStamp)>,
                 nofd_index_0_1: runtime::IndexedSortedList<(Math, Math), (TimeStamp,)>,
                 nofd_index_1: runtime::IndexedSortedList<(Math,), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for BazRelation {
@@ -12641,10 +14667,35 @@ fn triangle_join() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -12667,13 +14718,13 @@ fn triangle_join() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    let has_uproots = false || uf.math_.num_uprooted() > 0;
+                    if insertions.is_empty() && !has_uproots {
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
                     assert_eq!(self.new.len(), 0);
-                    self.new.extend(
-                        insertions
-                            .iter()
-                            .map(|&(x0, x1)| (uf.math_.find(x0), uf.math_.find(x1)))
-                            .filter(|&(x0, x1)| !self.nofd_index_0_1.contains_key(&(x0, x1))),
-                    );
+                    self.deferred_update();
                     #[cfg(debug_assertions)]
                     {
                         let mut old: Vec<_> = self
@@ -12686,16 +14737,30 @@ fn triangle_join() {
                         old.dedup();
                         assert_eq!(n, old.len(), "old contains only unique elements");
                     }
+                    let mut any_uprooted = false;
+                    self.all.clear();
+                    for ((x0, x1), (timestamp,)) in self.nofd_index_0_1.iter_key_value() {
+                        let canon = (uf.math_.find(x0), uf.math_.find(x1));
+                        if canon == (x0, x1) {
+                            self.all.push((x0, x1, timestamp));
+                        } else {
+                            any_uprooted = true;
+                            insertions.push(canon);
+                        }
+                    }
+                    self.new.extend(
+                        insertions
+                            .iter()
+                            .map(|&(x0, x1)| (uf.math_.find(x0), uf.math_.find(x1)))
+                            .filter(|&(x0, x1)| !self.nofd_index_0_1.contains_key(&(x0, x1))),
+                    );
                     RadixSortable::wrap(&mut self.new).voracious_sort();
                     self.new.dedup();
-                    self.all.clear();
-                    self.all.extend(
-                        self.nofd_index_0_1
-                            .iter_key_value()
-                            .map(|((x0, x1), (timestamp,))| (uf.math_.find(x0), uf.math_.find(x1), timestamp)),
-                    );
-                    self.all.sort();
-                    self.all.dedup_by_key(|&mut (x0, x1, _timestamp)| (x0, x1));
+                    if !any_uprooted && self.new.is_empty() {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
                     self.all.extend(
                         self.new
                             .iter()
@@ -12746,87 +14811,82 @@ fn triangle_join() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort10::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, timestamp)| (x0,),
-                                |(x0, x1, timestamp)| (x1, timestamp),
-                            );
-                        }
-                        RowSort11::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, timestamp)| (x0, x1),
-                                |(x0, x1, timestamp)| (timestamp,),
-                            );
-                        }
-                        RowSort01::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, timestamp)| (x1,),
-                                |(x0, x1, timestamp)| (x0, timestamp),
-                            );
-                        }
+                        <RowSort10<()>>::sort(&mut self.all);
+                        self.nofd_index_0.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, timestamp)| (x0,),
+                            |(x0, x1, timestamp)| (x1, timestamp),
+                        );
+                        <RowSort11<()>>::sort(&mut self.all);
+                        self.nofd_index_0_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, timestamp)| (x0, x1),
+                            |(x0, x1, timestamp)| (timestamp,),
+                        );
+                        <RowSort01<()>>::sort(&mut self.all);
+                        self.nofd_index_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, timestamp)| (x1,),
+                            |(x0, x1, timestamp)| (x0, timestamp),
+                        );
                     }
                 }
             }
             impl BazRelation {
-                fn iter_all_0_to_1(&self, x0: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0.iter((x0,)).map(|(x1, _timestamp)| (x1,))
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
-                fn iter_all_0_1_to_(&self, x0: Math, x1: Math) -> impl Iterator<Item = ()> + use<'_> {
+                fn iter_all_0_1_to_(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = ()> + use<'_> {
                     self.nofd_index_0_1.iter((x0, x1)).map(|(_timestamp)| ())
                 }
                 fn iter_old_0_1_to_(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = ()> + use<'_> {
                     self.nofd_index_0_1
                         .iter((x0, x1))
-                        .filter_map(move |(timestamp,)| (timestamp < latest_timestamp).then_some(()))
+                        .filter_map(move |(timestamp,)| (timestamp <= since).then_some(()))
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_((x0, x1)).next().is_some()
                 }
-                fn iter_all_1_to_0(&self, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_1_to_0(&self, (x1,): (Math,)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_1.iter((x1,)).map(|(x0, _timestamp)| (x0,))
                 }
                 fn iter_old_1_to_0(
                     &self,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x1,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
-                        .filter_map(move |(x0, timestamp)| (timestamp < latest_timestamp).then_some((x0,)))
+                        .filter_map(move |(x0, timestamp)| (timestamp <= since).then_some((x0,)))
                 }
-                fn check_1(&self, x1: Math) -> bool {
-                    self.iter_all_1_to_0(x1).next().is_some()
+                fn check_1(&self, (x1,): (Math,)) -> bool {
+                    self.iter_all_1_to_0((x1,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct TriangleRelation {
+            pub struct TriangleRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 nofd_index_0_1_2: runtime::IndexedSortedList<(Math, Math, Math), (TimeStamp,)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for TriangleRelation {
@@ -12847,10 +14907,37 @@ fn triangle_join() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -12873,13 +14960,13 @@ fn triangle_join() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    let has_uproots = false || uf.math_.num_uprooted() > 0;
+                    if insertions.is_empty() && !has_uproots {
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
                     assert_eq!(self.new.len(), 0);
-                    self.new.extend(
-                        insertions
-                            .iter()
-                            .map(|&(x0, x1, x2)| (uf.math_.find(x0), uf.math_.find(x1), uf.math_.find(x2)))
-                            .filter(|&(x0, x1, x2)| !self.nofd_index_0_1_2.contains_key(&(x0, x1, x2))),
-                    );
+                    self.deferred_update();
                     #[cfg(debug_assertions)]
                     {
                         let mut old: Vec<_> = self
@@ -12892,22 +14979,30 @@ fn triangle_join() {
                         old.dedup();
                         assert_eq!(n, old.len(), "old contains only unique elements");
                     }
+                    let mut any_uprooted = false;
+                    self.all.clear();
+                    for ((x0, x1, x2), (timestamp,)) in self.nofd_index_0_1_2.iter_key_value() {
+                        let canon = (uf.math_.find(x0), uf.math_.find(x1), uf.math_.find(x2));
+                        if canon == (x0, x1, x2) {
+                            self.all.push((x0, x1, x2, timestamp));
+                        } else {
+                            any_uprooted = true;
+                            insertions.push(canon);
+                        }
+                    }
+                    self.new.extend(
+                        insertions
+                            .iter()
+                            .map(|&(x0, x1, x2)| (uf.math_.find(x0), uf.math_.find(x1), uf.math_.find(x2)))
+                            .filter(|&(x0, x1, x2)| !self.nofd_index_0_1_2.contains_key(&(x0, x1, x2))),
+                    );
                     RadixSortable::wrap(&mut self.new).voracious_sort();
                     self.new.dedup();
-                    self.all.clear();
-                    self.all.extend(self.nofd_index_0_1_2.iter_key_value().map(
-                        |((x0, x1, x2), (timestamp,))| {
-                            (
-                                uf.math_.find(x0),
-                                uf.math_.find(x1),
-                                uf.math_.find(x2),
-                                timestamp,
-                            )
-                        },
-                    ));
-                    self.all.sort();
-                    self.all
-                        .dedup_by_key(|&mut (x0, x1, x2, _timestamp)| (x0, x1, x2));
+                    if !any_uprooted && self.new.is_empty() {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
                     self.all.extend(
                         self.new
                             .iter()
@@ -12958,23 +15053,19 @@ fn triangle_join() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort111::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0_1_2.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0, x1, x2),
-                                |(x0, x1, x2, timestamp)| (timestamp,),
-                            );
-                        }
+                        <RowSort111<()>>::sort(&mut self.all);
+                        self.nofd_index_0_1_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0, x1, x2),
+                            |(x0, x1, x2, timestamp)| (timestamp,),
+                        );
                     }
                 }
             }
             impl TriangleRelation {
                 fn iter_all_0_1_2_to_(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    x2: Math,
+                    (x0, x1, x2): (Math, Math, Math),
                 ) -> impl Iterator<Item = ()> + use<'_> {
                     self.nofd_index_0_1_2
                         .iter((x0, x1, x2))
@@ -12982,19 +15073,18 @@ fn triangle_join() {
                 }
                 fn iter_old_0_1_2_to_(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1, x2): (Math, Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = ()> + use<'_> {
                     self.nofd_index_0_1_2
                         .iter((x0, x1, x2))
-                        .filter_map(move |(timestamp,)| (timestamp < latest_timestamp).then_some(()))
+                        .filter_map(move |(timestamp,)| (timestamp <= since).then_some(()))
                 }
-                fn check_0_1_2(&self, x0: Math, x1: Math, x2: Math) -> bool {
-                    self.iter_all_0_1_2_to_(x0, x1, x2).next().is_some()
+                fn check_0_1_2(&self, (x0, x1, x2): (Math, Math, Math)) -> bool {
+                    self.iter_all_0_1_2_to_((x0, x1, x2)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 foo_: Vec<<FooRelation as Relation>::Row>,
@@ -13002,6 +15092,7 @@ fn triangle_join() {
                 baz_: Vec<<BazRelation as Relation>::Row>,
                 triangle_: Vec<<TriangleRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -13027,10 +15118,18 @@ fn triangle_join() {
                     self.triangle_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {}
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Math(Math),
@@ -13040,7 +15139,11 @@ fn triangle_join() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {}
             impl EnodeInputs<Eclass> for Enode {
@@ -13054,8 +15157,9 @@ fn triangle_join() {
                     Some(match extract(self)? {})
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub math_: UnionFind<Math>,
             }
             impl Unification {
@@ -13068,9 +15172,11 @@ fn triangle_join() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 pub foo_: FooRelation,
@@ -13078,44 +15184,48 @@ fn triangle_join() {
                 pub baz_: BazRelation,
                 pub triangle_: TriangleRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qa, qb) in self.foo_.iter_new() {
-                        if self.bar_.check_0(qb) {
-                            for (qc,) in self.baz_.iter_all_1_to_0(qa) {
-                                if self.bar_.check_0_1(qb, qc) {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qa, qb) in self.foo_.iter_since(since, self.latest_timestamp) {
+                        if self.bar_.check_0((qb,)) {
+                            for (qc,) in self.baz_.iter_all_1_to_0((qa,)) {
+                                if self.bar_.check_0_1((qb, qc)) {
                                     #[doc = "( rule ( ( Foo a b ) ( Bar b c ) ( Baz c a ) ) ( ( Triangle a b c ) ) )"]
                                     self.delta.insert_triangle((qa, qb, qc));
                                 }
                             }
                         }
                     }
-                    for (qb_2, qc_2) in self.bar_.iter_new() {
-                        if self.baz_.check_0(qc_2) {
-                            for (qa_2,) in self.foo_.iter_old_1_to_0(qb_2, self.latest_timestamp) {
-                                if self.baz_.check_0_1(qc_2, qa_2) {
+                    for (qb_2, qc_2) in self.bar_.iter_since(since, self.latest_timestamp) {
+                        if self.baz_.check_0((qc_2,)) {
+                            for (qa_2,) in self.foo_.iter_old_1_to_0((qb_2,), since) {
+                                if self.baz_.check_0_1((qc_2, qa_2)) {
                                     #[doc = "( rule ( ( Foo a b ) ( Bar b c ) ( Baz c a ) ) ( ( Triangle a b c ) ) )"]
                                     self.delta.insert_triangle((qa_2, qb_2, qc_2));
                                 }
                             }
                         }
                     }
-                    for (qc_3, qa_3) in self.baz_.iter_new() {
-                        if self.foo_.check_0(qa_3) {
-                            for (qb_3,) in self.bar_.iter_old_1_to_0(qc_3, self.latest_timestamp) {
-                                if self.foo_.check_0_1(qa_3, qb_3) {
+                    for (qc_3, qa_3) in self.baz_.iter_since(since, self.latest_timestamp) {
+                        if self.foo_.check_0((qa_3,)) {
+                            for (qb_3,) in self.bar_.iter_old_1_to_0((qc_3,), since) {
+                                if self.foo_.check_0_1((qa_3, qb_3)) {
                                     #[doc = "( rule ( ( Foo a b ) ( Bar b c ) ( Baz c a ) ) ( ( Triangle a b c ) ) )"]
                                     self.delta.insert_triangle((qa_3, qb_3, qc_3));
                                 }
@@ -13171,16 +15281,16 @@ fn triangle_join() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false;
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.foo_.clear_new();
                     self.bar_.clear_new();
                     self.baz_.clear_new();
                     self.triangle_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.foo_
                         .update_begin(&mut self.delta.foo_, &mut self.uf, self.latest_timestamp);
                     self.bar_
@@ -13223,7 +15333,13 @@ fn triangle_join() {
                         &mut self.uf,
                         self.latest_timestamp,
                     );
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.foo_.has_new();
+                    changed |= self.bar_.has_new();
+                    changed |= self.baz_.has_new();
+                    changed |= self.triangle_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.foo_.deferred_update();
@@ -13456,8 +15572,9 @@ fn edgecase0() {
         expected_codegen : Some(expect![[r#"
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct MulRelation {
+            pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
@@ -13465,6 +15582,7 @@ fn edgecase0() {
                 nofd_index_0_2: runtime::IndexedSortedList<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_2: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for MulRelation {
@@ -13485,10 +15603,37 @@ fn edgecase0() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -13507,10 +15652,12 @@ fn edgecase0() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -13538,8 +15685,13 @@ fn edgecase0() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -13548,6 +15700,12 @@ fn edgecase0() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -13610,30 +15768,24 @@ fn edgecase0() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort100::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0,),
-                                |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
-                            );
-                        }
-                        RowSort101::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0_2.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0, x2),
-                                |(x0, x1, x2, timestamp)| (x1, timestamp),
-                            );
-                        }
-                        RowSort001::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_2.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x2,),
-                                |(x0, x1, x2, timestamp)| (x0, x1, timestamp),
-                            );
-                        }
+                        <RowSort100<()>>::sort(&mut self.all);
+                        self.nofd_index_0.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0,),
+                            |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
+                        );
+                        <RowSort101<()>>::sort(&mut self.all);
+                        self.nofd_index_0_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0, x2),
+                            |(x0, x1, x2, timestamp)| (x1, timestamp),
+                        );
+                        <RowSort001<()>>::sort(&mut self.all);
+                        self.nofd_index_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x2,),
+                            |(x0, x1, x2, timestamp)| (x0, x1, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -13643,7 +15795,7 @@ fn edgecase0() {
                 }
             }
             impl MulRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -13652,99 +15804,93 @@ fn edgecase0() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.mul_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_0_to_1_2(&self, x0: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_0_to_1_2(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
                         .map(|(x1, x2, _timestamp)| (x1, x2))
                 }
                 fn iter_old_0_to_1_2(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
-                        .filter_map(move |(x1, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x1, x2))
-                        })
+                        .filter_map(move |(x1, x2, timestamp)| (timestamp <= since).then_some((x1, x2)))
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1_2(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1_2((x0,)).next().is_some()
                 }
-                fn iter_all_0_2_to_1(&self, x0: Math, x2: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_2_to_1(&self, (x0, x2): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0_2
                         .iter((x0, x2))
                         .map(|(x1, _timestamp)| (x1,))
                 }
                 fn iter_old_0_2_to_1(
                     &self,
-                    x0: Math,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x2): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0_2
                         .iter((x0, x2))
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                fn check_0_2(&self, x0: Math, x2: Math) -> bool {
-                    self.iter_all_0_2_to_1(x0, x2).next().is_some()
+                fn check_0_2(&self, (x0, x2): (Math, Math)) -> bool {
+                    self.iter_all_0_2_to_1((x0, x2)).next().is_some()
                 }
-                fn iter_all_2_to_0_1(&self, x2: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_2_to_0_1(&self, (x2,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_2
                         .iter((x2,))
                         .map(|(x0, x1, _timestamp)| (x0, x1))
                 }
                 fn iter_old_2_to_0_1(
                     &self,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x2,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_2
                         .iter((x2,))
-                        .filter_map(move |(x0, x1, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x1))
-                        })
+                        .filter_map(move |(x0, x1, timestamp)| (timestamp <= since).then_some((x0, x1)))
                 }
-                fn check_2(&self, x2: Math) -> bool {
-                    self.iter_all_2_to_0_1(x2).next().is_some()
+                fn check_2(&self, (x2,): (Math,)) -> bool {
+                    self.iter_all_2_to_0_1((x2,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct AddRelation {
+            pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_0: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 nofd_index_1: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for AddRelation {
@@ -13765,10 +15911,37 @@ fn edgecase0() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -13787,10 +15960,12 @@ fn edgecase0() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -13818,8 +15993,13 @@ fn edgecase0() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -13828,6 +16008,12 @@ fn edgecase0() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -13890,22 +16076,18 @@ fn edgecase0() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort100::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0,),
-                                |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
-                            );
-                        }
-                        RowSort010::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x1,),
-                                |(x0, x1, x2, timestamp)| (x0, x2, timestamp),
-                            );
-                        }
+                        <RowSort100<()>>::sort(&mut self.all);
+                        self.nofd_index_0.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0,),
+                            |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
+                        );
+                        <RowSort010<()>>::sort(&mut self.all);
+                        self.nofd_index_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x1,),
+                            |(x0, x1, x2, timestamp)| (x0, x2, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -13915,7 +16097,7 @@ fn edgecase0() {
                 }
             }
             impl AddRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -13924,78 +16106,73 @@ fn edgecase0() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.add_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_0_to_1_2(&self, x0: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_0_to_1_2(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
                         .map(|(x1, x2, _timestamp)| (x1, x2))
                 }
                 fn iter_old_0_to_1_2(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
-                        .filter_map(move |(x1, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x1, x2))
-                        })
+                        .filter_map(move |(x1, x2, timestamp)| (timestamp <= since).then_some((x1, x2)))
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1_2(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1_2((x0,)).next().is_some()
                 }
-                fn iter_all_1_to_0_2(&self, x1: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_1_to_0_2(&self, (x1,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
                         .map(|(x0, x2, _timestamp)| (x0, x2))
                 }
                 fn iter_old_1_to_0_2(
                     &self,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x1,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
-                        .filter_map(move |(x0, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x2))
-                        })
+                        .filter_map(move |(x0, x2, timestamp)| (timestamp <= since).then_some((x0, x2)))
                 }
-                fn check_1(&self, x1: Math) -> bool {
-                    self.iter_all_1_to_0_2(x1).next().is_some()
+                fn check_1(&self, (x1,): (Math,)) -> bool {
+                    self.iter_all_1_to_0_2((x1,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 mul_: Vec<<MulRelation as Relation>::Row>,
                 add_: Vec<<AddRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -14013,13 +16190,21 @@ fn edgecase0() {
                     self.add_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Mul(Eclass, Eclass),
                 Add(Eclass, Eclass),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Math(Math),
@@ -14029,7 +16214,11 @@ fn edgecase0() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Mul(Box<Self>, Box<Self>),
@@ -14058,8 +16247,9 @@ fn edgecase0() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub math_: UnionFind<Math>,
             }
             impl Unification {
@@ -14072,63 +16262,66 @@ fn edgecase0() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 pub mul_: MulRelation,
                 pub add_: AddRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qa, qb, qv2) in self.mul_.iter_new() {
-                        if self.mul_.check_0(qa) {
-                            for (qv4, qv5) in self.add_.iter_all_0_to_1_2(qv2) {
-                                for (qc,) in self.mul_.iter_all_0_2_to_1(qa, qv4) {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qa, qb, qv2) in self.mul_.iter_since(since, self.latest_timestamp) {
+                        if self.mul_.check_0((qa,)) {
+                            for (qv4, qv5) in self.add_.iter_all_0_to_1_2((qv2,)) {
+                                for (qc,) in self.mul_.iter_all_0_2_to_1((qa, qv4)) {
                                     #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
                                     let (qv6,) =
                                         self.add_
-                                            .entry_0_1_to_2(qb, qc, &mut self.delta, &mut self.uf);
+                                            .entry_0_1_to_2((qb, qc), &mut self.delta, &mut self.uf);
                                     self.delta.insert_mul((qa, qv6, qv5));
                                 }
                             }
                         }
-                        if self.add_.check_1(qv2) {
-                            for (qb_2, qv9) in self.mul_.iter_old_0_to_1_2(qa, self.latest_timestamp) {
-                                for (qv12,) in self.add_.iter_all_0_1_to_2(qv9, qv2) {
+                        if self.add_.check_1((qv2,)) {
+                            for (qb_2, qv9) in self.mul_.iter_old_0_to_1_2((qa,), since) {
+                                for (qv12,) in self.add_.iter_all_0_1_to_2((qv9, qv2)) {
                                     #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
                                     let (qv13,) =
                                         self.add_
-                                            .entry_0_1_to_2(qb_2, qb, &mut self.delta, &mut self.uf);
+                                            .entry_0_1_to_2((qb_2, qb), &mut self.delta, &mut self.uf);
                                     self.delta.insert_mul((qa, qv13, qv12));
                                 }
                             }
                         }
                     }
-                    for (qv16, qv18, qv19) in self.add_.iter_new() {
-                        if self.mul_.check_2(qv16) {
-                            for (qa_3, qc_3) in self.mul_.iter_old_2_to_0_1(qv18, self.latest_timestamp) {
-                                for (qb_3,) in self
-                                    .mul_
-                                    .iter_old_0_2_to_1(qa_3, qv16, self.latest_timestamp)
-                                {
+                    for (qv16, qv18, qv19) in self.add_.iter_since(since, self.latest_timestamp) {
+                        if self.mul_.check_2((qv16,)) {
+                            for (qa_3, qc_3) in self.mul_.iter_old_2_to_0_1((qv18,), since) {
+                                for (qb_3,) in self.mul_.iter_old_0_2_to_1((qa_3, qv16), since) {
                                     #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
                                     let (qv20,) =
                                         self.add_
-                                            .entry_0_1_to_2(qb_3, qc_3, &mut self.delta, &mut self.uf);
+                                            .entry_0_1_to_2((qb_3, qc_3), &mut self.delta, &mut self.uf);
                                     self.delta.insert_mul((qa_3, qv20, qv19));
                                 }
                             }
@@ -14176,14 +16369,14 @@ fn edgecase0() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false;
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.mul_.clear_new();
                     self.add_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.mul_
                         .update_begin(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.add_
@@ -14204,7 +16397,11 @@ fn edgecase0() {
                         .update_finalize(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.add_
                         .update_finalize(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.mul_.has_new();
+                    changed |= self.add_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.mul_.deferred_update();
@@ -14441,8 +16638,9 @@ fn edgecase0_no_egglog_compat() {
         expected_codegen : Some(expect![[r#"
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct MulRelation {
+            pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
@@ -14450,6 +16648,7 @@ fn edgecase0_no_egglog_compat() {
                 nofd_index_0_2: runtime::IndexedSortedList<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_2: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for MulRelation {
@@ -14470,10 +16669,37 @@ fn edgecase0_no_egglog_compat() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -14492,10 +16718,12 @@ fn edgecase0_no_egglog_compat() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -14523,8 +16751,13 @@ fn edgecase0_no_egglog_compat() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -14533,6 +16766,12 @@ fn edgecase0_no_egglog_compat() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -14595,30 +16834,24 @@ fn edgecase0_no_egglog_compat() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort100::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0,),
-                                |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
-                            );
-                        }
-                        RowSort101::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0_2.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0, x2),
-                                |(x0, x1, x2, timestamp)| (x1, timestamp),
-                            );
-                        }
-                        RowSort001::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_2.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x2,),
-                                |(x0, x1, x2, timestamp)| (x0, x1, timestamp),
-                            );
-                        }
+                        <RowSort100<()>>::sort(&mut self.all);
+                        self.nofd_index_0.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0,),
+                            |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
+                        );
+                        <RowSort101<()>>::sort(&mut self.all);
+                        self.nofd_index_0_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0, x2),
+                            |(x0, x1, x2, timestamp)| (x1, timestamp),
+                        );
+                        <RowSort001<()>>::sort(&mut self.all);
+                        self.nofd_index_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x2,),
+                            |(x0, x1, x2, timestamp)| (x0, x1, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -14628,7 +16861,7 @@ fn edgecase0_no_egglog_compat() {
                 }
             }
             impl MulRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -14637,98 +16870,92 @@ fn edgecase0_no_egglog_compat() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.mul_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_0_to_1_2(&self, x0: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_0_to_1_2(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
                         .map(|(x1, x2, _timestamp)| (x1, x2))
                 }
                 fn iter_old_0_to_1_2(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
-                        .filter_map(move |(x1, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x1, x2))
-                        })
+                        .filter_map(move |(x1, x2, timestamp)| (timestamp <= since).then_some((x1, x2)))
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1_2(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1_2((x0,)).next().is_some()
                 }
-                fn iter_all_0_2_to_1(&self, x0: Math, x2: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_2_to_1(&self, (x0, x2): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0_2
                         .iter((x0, x2))
                         .map(|(x1, _timestamp)| (x1,))
                 }
                 fn iter_old_0_2_to_1(
                     &self,
-                    x0: Math,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x2): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0_2
                         .iter((x0, x2))
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                fn check_0_2(&self, x0: Math, x2: Math) -> bool {
-                    self.iter_all_0_2_to_1(x0, x2).next().is_some()
+                fn check_0_2(&self, (x0, x2): (Math, Math)) -> bool {
+                    self.iter_all_0_2_to_1((x0, x2)).next().is_some()
                 }
-                fn iter_all_2_to_0_1(&self, x2: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_2_to_0_1(&self, (x2,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_2
                         .iter((x2,))
                         .map(|(x0, x1, _timestamp)| (x0, x1))
                 }
                 fn iter_old_2_to_0_1(
                     &self,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x2,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_2
                         .iter((x2,))
-                        .filter_map(move |(x0, x1, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x1))
-                        })
+                        .filter_map(move |(x0, x1, timestamp)| (timestamp <= since).then_some((x0, x1)))
                 }
-                fn check_2(&self, x2: Math) -> bool {
-                    self.iter_all_2_to_0_1(x2).next().is_some()
+                fn check_2(&self, (x2,): (Math,)) -> bool {
+                    self.iter_all_2_to_0_1((x2,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct AddRelation {
+            pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_0: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for AddRelation {
@@ -14749,10 +16976,37 @@ fn edgecase0_no_egglog_compat() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -14771,10 +17025,12 @@ fn edgecase0_no_egglog_compat() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -14802,8 +17058,13 @@ fn edgecase0_no_egglog_compat() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -14812,6 +17073,12 @@ fn edgecase0_no_egglog_compat() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -14874,14 +17141,12 @@ fn edgecase0_no_egglog_compat() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort100::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0,),
-                                |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
-                            );
-                        }
+                        <RowSort100<()>>::sort(&mut self.all);
+                        self.nofd_index_0.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0,),
+                            |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -14891,7 +17156,7 @@ fn edgecase0_no_egglog_compat() {
                 }
             }
             impl AddRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -14900,59 +17165,56 @@ fn edgecase0_no_egglog_compat() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.add_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_0_to_1_2(&self, x0: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_0_to_1_2(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
                         .map(|(x1, x2, _timestamp)| (x1, x2))
                 }
                 fn iter_old_0_to_1_2(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
-                        .filter_map(move |(x1, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x1, x2))
-                        })
+                        .filter_map(move |(x1, x2, timestamp)| (timestamp <= since).then_some((x1, x2)))
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1_2(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1_2((x0,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 mul_: Vec<<MulRelation as Relation>::Row>,
                 add_: Vec<<AddRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -14970,13 +17232,21 @@ fn edgecase0_no_egglog_compat() {
                     self.add_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Mul(Eclass, Eclass),
                 Add(Eclass, Eclass),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Math(Math),
@@ -14986,7 +17256,11 @@ fn edgecase0_no_egglog_compat() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Mul(Box<Self>, Box<Self>),
@@ -15015,8 +17289,9 @@ fn edgecase0_no_egglog_compat() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub math_: UnionFind<Math>,
             }
             impl Unification {
@@ -15029,40 +17304,46 @@ fn edgecase0_no_egglog_compat() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 pub mul_: MulRelation,
                 pub add_: AddRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qa_2, qb_2, qv5) in self.mul_.iter_new() {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qa_2, qb_2, qv5) in self.mul_.iter_since(since, self.latest_timestamp) {
                         {
                             self.delta.insert_mul((qa_2, qb_2, qv5));
                             self.delta.insert_mul((qb_2, qa_2, qv5));
                         }
-                        if self.mul_.check_0(qa_2) {
-                            for (qv10, qv11) in self.add_.iter_all_0_to_1_2(qv5) {
-                                for (qc,) in self.mul_.iter_all_0_2_to_1(qa_2, qv10) {
+                        if self.mul_.check_0((qa_2,)) {
+                            for (qv10, qv11) in self.add_.iter_all_0_to_1_2((qv5,)) {
+                                for (qc,) in self.mul_.iter_all_0_2_to_1((qa_2, qv10)) {
                                     #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
                                     let (qv12,) =
                                         self.add_
-                                            .entry_0_1_to_2(qb_2, qc, &mut self.delta, &mut self.uf);
+                                            .entry_0_1_to_2((qb_2, qc), &mut self.delta, &mut self.uf);
                                     self.delta.insert_mul((qa_2, qv12, qv11));
                                     self.delta.insert_mul((qv12, qa_2, qv11));
                                     self.delta.insert_add((qc, qb_2, qv12));
@@ -15070,18 +17351,18 @@ fn edgecase0_no_egglog_compat() {
                             }
                         }
                     }
-                    for (qa, qb, qv2) in self.add_.iter_new() {
+                    for (qa, qb, qv2) in self.add_.iter_since(since, self.latest_timestamp) {
                         {
                             self.delta.insert_add((qa, qb, qv2));
                             self.delta.insert_add((qb, qa, qv2));
                         }
-                        if self.mul_.check_2(qa) {
-                            for (qa_4, qc_2) in self.mul_.iter_old_2_to_0_1(qb, self.latest_timestamp) {
-                                for (qb_4,) in self.mul_.iter_old_0_2_to_1(qa_4, qa, self.latest_timestamp) {
+                        if self.mul_.check_2((qa,)) {
+                            for (qa_4, qc_2) in self.mul_.iter_old_2_to_0_1((qb,), since) {
+                                for (qb_4,) in self.mul_.iter_old_0_2_to_1((qa_4, qa), since) {
                                     #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
                                     let (qv19,) =
                                         self.add_
-                                            .entry_0_1_to_2(qb_4, qc_2, &mut self.delta, &mut self.uf);
+                                            .entry_0_1_to_2((qb_4, qc_2), &mut self.delta, &mut self.uf);
                                     self.delta.insert_mul((qa_4, qv19, qv2));
                                     self.delta.insert_mul((qv19, qa_4, qv2));
                                     self.delta.insert_add((qc_2, qb_4, qv19));
@@ -15131,14 +17412,14 @@ fn edgecase0_no_egglog_compat() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false;
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.mul_.clear_new();
                     self.add_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.mul_
                         .update_begin(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.add_
@@ -15159,7 +17440,11 @@ fn edgecase0_no_egglog_compat() {
                         .update_finalize(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.add_
                         .update_finalize(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.mul_.has_new();
+                    changed |= self.add_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.mul_.deferred_update();
@@ -15238,13 +17523,15 @@ fn test_into_codegen() {
         expected_codegen: Some(expect![[r#"
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct MulRelation {
+            pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_0: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for MulRelation {
@@ -15265,10 +17552,37 @@ fn test_into_codegen() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -15287,10 +17601,12 @@ fn test_into_codegen() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -15318,8 +17634,13 @@ fn test_into_codegen() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -15328,6 +17649,12 @@ fn test_into_codegen() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -15390,14 +17717,12 @@ fn test_into_codegen() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort100::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0,),
-                                |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
-                            );
-                        }
+                        <RowSort100<()>>::sort(&mut self.all);
+                        self.nofd_index_0.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0,),
+                            |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -15407,7 +17732,7 @@ fn test_into_codegen() {
                 }
             }
             impl MulRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -15416,61 +17741,58 @@ fn test_into_codegen() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.mul_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_0_to_1_2(&self, x0: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_0_to_1_2(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
                         .map(|(x1, x2, _timestamp)| (x1, x2))
                 }
                 fn iter_old_0_to_1_2(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
-                        .filter_map(move |(x1, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x1, x2))
-                        })
+                        .filter_map(move |(x1, x2, timestamp)| (timestamp <= since).then_some((x1, x2)))
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1_2(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1_2((x0,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct AddRelation {
+            pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_2: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for AddRelation {
@@ -15491,10 +17813,37 @@ fn test_into_codegen() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -15513,10 +17862,12 @@ fn test_into_codegen() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -15544,8 +17895,13 @@ fn test_into_codegen() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -15554,6 +17910,12 @@ fn test_into_codegen() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -15616,14 +17978,12 @@ fn test_into_codegen() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort001::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_2.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x2,),
-                                |(x0, x1, x2, timestamp)| (x0, x1, timestamp),
-                            );
-                        }
+                        <RowSort001<()>>::sort(&mut self.all);
+                        self.nofd_index_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x2,),
+                            |(x0, x1, x2, timestamp)| (x0, x1, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -15633,7 +17993,7 @@ fn test_into_codegen() {
                 }
             }
             impl AddRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -15642,59 +18002,56 @@ fn test_into_codegen() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.add_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_2_to_0_1(&self, x2: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_2_to_0_1(&self, (x2,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_2
                         .iter((x2,))
                         .map(|(x0, x1, _timestamp)| (x0, x1))
                 }
                 fn iter_old_2_to_0_1(
                     &self,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x2,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_2
                         .iter((x2,))
-                        .filter_map(move |(x0, x1, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x1))
-                        })
+                        .filter_map(move |(x0, x1, timestamp)| (timestamp <= since).then_some((x0, x1)))
                 }
-                fn check_2(&self, x2: Math) -> bool {
-                    self.iter_all_2_to_0_1(x2).next().is_some()
+                fn check_2(&self, (x2,): (Math,)) -> bool {
+                    self.iter_all_2_to_0_1((x2,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 mul_: Vec<<MulRelation as Relation>::Row>,
                 add_: Vec<<AddRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -15712,13 +18069,21 @@ fn test_into_codegen() {
                     self.add_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Mul(Eclass, Eclass),
                 Add(Eclass, Eclass),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 Math(Math),
@@ -15728,7 +18093,11 @@ fn test_into_codegen() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Mul(Box<Self>, Box<Self>),
@@ -15757,8 +18126,9 @@ fn test_into_codegen() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub math_: UnionFind<Math>,
             }
             impl Unification {
@@ -15771,49 +18141,55 @@ fn test_into_codegen() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 pub mul_: MulRelation,
                 pub add_: AddRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qv2, qc, qv4) in self.mul_.iter_new() {
-                        for (qa, qb) in self.add_.iter_all_2_to_0_1(qv2) {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qv2, qc, qv4) in self.mul_.iter_since(since, self.latest_timestamp) {
+                        for (qa, qb) in self.add_.iter_all_2_to_0_1((qv2,)) {
                             #[doc = "( rewrite ( Mul ( Add a b ) c ) ( Add ( Mul a c ) ( Mul b c ) ) )"]
                             let (qv6,) = self
                                 .mul_
-                                .entry_0_1_to_2(qb, qc, &mut self.delta, &mut self.uf);
+                                .entry_0_1_to_2((qb, qc), &mut self.delta, &mut self.uf);
                             let (qv5,) = self
                                 .mul_
-                                .entry_0_1_to_2(qa, qc, &mut self.delta, &mut self.uf);
+                                .entry_0_1_to_2((qa, qc), &mut self.delta, &mut self.uf);
                             self.delta.insert_add((qv5, qv6, qv4));
                         }
                     }
-                    for (qa_2, qb_2, qv9) in self.add_.iter_new() {
-                        for (qc_2, qv11) in self.mul_.iter_old_0_to_1_2(qv9, self.latest_timestamp) {
+                    for (qa_2, qb_2, qv9) in self.add_.iter_since(since, self.latest_timestamp) {
+                        for (qc_2, qv11) in self.mul_.iter_old_0_to_1_2((qv9,), since) {
                             #[doc = "( rewrite ( Mul ( Add a b ) c ) ( Add ( Mul a c ) ( Mul b c ) ) )"]
                             let (qv13,) = self
                                 .mul_
-                                .entry_0_1_to_2(qb_2, qc_2, &mut self.delta, &mut self.uf);
+                                .entry_0_1_to_2((qb_2, qc_2), &mut self.delta, &mut self.uf);
                             let (qv12,) = self
                                 .mul_
-                                .entry_0_1_to_2(qa_2, qc_2, &mut self.delta, &mut self.uf);
+                                .entry_0_1_to_2((qa_2, qc_2), &mut self.delta, &mut self.uf);
                             self.delta.insert_add((qv12, qv13, qv11));
                         }
                     }
@@ -15859,14 +18235,14 @@ fn test_into_codegen() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false;
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.mul_.clear_new();
                     self.add_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.mul_
                         .update_begin(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.add_
@@ -15887,7 +18263,11 @@ fn test_into_codegen() {
                         .update_finalize(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.add_
                         .update_finalize(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.mul_.has_new();
+                    changed |= self.add_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.mul_.deferred_update();
@@ -17150,262 +19530,236 @@ fn lir_math() {
                     [v0, qfuel]: t2,
                     [v1, qx]: t3,
                     [v10, qv10]: t3,
-                    [v100, qc_5]: t3,
-                    [v101, qv101]: t3,
+                    [v100, qa_16]: t3,
+                    [v101, qb_10]: t3,
                     [v102, qv102]: t3,
-                    [v103, qv103]: t3,
+                    [v103, qc_7]: t3,
                     [v104, qv104]: t3,
-                    [v105, qa_18]: t3,
-                    [v106, qb_9]: t3,
-                    [v107, qc_6]: t3,
-                    [v108, qv108]: t3,
+                    [v105, qv105]: t3,
+                    [v106, qv106]: t3,
+                    [v107, qa_17]: t3,
+                    [v108, qb_11]: t3,
                     [v109, qv109]: t3,
                     [v11, qv11]: t0,
-                    [v110, qv110]: t3,
+                    [v110, qc_8]: t3,
                     [v111, qv111]: t3,
-                    [v112, qa_19]: t3,
-                    [v113, qb_10]: t3,
-                    [v114, qv114]: t3,
-                    [v115, qc_7]: t3,
+                    [v112, qv112]: t3,
+                    [v113, qv113]: t3,
+                    [v114, qa_18]: t3,
+                    [v115, qb_12]: t3,
                     [v116, qv116]: t3,
-                    [v117, qv117]: t3,
+                    [v117, qc_9]: t3,
                     [v118, qv118]: t3,
-                    [v119, qa_20]: t3,
+                    [v119, qv119]: t3,
                     [v12, qv12]: t3,
-                    [v120, qb_11]: t3,
-                    [v121, qv121]: t3,
-                    [v122, qc_8]: t3,
+                    [v120, qv120]: t3,
+                    [v121, qa_19]: t3,
+                    [v122, qb_13]: t3,
                     [v123, qv123]: t3,
-                    [v124, qv124]: t3,
+                    [v124, qc_10]: t3,
                     [v125, qv125]: t3,
-                    [v126, qa_21]: t3,
-                    [v127, qb_12]: t3,
-                    [v128, qv128]: t3,
-                    [v129, qc_9]: t3,
+                    [v126, qv126]: t3,
+                    [v127, qv127]: t3,
+                    [v128, qx_5]: t3,
+                    [v129, qv129]: t0,
                     [v13, qv13]: t3,
                     [v130, qv130]: t3,
                     [v131, qv131]: t3,
-                    [v132, qv132]: t3,
-                    [v133, qa_22]: t3,
-                    [v134, qb_13]: t3,
+                    [v132, qx_6]: t3,
+                    [v133, qv133]: t0,
+                    [v134, qv134]: t3,
                     [v135, qv135]: t3,
-                    [v136, qc_10]: t3,
-                    [v137, qv137]: t3,
+                    [v136, qx_7]: t3,
+                    [v137, qv137]: t0,
                     [v138, qv138]: t3,
                     [v139, qv139]: t3,
                     [v14, qa]: t3,
-                    [v140, qx_5]: t3,
+                    [v140, qx_8]: t3,
                     [v141, qv141]: t0,
                     [v142, qv142]: t3,
                     [v143, qv143]: t3,
-                    [v144, qx_6]: t3,
-                    [v145, qv145]: t0,
-                    [v146, qv146]: t3,
+                    [v144, qx_9]: t3,
+                    [v145, qa_20]: t3,
+                    [v146, qb_14]: t3,
                     [v147, qv147]: t3,
-                    [v148, qx_7]: t3,
-                    [v149, qv149]: t0,
+                    [v148, qv148]: t3,
+                    [v149, qv149]: t3,
                     [v15, qb]: t3,
                     [v150, qv150]: t3,
-                    [v151, qv151]: t3,
-                    [v152, qx_8]: t3,
-                    [v153, qv153]: t0,
+                    [v151, qx_10]: t3,
+                    [v152, qa_21]: t3,
+                    [v153, qb_15]: t3,
                     [v154, qv154]: t3,
                     [v155, qv155]: t3,
-                    [v156, qx_9]: t3,
-                    [v157, qv157]: t0,
-                    [v158, qv158]: t3,
-                    [v159, qv159]: t3,
+                    [v156, qv156]: t3,
+                    [v157, qv157]: t3,
+                    [v158, qx_11]: t3,
+                    [v159, qa_22]: t3,
                     [v16, qv16]: t3,
-                    [v160, qx_10]: t3,
-                    [v161, qv161]: t0,
+                    [v160, qb_16]: t3,
+                    [v161, qv161]: t3,
                     [v162, qv162]: t3,
                     [v163, qv163]: t3,
-                    [v164, qx_11]: t3,
-                    [v165, qa_23]: t3,
-                    [v166, qb_14]: t3,
-                    [v167, qv167]: t3,
-                    [v168, qv168]: t3,
-                    [v169, qv169]: t3,
+                    [v164, qv164]: t3,
+                    [v165, qv165]: t3,
+                    [v166, qv166]: t3,
+                    [v167, qx_12]: t3,
+                    [v168, qa_23]: t3,
+                    [v169, qb_17]: t3,
                     [v17, qv17]: t0,
                     [v170, qv170]: t3,
-                    [v171, qx_12]: t3,
-                    [v172, qa_24]: t3,
-                    [v173, qb_15]: t3,
+                    [v171, qv171]: t3,
+                    [v172, qv172]: t3,
+                    [v173, qv173]: t3,
                     [v174, qv174]: t3,
                     [v175, qv175]: t3,
-                    [v176, qv176]: t3,
+                    [v176, qx_13]: t3,
                     [v177, qv177]: t3,
-                    [v178, qx_13]: t3,
-                    [v179, qa_25]: t3,
+                    [v178, qv178]: t3,
+                    [v179, qx_14]: t3,
                     [v18, qv18]: t3,
-                    [v180, qb_16]: t3,
+                    [v180, qv180]: t3,
                     [v181, qv181]: t3,
-                    [v182, qv182]: t3,
-                    [v183, qv183]: t3,
-                    [v184, qv184]: t3,
+                    [v182, qfuel_3]: t2,
+                    [v183, qv183]: t2,
+                    [v184, qv184]: t0,
                     [v185, qv185]: t3,
-                    [v186, qv186]: t3,
-                    [v187, qx_14]: t3,
-                    [v188, qa_26]: t3,
-                    [v189, qb_17]: t3,
+                    [v186, qx_15]: t3,
+                    [v187, qv187]: t3,
+                    [v188, qfuel_4]: t2,
+                    [v189, qv189]: t2,
                     [v19, qv19]: t3,
-                    [v190, qv190]: t3,
+                    [v190, qv190]: t0,
                     [v191, qv191]: t3,
-                    [v192, qv192]: t3,
+                    [v192, qx_16]: t3,
                     [v193, qv193]: t3,
-                    [v194, qv194]: t3,
-                    [v195, qv195]: t3,
-                    [v196, qx_15]: t3,
+                    [v194, qfuel_5]: t2,
+                    [v195, qv195]: t2,
+                    [v196, qv196]: t0,
                     [v197, qv197]: t3,
-                    [v198, qv198]: t3,
-                    [v199, qx_16]: t3,
+                    [v198, qx_17]: t3,
+                    [v199, qv199]: t3,
                     [v2, qv2]: t3,
                     [v20, qx_3]: t3,
-                    [v200, qv200]: t3,
-                    [v201, qv201]: t3,
-                    [v202, qfuel_3]: t2,
-                    [v203, qv203]: t2,
-                    [v204, qv204]: t0,
-                    [v205, qv205]: t3,
-                    [v206, qx_17]: t3,
-                    [v207, qv207]: t3,
-                    [v208, qfuel_4]: t2,
-                    [v209, qv209]: t2,
+                    [v200, qfuel_6]: t2,
+                    [v201, qv201]: t2,
+                    [v202, qx_18]: t3,
+                    [v203, qv203]: t3,
+                    [v204, qv204]: t3,
+                    [v205, qfuel_7]: t2,
+                    [v206, qv206]: t2,
+                    [v207, qx_19]: t3,
+                    [v208, qv208]: t3,
+                    [v209, qv209]: t3,
                     [v21, qv21]: t3,
-                    [v210, qv210]: t0,
-                    [v211, qv211]: t3,
-                    [v212, qx_18]: t3,
+                    [v210, qfuel_8]: t2,
+                    [v211, qv211]: t2,
+                    [v212, qx_20]: t3,
                     [v213, qv213]: t3,
-                    [v214, qfuel_5]: t2,
-                    [v215, qv215]: t2,
-                    [v216, qv216]: t0,
-                    [v217, qv217]: t3,
-                    [v218, qx_19]: t3,
+                    [v214, qv214]: t3,
+                    [v215, qfuel_9]: t2,
+                    [v216, qv216]: t2,
+                    [v217, qf]: t3,
+                    [v218, qg]: t3,
                     [v219, qv219]: t3,
                     [v22, qv22]: t3,
-                    [v220, qfuel_6]: t2,
-                    [v221, qv221]: t2,
-                    [v222, qv222]: t0,
+                    [v220, qx_21]: t3,
+                    [v221, qv221]: t3,
+                    [v222, qv222]: t3,
                     [v223, qv223]: t3,
-                    [v224, qx_20]: t3,
-                    [v225, qv225]: t3,
-                    [v226, qfuel_7]: t2,
-                    [v227, qv227]: t2,
-                    [v228, qx_21]: t3,
-                    [v229, qv229]: t3,
+                    [v224, qfuel_10]: t2,
+                    [v225, qv225]: t2,
+                    [v226, qf_2]: t3,
+                    [v227, qg_2]: t3,
+                    [v228, qv228]: t3,
+                    [v229, qx_22]: t3,
                     [v23, qv23]: t0,
                     [v230, qv230]: t3,
-                    [v231, qfuel_8]: t2,
-                    [v232, qv232]: t2,
-                    [v233, qx_22]: t3,
-                    [v234, qv234]: t3,
-                    [v235, qv235]: t3,
-                    [v236, qfuel_9]: t2,
-                    [v237, qv237]: t2,
+                    [v231, qv231]: t3,
+                    [v232, qv232]: t3,
+                    [v233, qfuel_11]: t2,
+                    [v234, qv234]: t2,
+                    [v235, qf_3]: t3,
+                    [v236, qg_3]: t3,
+                    [v237, qv237]: t3,
                     [v238, qx_23]: t3,
                     [v239, qv239]: t3,
                     [v24, qv24]: t3,
                     [v240, qv240]: t3,
-                    [v241, qfuel_10]: t2,
-                    [v242, qv242]: t2,
-                    [v243, qf]: t3,
-                    [v244, qg]: t3,
-                    [v245, qv245]: t3,
-                    [v246, qx_24]: t3,
-                    [v247, qv247]: t3,
+                    [v241, qv241]: t3,
+                    [v242, qfuel_12]: t2,
+                    [v243, qv243]: t2,
+                    [v244, qf_4]: t3,
+                    [v245, qg_4]: t3,
+                    [v246, qv246]: t3,
+                    [v247, qx_24]: t3,
                     [v248, qv248]: t3,
                     [v249, qv249]: t3,
                     [v25, qv25]: t3,
-                    [v250, qfuel_11]: t2,
-                    [v251, qv251]: t2,
-                    [v252, qf_2]: t3,
-                    [v253, qg_2]: t3,
-                    [v254, qv254]: t3,
-                    [v255, qx_25]: t3,
-                    [v256, qv256]: t3,
+                    [v250, qv250]: t3,
+                    [v251, qfuel_13]: t2,
+                    [v252, qv252]: t2,
+                    [v253, qf_5]: t3,
+                    [v254, qg_5]: t3,
+                    [v255, qv255]: t3,
+                    [v256, qx_25]: t3,
                     [v257, qv257]: t3,
                     [v258, qv258]: t3,
-                    [v259, qfuel_12]: t2,
+                    [v259, qv259]: t3,
                     [v26, qx_4]: t3,
-                    [v260, qv260]: t2,
-                    [v261, qf_3]: t3,
-                    [v262, qg_3]: t3,
-                    [v263, qv263]: t3,
-                    [v264, qx_26]: t3,
-                    [v265, qv265]: t3,
+                    [v260, qfuel_14]: t2,
+                    [v261, qv261]: t2,
+                    [v262, qf_6]: t3,
+                    [v263, qg_6]: t3,
+                    [v264, qv264]: t3,
+                    [v265, qx_26]: t3,
                     [v266, qv266]: t3,
                     [v267, qv267]: t3,
-                    [v268, qfuel_13]: t2,
-                    [v269, qv269]: t2,
+                    [v268, qv268]: t3,
+                    [v269, qfuel_15]: t2,
                     [v27, qv27]: t3,
-                    [v270, qf_4]: t3,
-                    [v271, qg_4]: t3,
-                    [v272, qv272]: t3,
-                    [v273, qx_27]: t3,
-                    [v274, qv274]: t3,
+                    [v270, qv270]: t2,
+                    [v271, qa_24]: t3,
+                    [v272, qb_18]: t3,
+                    [v273, qv273]: t3,
+                    [v274, qx_27]: t3,
                     [v275, qv275]: t3,
                     [v276, qv276]: t3,
-                    [v277, qfuel_14]: t2,
-                    [v278, qv278]: t2,
-                    [v279, qf_5]: t3,
+                    [v277, qv277]: t3,
+                    [v278, qv278]: t3,
+                    [v279, qv279]: t3,
                     [v28, qv28]: t3,
-                    [v280, qg_5]: t3,
-                    [v281, qv281]: t3,
-                    [v282, qx_28]: t3,
-                    [v283, qv283]: t3,
-                    [v284, qv284]: t3,
+                    [v280, qv280]: t3,
+                    [v281, qfuel_16]: t2,
+                    [v282, qv282]: t2,
+                    [v283, qa_25]: t3,
+                    [v284, qb_19]: t3,
                     [v285, qv285]: t3,
-                    [v286, qfuel_15]: t2,
-                    [v287, qv287]: t2,
-                    [v288, qf_6]: t3,
-                    [v289, qg_6]: t3,
+                    [v286, qx_28]: t3,
+                    [v287, qv287]: t3,
+                    [v288, qv288]: t3,
+                    [v289, qv289]: t3,
                     [v29, qv29]: t0,
                     [v290, qv290]: t3,
-                    [v291, qx_29]: t3,
+                    [v291, qv291]: t3,
                     [v292, qv292]: t3,
-                    [v293, qv293]: t3,
-                    [v294, qv294]: t3,
-                    [v295, qfuel_16]: t2,
-                    [v296, qv296]: t2,
-                    [v297, qa_27]: t3,
-                    [v298, qb_18]: t3,
+                    [v293, qfuel_17]: t2,
+                    [v294, qv294]: t2,
+                    [v295, qa_26]: t3,
+                    [v296, qb_20]: t3,
+                    [v297, qv297]: t3,
+                    [v298, qx_29]: t3,
                     [v299, qv299]: t3,
                     [v3, qv3]: t3,
                     [v30, qv30]: t3,
-                    [v300, qx_30]: t3,
+                    [v300, qv300]: t3,
                     [v301, qv301]: t3,
                     [v302, qv302]: t3,
                     [v303, qv303]: t3,
                     [v304, qv304]: t3,
-                    [v305, qv305]: t3,
-                    [v306, qv306]: t3,
-                    [v307, qfuel_17]: t2,
-                    [v308, qv308]: t2,
-                    [v309, qa_28]: t3,
                     [v31, qv31]: t3,
-                    [v310, qb_19]: t3,
-                    [v311, qv311]: t3,
-                    [v312, qx_31]: t3,
-                    [v313, qv313]: t3,
-                    [v314, qv314]: t3,
-                    [v315, qv315]: t3,
-                    [v316, qv316]: t3,
-                    [v317, qv317]: t3,
-                    [v318, qv318]: t3,
-                    [v319, qfuel_18]: t2,
                     [v32, qa_2]: t3,
-                    [v320, qv320]: t2,
-                    [v321, qa_29]: t3,
-                    [v322, qb_20]: t3,
-                    [v323, qv323]: t3,
-                    [v324, qx_32]: t3,
-                    [v325, qv325]: t3,
-                    [v326, qv326]: t3,
-                    [v327, qv327]: t3,
-                    [v328, qv328]: t3,
-                    [v329, qv329]: t3,
                     [v33, qb_2]: t3,
-                    [v330, qv330]: t3,
                     [v34, qv34]: t3,
                     [v35, qa_3]: t3,
                     [v36, qb_3]: t3,
@@ -17464,20 +19818,20 @@ fn lir_math() {
                     [v84, qv84]: t3,
                     [v85, qv85]: t3,
                     [v86, qa_14]: t3,
-                    [v87, qv87]: t0,
-                    [v88, qv88]: t3,
+                    [v87, qb_8]: t3,
+                    [v88, qc_5]: t3,
                     [v89, qv89]: t3,
                     [v9, qv9]: t3,
-                    [v90, qa_15]: t3,
-                    [v91, qv91]: t0,
+                    [v90, qv90]: t3,
+                    [v91, qv91]: t3,
                     [v92, qv92]: t3,
-                    [v93, qv93]: t3,
-                    [v94, qa_16]: t3,
-                    [v95, qv95]: t0,
+                    [v93, qa_15]: t3,
+                    [v94, qb_9]: t3,
+                    [v95, qc_6]: t3,
                     [v96, qv96]: t3,
                     [v97, qv97]: t3,
-                    [v98, qa_17]: t3,
-                    [v99, qb_8]: t3,
+                    [v98, qv98]: t3,
+                    [v99, qv99]: t3,
                 },
                 global_variable_types: {
                     g0: t0,
@@ -17530,76 +19884,76 @@ fn lir_math() {
                     g47: t3,
                 },
                 rule_tries: [
-                    premise: [IterNew, r0(v202, v203)]
+                    premise: [IterNew, r0(v182, v183)]
                     then: [
-                        premise: [JoinAll, r3(v203, v229, v228, v230), ir1]
+                        premise: [JoinAll, r3(v183, v203, v202, v204), ir1]
                         then: [
-                            premise: [JoinAll, r4(v243, v244, v229), ir2]
+                            premise: [JoinAll, r4(v217, v218, v203), ir2]
                             meta: "( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )"
                             actions: [
-                                [Action::Entry, r3(v202, v244, v228, v249) on ir0],
-                                [Action::Entry, r3(v202, v243, v228, v248) on ir0],
-                                [Action::Insert, r4(v248, v249, v230)],
-                                [Action::Insert, r4(v249, v248, v230)],
+                                [Action::Entry, r3(v182, v218, v202, v223) on ir0],
+                                [Action::Entry, r3(v182, v217, v202, v222) on ir0],
+                                [Action::Insert, r4(v222, v223, v204)],
+                                [Action::Insert, r4(v223, v222, v204)],
                             ],
-                            premise: [JoinAll, r5(v270, v271, v229), ir1]
+                            premise: [JoinAll, r5(v244, v245, v203), ir1]
                             meta: "( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )"
                             actions: [
-                                [Action::Entry, r3(v202, v271, v228, v276) on ir0],
-                                [Action::Entry, r3(v202, v270, v228, v275) on ir0],
-                                [Action::Insert, r5(v275, v276, v230)],
+                                [Action::Entry, r3(v182, v245, v202, v250) on ir0],
+                                [Action::Entry, r3(v182, v244, v202, v249) on ir0],
+                                [Action::Insert, r5(v249, v250, v204)],
                             ],
-                            premise: [JoinAll, r6(v297, v298, v229), ir3]
+                            premise: [JoinAll, r6(v271, v272, v203), ir3]
                             meta: "( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )"
                             actions: [
-                                [Action::Entry, r3(v202, v298, v228, v302) on ir0],
-                                [Action::Entry, r6(v297, v302, v303) on ir0],
-                                [Action::Insert, r6(v302, v297, v303)],
-                                [Action::Entry, r2(v228, v297, v304) on ir0],
-                                [Action::Entry, r6(v302, v304, v305) on ir0],
-                                [Action::Insert, r6(v304, v302, v305)],
-                                [Action::Entry, r3(v202, v305, v228, v306) on ir0],
-                                [Action::Insert, r5(v303, v306, v230)],
+                                [Action::Entry, r3(v182, v272, v202, v276) on ir0],
+                                [Action::Entry, r6(v271, v276, v277) on ir0],
+                                [Action::Insert, r6(v276, v271, v277)],
+                                [Action::Entry, r2(v202, v271, v278) on ir0],
+                                [Action::Entry, r6(v276, v278, v279) on ir0],
+                                [Action::Insert, r6(v278, v276, v279)],
+                                [Action::Entry, r3(v182, v279, v202, v280) on ir0],
+                                [Action::Insert, r5(v277, v280, v204)],
                             ],
-                            premise: [SemiJoin, r12(v228, v229), ir0]
+                            premise: [SemiJoin, r12(v202, v203), ir0]
                             meta: "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )"
                             actions: [
-                                [Action::Insert, r11(v228, v230)],
+                                [Action::Insert, r11(v202, v204)],
                             ],
                         ],
-                        premise: [JoinAll, r17(v204), ir_bogus]
+                        premise: [JoinAll, r17(v184), ir_bogus]
                         then: [
-                            premise: [JoinAll, r13(v204, v205), ir0]
+                            premise: [JoinAll, r13(v184, v185), ir0]
                             then: [
-                                premise: [JoinAll, r3(v203, v205, v206, v207), ir2]
+                                premise: [JoinAll, r3(v183, v185, v186, v187), ir2]
                                 meta: "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )"
                                 actions: [
-                                    [Action::Equate, v206=v207],
+                                    [Action::Equate, v186=v187],
                                 ],
                             ],
                         ],
                     ],
                     premise: [IterNew, r2(v20, v21, v22)]
                     then: [
-                        premise: [JoinAll, r4(v165, v166, v21), ir2]
+                        premise: [JoinAll, r4(v145, v146, v21), ir2]
                         meta: "( rewrite ( Diff x ( Add a b ) ) ( Add ( Diff x a ) ( Diff x b ) ) )"
                         actions: [
-                            [Action::Entry, r2(v20, v166, v170) on ir0],
-                            [Action::Entry, r2(v20, v165, v169) on ir0],
-                            [Action::Insert, r4(v169, v170, v22)],
-                            [Action::Insert, r4(v170, v169, v22)],
+                            [Action::Entry, r2(v20, v146, v150) on ir0],
+                            [Action::Entry, r2(v20, v145, v149) on ir0],
+                            [Action::Insert, r4(v149, v150, v22)],
+                            [Action::Insert, r4(v150, v149, v22)],
                         ],
-                        premise: [JoinAll, r6(v179, v180, v21), ir3]
+                        premise: [JoinAll, r6(v159, v160, v21), ir3]
                         meta: "( rewrite ( Diff x ( Mul a b ) ) ( Add ( Mul a ( Diff x b ) ) ( Mul b ( Diff x a ) ) ) )"
                         actions: [
-                            [Action::Entry, r2(v20, v180, v183) on ir0],
-                            [Action::Entry, r6(v179, v183, v184) on ir0],
-                            [Action::Insert, r6(v183, v179, v184)],
-                            [Action::Entry, r2(v20, v179, v185) on ir0],
-                            [Action::Entry, r6(v180, v185, v186) on ir0],
-                            [Action::Insert, r4(v184, v186, v22)],
-                            [Action::Insert, r4(v186, v184, v22)],
-                            [Action::Insert, r6(v185, v180, v186)],
+                            [Action::Entry, r2(v20, v160, v163) on ir0],
+                            [Action::Entry, r6(v159, v163, v164) on ir0],
+                            [Action::Insert, r6(v163, v159, v164)],
+                            [Action::Entry, r2(v20, v159, v165) on ir0],
+                            [Action::Entry, r6(v160, v165, v166) on ir0],
+                            [Action::Insert, r4(v164, v166, v22)],
+                            [Action::Insert, r4(v166, v164, v22)],
+                            [Action::Insert, r6(v165, v160, v166)],
                         ],
                         premise: [SemiJoin, r11(v20, v21), ir0]
                         meta: "( rewrite ( Diff x ( Sin x ) ) ( Cos x ) )"
@@ -17629,65 +19983,65 @@ fn lir_math() {
                         ],
                         premise: [SemiJoin, r12(v1, v2), ir0]
                         then: [
-                            premise: [JoinOld, r0(v231, v0), ir1]
+                            premise: [JoinOld, r0(v205, v0), ir1]
                             meta: "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )"
                             actions: [
                                 [Action::Insert, r11(v1, v3)],
                             ],
                         ],
-                        premise: [JoinAll, r17(v210), ir_bogus]
+                        premise: [JoinAll, r17(v190), ir_bogus]
                         then: [
-                            premise: [SemiJoin, r13(v210, v2), ir0]
+                            premise: [SemiJoin, r13(v190, v2), ir0]
                             then: [
-                                premise: [JoinOld, r0(v208, v0), ir1]
+                                premise: [JoinOld, r0(v188, v0), ir1]
                                 meta: "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )"
                                 actions: [
                                     [Action::Equate, v1=v3],
                                 ],
                             ],
                         ],
-                        premise: [SemiJoin, r4(v252, v253, v2), ir2]
+                        premise: [SemiJoin, r4(v226, v227, v2), ir2]
                         then: [
-                            premise: [JoinOld, r0(v250, v0), ir1]
+                            premise: [JoinOld, r0(v224, v0), ir1]
                             then: [
-                                premise: [JoinAll, r4(v252, v253, v2), ir2]
+                                premise: [JoinAll, r4(v226, v227, v2), ir2]
                                 meta: "( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )"
                                 actions: [
-                                    [Action::Entry, r3(v250, v253, v1, v258) on ir0],
-                                    [Action::Entry, r3(v250, v252, v1, v257) on ir0],
-                                    [Action::Insert, r4(v257, v258, v3)],
-                                    [Action::Insert, r4(v258, v257, v3)],
+                                    [Action::Entry, r3(v224, v227, v1, v232) on ir0],
+                                    [Action::Entry, r3(v224, v226, v1, v231) on ir0],
+                                    [Action::Insert, r4(v231, v232, v3)],
+                                    [Action::Insert, r4(v232, v231, v3)],
                                 ],
                             ],
                         ],
-                        premise: [SemiJoin, r5(v279, v280, v2), ir1]
+                        premise: [SemiJoin, r5(v253, v254, v2), ir1]
                         then: [
-                            premise: [JoinOld, r0(v277, v0), ir1]
+                            premise: [JoinOld, r0(v251, v0), ir1]
                             then: [
-                                premise: [JoinAll, r5(v279, v280, v2), ir1]
+                                premise: [JoinAll, r5(v253, v254, v2), ir1]
                                 meta: "( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )"
                                 actions: [
-                                    [Action::Entry, r3(v277, v280, v1, v285) on ir0],
-                                    [Action::Entry, r3(v277, v279, v1, v284) on ir0],
-                                    [Action::Insert, r5(v284, v285, v3)],
+                                    [Action::Entry, r3(v251, v254, v1, v259) on ir0],
+                                    [Action::Entry, r3(v251, v253, v1, v258) on ir0],
+                                    [Action::Insert, r5(v258, v259, v3)],
                                 ],
                             ],
                         ],
-                        premise: [SemiJoin, r6(v309, v310, v2), ir3]
+                        premise: [SemiJoin, r6(v283, v284, v2), ir3]
                         then: [
-                            premise: [JoinOld, r0(v307, v0), ir1]
+                            premise: [JoinOld, r0(v281, v0), ir1]
                             then: [
-                                premise: [JoinAll, r6(v309, v310, v2), ir3]
+                                premise: [JoinAll, r6(v283, v284, v2), ir3]
                                 meta: "( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )"
                                 actions: [
-                                    [Action::Entry, r3(v307, v310, v1, v314) on ir0],
-                                    [Action::Entry, r6(v309, v314, v315) on ir0],
-                                    [Action::Insert, r6(v314, v309, v315)],
-                                    [Action::Entry, r2(v1, v309, v316) on ir0],
-                                    [Action::Entry, r6(v314, v316, v317) on ir0],
-                                    [Action::Insert, r6(v316, v314, v317)],
-                                    [Action::Entry, r3(v307, v317, v1, v318) on ir0],
-                                    [Action::Insert, r5(v315, v318, v3)],
+                                    [Action::Entry, r3(v281, v284, v1, v288) on ir0],
+                                    [Action::Entry, r6(v283, v288, v289) on ir0],
+                                    [Action::Insert, r6(v288, v283, v289)],
+                                    [Action::Entry, r2(v1, v283, v290) on ir0],
+                                    [Action::Entry, r6(v288, v290, v291) on ir0],
+                                    [Action::Insert, r6(v290, v288, v291)],
+                                    [Action::Entry, r3(v281, v291, v1, v292) on ir0],
+                                    [Action::Insert, r5(v289, v292, v3)],
                                 ],
                             ],
                         ],
@@ -17698,23 +20052,23 @@ fn lir_math() {
                         [Action::Insert, r4(v33, v32, v34)],
                     ]
                     then: [
-                        premise: [JoinOld, r2(v171, v34, v175), ir1]
+                        premise: [JoinOld, r2(v151, v34, v155), ir1]
                         meta: "( rewrite ( Diff x ( Add a b ) ) ( Add ( Diff x a ) ( Diff x b ) ) )"
                         actions: [
-                            [Action::Entry, r2(v171, v33, v177) on ir0],
-                            [Action::Entry, r2(v171, v32, v176) on ir0],
-                            [Action::Insert, r4(v176, v177, v175)],
-                            [Action::Insert, r4(v177, v176, v175)],
+                            [Action::Entry, r2(v151, v33, v157) on ir0],
+                            [Action::Entry, r2(v151, v32, v156) on ir0],
+                            [Action::Insert, r4(v156, v157, v155)],
+                            [Action::Insert, r4(v157, v156, v155)],
                         ],
-                        premise: [JoinOld, r3(v260, v34, v264, v265), ir3]
+                        premise: [JoinOld, r3(v234, v34, v238, v239), ir3]
                         then: [
-                            premise: [JoinOld, r0(v259, v260), ir1]
+                            premise: [JoinOld, r0(v233, v234), ir1]
                             meta: "( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )"
                             actions: [
-                                [Action::Entry, r3(v259, v33, v264, v267) on ir0],
-                                [Action::Entry, r3(v259, v32, v264, v266) on ir0],
-                                [Action::Insert, r4(v266, v267, v265)],
-                                [Action::Insert, r4(v267, v266, v265)],
+                                [Action::Entry, r3(v233, v33, v238, v241) on ir0],
+                                [Action::Entry, r3(v233, v32, v238, v240) on ir0],
+                                [Action::Insert, r4(v240, v241, v239)],
+                                [Action::Insert, r4(v241, v240, v239)],
                             ],
                         ],
                         premise: [JoinAll, r4(v39, v40, v33), ir2]
@@ -17733,15 +20087,15 @@ fn lir_math() {
                             [Action::Insert, r4(v33, v49, v48)],
                             [Action::Insert, r4(v49, v33, v48)],
                         ],
-                        premise: [JoinAll, r6(v34, v98, v102), ir1]
+                        premise: [JoinAll, r6(v34, v86, v90), ir1]
                         meta: "( rewrite ( Mul a ( Add b c ) ) ( Add ( Mul a b ) ( Mul a c ) ) )"
                         actions: [
-                            [Action::Entry, r6(v98, v33, v104) on ir0],
-                            [Action::Insert, r6(v33, v98, v104)],
-                            [Action::Entry, r6(v98, v32, v103) on ir0],
-                            [Action::Insert, r4(v103, v104, v102)],
-                            [Action::Insert, r4(v104, v103, v102)],
-                            [Action::Insert, r6(v32, v98, v103)],
+                            [Action::Entry, r6(v86, v33, v92) on ir0],
+                            [Action::Insert, r6(v33, v86, v92)],
+                            [Action::Entry, r6(v86, v32, v91) on ir0],
+                            [Action::Insert, r4(v91, v92, v90)],
+                            [Action::Insert, r4(v92, v91, v90)],
+                            [Action::Insert, r6(v32, v86, v91)],
                         ],
                         premise: [JoinAll, r16(v63), ir_bogus]
                         then: [
@@ -17751,17 +20105,17 @@ fn lir_math() {
                                 [Action::Equate, v32=v34],
                             ],
                         ],
-                        premise: [SemiJoin, r6(v112, v113, v32), ir3]
+                        premise: [SemiJoin, r6(v100, v101, v32), ir3]
                         then: [
-                            premise: [JoinAll, r6(v112, v115, v33), ir3]
+                            premise: [JoinAll, r6(v100, v103, v33), ir3]
                             then: [
-                                premise: [JoinAll, r6(v112, v113, v32), ir2]
+                                premise: [JoinAll, r6(v100, v101, v32), ir2]
                                 meta: "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"
                                 actions: [
-                                    [Action::Entry, r4(v113, v115, v118) on ir0],
-                                    [Action::Insert, r4(v115, v113, v118)],
-                                    [Action::Insert, r6(v112, v118, v34)],
-                                    [Action::Insert, r6(v118, v112, v34)],
+                                    [Action::Entry, r4(v101, v103, v106) on ir0],
+                                    [Action::Insert, r4(v103, v101, v106)],
+                                    [Action::Insert, r6(v100, v106, v34)],
+                                    [Action::Insert, r6(v106, v100, v34)],
                                 ],
                             ],
                         ],
@@ -17776,14 +20130,14 @@ fn lir_math() {
                         [Action::Insert, r6(v18, v15, v19)],
                     ]
                     then: [
-                        premise: [JoinOld, r3(v287, v16, v291, v292), ir3]
+                        premise: [JoinOld, r3(v261, v16, v265, v266), ir3]
                         then: [
-                            premise: [JoinOld, r0(v286, v287), ir1]
+                            premise: [JoinOld, r0(v260, v261), ir1]
                             meta: "( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )"
                             actions: [
-                                [Action::Entry, r3(v286, v15, v291, v294) on ir0],
-                                [Action::Entry, r3(v286, v14, v291, v293) on ir0],
-                                [Action::Insert, r5(v293, v294, v292)],
+                                [Action::Entry, r3(v260, v15, v265, v268) on ir0],
+                                [Action::Entry, r3(v260, v14, v265, v267) on ir0],
+                                [Action::Insert, r5(v267, v268, v266)],
                             ],
                         ],
                     ],
@@ -17793,42 +20147,42 @@ fn lir_math() {
                         [Action::Insert, r6(v36, v35, v37)],
                     ]
                     then: [
-                        premise: [JoinOld, r2(v187, v37, v191), ir1]
+                        premise: [JoinOld, r2(v167, v37, v171), ir1]
                         meta: "( rewrite ( Diff x ( Mul a b ) ) ( Add ( Mul a ( Diff x b ) ) ( Mul b ( Diff x a ) ) ) )"
                         actions: [
-                            [Action::Entry, r2(v187, v36, v192) on ir0],
-                            [Action::Entry, r6(v35, v192, v193) on ir0],
-                            [Action::Insert, r6(v192, v35, v193)],
-                            [Action::Entry, r2(v187, v35, v194) on ir0],
-                            [Action::Entry, r6(v36, v194, v195) on ir0],
-                            [Action::Insert, r4(v193, v195, v191)],
-                            [Action::Insert, r4(v195, v193, v191)],
-                            [Action::Insert, r6(v194, v36, v195)],
+                            [Action::Entry, r2(v167, v36, v172) on ir0],
+                            [Action::Entry, r6(v35, v172, v173) on ir0],
+                            [Action::Insert, r6(v172, v35, v173)],
+                            [Action::Entry, r2(v167, v35, v174) on ir0],
+                            [Action::Entry, r6(v36, v174, v175) on ir0],
+                            [Action::Insert, r4(v173, v175, v171)],
+                            [Action::Insert, r4(v175, v173, v171)],
+                            [Action::Insert, r6(v174, v36, v175)],
                         ],
-                        premise: [JoinOld, r3(v320, v37, v324, v325), ir3]
+                        premise: [JoinOld, r3(v294, v37, v298, v299), ir3]
                         then: [
-                            premise: [JoinOld, r0(v319, v320), ir1]
+                            premise: [JoinOld, r0(v293, v294), ir1]
                             meta: "( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )"
                             actions: [
-                                [Action::Entry, r3(v319, v36, v324, v326) on ir0],
-                                [Action::Entry, r6(v35, v326, v327) on ir0],
-                                [Action::Insert, r6(v326, v35, v327)],
-                                [Action::Entry, r2(v324, v35, v328) on ir0],
-                                [Action::Entry, r6(v326, v328, v329) on ir0],
-                                [Action::Insert, r6(v328, v326, v329)],
-                                [Action::Entry, r3(v319, v329, v324, v330) on ir0],
-                                [Action::Insert, r5(v327, v330, v325)],
+                                [Action::Entry, r3(v293, v36, v298, v300) on ir0],
+                                [Action::Entry, r6(v35, v300, v301) on ir0],
+                                [Action::Insert, r6(v300, v35, v301)],
+                                [Action::Entry, r2(v298, v35, v302) on ir0],
+                                [Action::Entry, r6(v300, v302, v303) on ir0],
+                                [Action::Insert, r6(v302, v300, v303)],
+                                [Action::Entry, r3(v293, v303, v298, v304) on ir0],
+                                [Action::Insert, r5(v301, v304, v299)],
                             ],
                         ],
-                        premise: [JoinOld, r4(v106, v107, v36), ir2]
+                        premise: [JoinOld, r4(v94, v95, v36), ir2]
                         meta: "( rewrite ( Mul a ( Add b c ) ) ( Add ( Mul a b ) ( Mul a c ) ) )"
                         actions: [
-                            [Action::Entry, r6(v35, v107, v111) on ir0],
-                            [Action::Insert, r6(v107, v35, v111)],
-                            [Action::Entry, r6(v35, v106, v110) on ir0],
-                            [Action::Insert, r4(v110, v111, v37)],
-                            [Action::Insert, r4(v111, v110, v37)],
-                            [Action::Insert, r6(v106, v35, v110)],
+                            [Action::Entry, r6(v35, v95, v99) on ir0],
+                            [Action::Insert, r6(v95, v35, v99)],
+                            [Action::Entry, r6(v35, v94, v98) on ir0],
+                            [Action::Insert, r4(v98, v99, v37)],
+                            [Action::Insert, r4(v99, v98, v37)],
+                            [Action::Insert, r6(v94, v35, v98)],
                         ],
                         premise: [JoinAll, r6(v51, v52, v36), ir3]
                         meta: "( rewrite ( Mul a ( Mul b c ) ) ( Mul ( Mul a b ) c ) )"
@@ -17846,88 +20200,88 @@ fn lir_math() {
                             [Action::Insert, r6(v36, v61, v60)],
                             [Action::Insert, r6(v61, v36, v60)],
                         ],
-                        premise: [JoinAll, r16(v75), ir_bogus]
+                        premise: [JoinAll, r16(v71), ir_bogus]
                         then: [
-                            premise: [SemiJoin, r13(v75, v36), ir0]
+                            premise: [SemiJoin, r13(v71, v36), ir0]
                             meta: "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"
                             actions: [
                                 [Action::Equate, v36=v37],
                             ],
                         ],
-                        premise: [JoinAll, r17(v87), ir_bogus]
+                        premise: [JoinAll, r17(v79), ir_bogus]
                         then: [
-                            premise: [SemiJoin, r13(v87, v36), ir0]
+                            premise: [SemiJoin, r13(v79, v36), ir0]
                             meta: "( rewrite ( Mul a ( Const 1 ) ) a )"
                             actions: [
                                 [Action::Equate, v35=v37],
                             ],
                         ],
-                        premise: [SemiJoin, r6(v35, v122, v123), ir1]
+                        premise: [SemiJoin, r6(v35, v110, v111), ir1]
                         then: [
-                            premise: [JoinOld, r4(v37, v123, v124), ir1]
+                            premise: [JoinOld, r4(v37, v111, v112), ir1]
                             then: [
-                                premise: [JoinAll, r6(v35, v122, v123), ir2]
+                                premise: [JoinAll, r6(v35, v110, v111), ir2]
                                 meta: "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"
                                 actions: [
-                                    [Action::Entry, r4(v36, v122, v125) on ir0],
-                                    [Action::Insert, r4(v122, v36, v125)],
-                                    [Action::Insert, r6(v35, v125, v124)],
-                                    [Action::Insert, r6(v125, v35, v124)],
+                                    [Action::Entry, r4(v36, v110, v113) on ir0],
+                                    [Action::Insert, r4(v110, v36, v113)],
+                                    [Action::Insert, r6(v35, v113, v112)],
+                                    [Action::Insert, r6(v113, v35, v112)],
                                 ],
                             ],
                         ],
-                        premise: [SemiJoin, r8(v126, v127, v35), ir4]
+                        premise: [SemiJoin, r8(v114, v115, v35), ir4]
                         then: [
-                            premise: [JoinAll, r8(v126, v129, v36), ir4]
+                            premise: [JoinAll, r8(v114, v117, v36), ir4]
                             then: [
-                                premise: [JoinAll, r8(v126, v127, v35), ir2]
+                                premise: [JoinAll, r8(v114, v115, v35), ir2]
                                 meta: "( rewrite ( Mul ( Pow a b ) ( Pow a c ) ) ( Pow a ( Add b c ) ) )"
                                 actions: [
-                                    [Action::Entry, r4(v127, v129, v132) on ir0],
-                                    [Action::Insert, r4(v129, v127, v132)],
-                                    [Action::Insert, r8(v126, v132, v37)],
+                                    [Action::Entry, r4(v115, v117, v120) on ir0],
+                                    [Action::Insert, r4(v117, v115, v120)],
+                                    [Action::Insert, r8(v114, v120, v37)],
                                 ],
                             ],
                         ],
                     ],
-                    premise: [IterNew, r8(v133, v134, v135)]
+                    premise: [IterNew, r8(v121, v122, v123)]
                     then: [
-                        premise: [JoinAll, r17(v141), ir_bogus]
+                        premise: [JoinAll, r17(v129), ir_bogus]
                         then: [
-                            premise: [SemiJoin, r13(v141, v134), ir0]
+                            premise: [SemiJoin, r13(v129, v122), ir0]
                             meta: "( rewrite ( Pow x ( Const 1 ) ) x )"
                             actions: [
-                                [Action::Equate, v133=v135],
+                                [Action::Equate, v121=v123],
                             ],
                         ],
-                        premise: [JoinAll, r18(v153), ir_bogus]
+                        premise: [JoinAll, r18(v137), ir_bogus]
                         then: [
-                            premise: [SemiJoin, r13(v153, v134), ir0]
+                            premise: [SemiJoin, r13(v137, v122), ir0]
                             meta: "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"
                             actions: [
-                                [Action::Insert, r6(v133, v133, v135)],
+                                [Action::Insert, r6(v121, v121, v123)],
                             ],
                         ],
-                        premise: [SemiJoin, r8(v133, v136, v137), ir1]
+                        premise: [SemiJoin, r8(v121, v124, v125), ir1]
                         then: [
-                            premise: [JoinOld, r6(v135, v137, v138), ir1]
+                            premise: [JoinOld, r6(v123, v125, v126), ir1]
                             then: [
-                                premise: [JoinAll, r8(v133, v136, v137), ir2]
+                                premise: [JoinAll, r8(v121, v124, v125), ir2]
                                 meta: "( rewrite ( Mul ( Pow a b ) ( Pow a c ) ) ( Pow a ( Add b c ) ) )"
                                 actions: [
-                                    [Action::Entry, r4(v134, v136, v139) on ir0],
-                                    [Action::Insert, r4(v136, v134, v139)],
-                                    [Action::Insert, r8(v133, v139, v138)],
+                                    [Action::Entry, r4(v122, v124, v127) on ir0],
+                                    [Action::Insert, r4(v124, v122, v127)],
+                                    [Action::Insert, r8(v121, v127, v126)],
                                 ],
                             ],
                         ],
                     ],
                     premise: [IterNew, r11(v8, v9)]
                     then: [
-                        premise: [JoinOld, r2(v8, v9, v201), ir0]
+                        premise: [JoinOld, r2(v8, v9, v181), ir0]
                         meta: "( rewrite ( Diff x ( Sin x ) ) ( Cos x ) )"
                         actions: [
-                            [Action::Insert, r12(v8, v201)],
+                            [Action::Insert, r12(v8, v181)],
                         ],
                         premise: [JoinOld, r3(v7, v9, v8, v10), ir4]
                         meta: "( rewrite ( Integral fuel ( Sin x ) x ) ( Mul ( Const -1 ) ( Cos x ) ) )"
@@ -17950,12 +20304,12 @@ fn lir_math() {
                             [Action::Insert, r6(v30, v31, v28)],
                             [Action::Insert, r6(v31, v30, v28)],
                         ],
-                        premise: [JoinOld, r3(v237, v27, v26, v240), ir4]
+                        premise: [JoinOld, r3(v211, v27, v26, v214), ir4]
                         then: [
-                            premise: [JoinOld, r0(v236, v237), ir1]
+                            premise: [JoinOld, r0(v210, v211), ir1]
                             meta: "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )"
                             actions: [
-                                [Action::Insert, r11(v26, v240)],
+                                [Action::Insert, r11(v26, v214)],
                             ],
                         ],
                     ],
@@ -17968,90 +20322,39 @@ fn lir_math() {
                             actions: [
                                 [Action::Equate, v66=v69],
                             ],
-                            premise: [JoinOld, r6(v68, v78, v81), ir1]
+                            premise: [JoinOld, r6(v68, v74, v77), ir1]
                             meta: "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"
                             actions: [
-                                [Action::Equate, v68=v81],
+                                [Action::Equate, v68=v77],
                             ],
                         ],
                         premise: [SemiJoin, r17(v67), ir_bogus]
                         then: [
-                            premise: [JoinOld, r3(v215, v68, v218, v219), ir3]
+                            premise: [JoinOld, r3(v195, v68, v198, v199), ir3]
                             then: [
-                                premise: [JoinOld, r0(v214, v215), ir1]
+                                premise: [JoinOld, r0(v194, v195), ir1]
                                 meta: "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )"
                                 actions: [
-                                    [Action::Equate, v218=v219],
+                                    [Action::Equate, v198=v199],
                                 ],
                             ],
-                            premise: [JoinOld, r6(v68, v90, v93), ir1]
+                            premise: [JoinOld, r6(v68, v82, v85), ir1]
                             meta: "( rewrite ( Mul a ( Const 1 ) ) a )"
                             actions: [
-                                [Action::Equate, v90=v93],
+                                [Action::Equate, v82=v85],
                             ],
-                            premise: [JoinOld, r8(v144, v68, v147), ir3]
+                            premise: [JoinOld, r8(v132, v68, v135), ir3]
                             meta: "( rewrite ( Pow x ( Const 1 ) ) x )"
                             actions: [
-                                [Action::Equate, v144=v147],
+                                [Action::Equate, v132=v135],
                             ],
                         ],
                         premise: [SemiJoin, r18(v67), ir_bogus]
                         then: [
-                            premise: [JoinOld, r8(v156, v68, v159), ir3]
+                            premise: [JoinOld, r8(v140, v68, v143), ir3]
                             meta: "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"
                             actions: [
-                                [Action::Insert, r6(v156, v156, v159)],
-                            ],
-                        ],
-                    ],
-                    premise: [IterNew, r16(v71)]
-                    then: [
-                        premise: [JoinOld, r13(v71, v72), ir0]
-                        then: [
-                            premise: [JoinOld, r4(v72, v70, v73), ir1]
-                            meta: "( rewrite ( Add a ( Const 0 ) ) a )"
-                            actions: [
-                                [Action::Equate, v70=v73],
-                            ],
-                            premise: [JoinOld, r6(v72, v82, v85), ir1]
-                            meta: "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"
-                            actions: [
-                                [Action::Equate, v72=v85],
-                            ],
-                        ],
-                    ],
-                    premise: [IterNew, r17(v95)]
-                    then: [
-                        premise: [JoinOld, r13(v95, v96), ir0]
-                        then: [
-                            premise: [JoinOld, r3(v221, v96, v224, v225), ir3]
-                            then: [
-                                premise: [JoinOld, r0(v220, v221), ir1]
-                                meta: "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )"
-                                actions: [
-                                    [Action::Equate, v224=v225],
-                                ],
-                            ],
-                            premise: [JoinOld, r6(v96, v94, v97), ir1]
-                            meta: "( rewrite ( Mul a ( Const 1 ) ) a )"
-                            actions: [
-                                [Action::Equate, v94=v97],
-                            ],
-                            premise: [JoinOld, r8(v148, v96, v151), ir3]
-                            meta: "( rewrite ( Pow x ( Const 1 ) ) x )"
-                            actions: [
-                                [Action::Equate, v148=v151],
-                            ],
-                        ],
-                    ],
-                    premise: [IterNew, r18(v161)]
-                    then: [
-                        premise: [JoinOld, r13(v161, v162), ir0]
-                        then: [
-                            premise: [JoinOld, r8(v160, v162, v163), ir3]
-                            meta: "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"
-                            actions: [
-                                [Action::Insert, r6(v160, v160, v163)],
+                                [Action::Insert, r6(v140, v140, v143)],
                             ],
                         ],
                     ],
@@ -18255,13 +20558,15 @@ fn lir_math() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(FuelUnit);
             eclass_wrapper_ty!(Math);
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct FuelRelation {
+            pub struct FuelRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(FuelUnit, FuelUnit, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(FuelUnit,), (FuelUnit, TimeStamp)>,
                 nofd_index_1: runtime::IndexedSortedList<(FuelUnit,), (FuelUnit, TimeStamp)>,
                 fuel_unit_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for FuelRelation {
@@ -18282,10 +20587,35 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -18301,10 +20631,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.fuel_unit_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.fuel_unit_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -18329,8 +20661,13 @@ fn lir_math() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -18339,6 +20676,12 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.fuel_unit_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -18401,14 +20744,12 @@ fn lir_math() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort01::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, timestamp)| (x1,),
-                                |(x0, x1, timestamp)| (x0, timestamp),
-                            );
-                        }
+                        <RowSort01<()>>::sort(&mut self.all);
+                        self.nofd_index_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, timestamp)| (x1,),
+                            |(x0, x1, timestamp)| (x0, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -18418,7 +20759,7 @@ fn lir_math() {
                 }
             }
             impl FuelRelation {
-                fn iter_all_0_to_1(&self, x0: FuelUnit) -> impl Iterator<Item = (FuelUnit,)> + use<'_> {
+                fn iter_all_0_to_1(&self, (x0,): (FuelUnit,)) -> impl Iterator<Item = (FuelUnit,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -18427,49 +20768,55 @@ fn lir_math() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: FuelUnit,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (FuelUnit,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (FuelUnit,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
-                fn entry_0_to_1(&self, x0: FuelUnit, delta: &mut Delta, uf: &mut Unification) -> (FuelUnit,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                fn entry_0_to_1(
+                    &self,
+                    (x0,): (FuelUnit,),
+                    delta: &mut Delta,
+                    uf: &mut Unification,
+                ) -> (FuelUnit,) {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.fuel_unit_.add_eclass();
                     delta.fuel_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: FuelUnit) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (FuelUnit,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
-                fn iter_all_1_to_0(&self, x1: FuelUnit) -> impl Iterator<Item = (FuelUnit,)> + use<'_> {
+                fn iter_all_1_to_0(&self, (x1,): (FuelUnit,)) -> impl Iterator<Item = (FuelUnit,)> + use<'_> {
                     self.nofd_index_1.iter((x1,)).map(|(x0, _timestamp)| (x0,))
                 }
                 fn iter_old_1_to_0(
                     &self,
-                    x1: FuelUnit,
-                    latest_timestamp: TimeStamp,
+                    (x1,): (FuelUnit,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (FuelUnit,)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
-                        .filter_map(move |(x0, timestamp)| (timestamp < latest_timestamp).then_some((x0,)))
+                        .filter_map(move |(x0, timestamp)| (timestamp <= since).then_some((x0,)))
                 }
-                fn check_1(&self, x1: FuelUnit) -> bool {
-                    self.iter_all_1_to_0(x1).next().is_some()
+                fn check_1(&self, (x1,): (FuelUnit,)) -> bool {
+                    self.iter_all_1_to_0((x1,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct ZeroFuelRelation {
+            pub struct ZeroFuelRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(FuelUnit, TimeStamp)>,
                 fd_index_: runtime::HashMap<(), (FuelUnit, TimeStamp)>,
                 fuel_unit_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for ZeroFuelRelation {
@@ -18490,10 +20837,32 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all.iter().copied().map(|(x0, _timestamp)| (x0,))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, timestamp)| (timestamp > since).then_some((x0,)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -18509,10 +20878,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.fuel_unit_.union_mut(&mut x0, y0));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.fuel_unit_.find(x0), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -18536,8 +20907,13 @@ fn lir_math() {
                             false
                         }
                     });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -18546,6 +20922,12 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.fuel_unit_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new
                         .extend(self.fd_index_.iter().filter_map(|(&(), &(x0, timestamp))| {
                             if timestamp == latest_timestamp {
@@ -18602,7 +20984,7 @@ fn lir_math() {
                 }
             }
             impl ZeroFuelRelation {
-                fn iter_all__to_0(&self) -> impl Iterator<Item = (FuelUnit,)> + use<'_> {
+                fn iter_all__to_0(&self, (): ()) -> impl Iterator<Item = (FuelUnit,)> + use<'_> {
                     self.fd_index_
                         .get(&())
                         .into_iter()
@@ -18611,34 +20993,36 @@ fn lir_math() {
                 }
                 fn iter_old__to_0(
                     &self,
-                    latest_timestamp: TimeStamp,
+                    (): (),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (FuelUnit,)> + use<'_> {
                     self.fd_index_
                         .get(&())
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x0, timestamp)| (timestamp < latest_timestamp).then_some((x0,)))
+                        .filter_map(move |(x0, timestamp)| (timestamp <= since).then_some((x0,)))
                 }
-                #[allow(unreachable_code)]
-                fn entry__to_0(&self, delta: &mut Delta, uf: &mut Unification) -> (FuelUnit,) {
-                    if let Some((x0,)) = self.iter_all__to_0().next() {
+                fn entry__to_0(&self, (): (), delta: &mut Delta, uf: &mut Unification) -> (FuelUnit,) {
+                    if let Some((x0,)) = self.iter_all__to_0(()).next() {
                         return (x0,);
                     }
                     let x0 = uf.fuel_unit_.add_eclass();
                     delta.zero_fuel_.push((x0,));
                     (x0,)
                 }
-                fn check_(&self) -> bool {
-                    self.iter_all__to_0().next().is_some()
+                fn check_(&self, (): ()) -> bool {
+                    self.iter_all__to_0(()).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct DiffRelation {
+            pub struct DiffRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_1: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for DiffRelation {
@@ -18659,10 +21043,37 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -18681,10 +21092,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -18712,8 +21125,13 @@ fn lir_math() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -18722,6 +21140,12 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -18784,14 +21208,12 @@ fn lir_math() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort010::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x1,),
-                                |(x0, x1, x2, timestamp)| (x0, x2, timestamp),
-                            );
-                        }
+                        <RowSort010<()>>::sort(&mut self.all);
+                        self.nofd_index_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x1,),
+                            |(x0, x1, x2, timestamp)| (x0, x2, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -18801,7 +21223,7 @@ fn lir_math() {
                 }
             }
             impl DiffRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -18810,56 +21232,52 @@ fn lir_math() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.diff_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_1_to_0_2(&self, x1: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_1_to_0_2(&self, (x1,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
                         .map(|(x0, x2, _timestamp)| (x0, x2))
                 }
                 fn iter_old_1_to_0_2(
                     &self,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x1,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
-                        .filter_map(move |(x0, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x2))
-                        })
+                        .filter_map(move |(x0, x2, timestamp)| (timestamp <= since).then_some((x0, x2)))
                 }
-                fn check_1(&self, x1: Math) -> bool {
-                    self.iter_all_1_to_0_2(x1).next().is_some()
+                fn check_1(&self, (x1,): (Math,)) -> bool {
+                    self.iter_all_1_to_0_2((x1,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct IntegralRelation {
+            pub struct IntegralRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(FuelUnit, Math, Math, Math, TimeStamp)>,
                 fd_index_0_1_2: runtime::HashMap<(FuelUnit, Math, Math), (Math, TimeStamp)>,
@@ -18869,6 +21287,7 @@ fn lir_math() {
                 nofd_index_1_2: runtime::IndexedSortedList<(Math, Math), (FuelUnit, Math, TimeStamp)>,
                 fuel_unit_num_uprooted_at_latest_retain: usize,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for IntegralRelation {
@@ -18889,10 +21308,37 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, x3, _timestamp)| (x0, x1, x2, x3))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, x3, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2, x3))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -18912,10 +21358,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x3, y3));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x3), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -18947,8 +21395,13 @@ fn lir_math() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -18957,6 +21410,13 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.fuel_unit_num_uprooted_at_latest_retain = 0;
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(self.fd_index_0_1_2.iter().filter_map(
                         |(&(x0, x1, x2), &(x3, timestamp))| {
                             if timestamp == latest_timestamp {
@@ -19030,40 +21490,32 @@ fn lir_math() {
                         self.deferred = false;
                         self.all
                             .sort_unstable_by_key(|&(x0, x1, x2, x3, timestamp)| (x0,));
-                        unsafe {
-                            self.nofd_index_0.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, x3, timestamp)| (x0,),
-                                |(x0, x1, x2, x3, timestamp)| (x1, x2, x3, timestamp),
-                            );
-                        }
+                        self.nofd_index_0.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, x3, timestamp)| (x0,),
+                            |(x0, x1, x2, x3, timestamp)| (x1, x2, x3, timestamp),
+                        );
                         self.all
                             .sort_unstable_by_key(|&(x0, x1, x2, x3, timestamp)| (x0, x1));
-                        unsafe {
-                            self.nofd_index_0_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, x3, timestamp)| (x0, x1),
-                                |(x0, x1, x2, x3, timestamp)| (x2, x3, timestamp),
-                            );
-                        }
+                        self.nofd_index_0_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, x3, timestamp)| (x0, x1),
+                            |(x0, x1, x2, x3, timestamp)| (x2, x3, timestamp),
+                        );
                         self.all
                             .sort_unstable_by_key(|&(x0, x1, x2, x3, timestamp)| (x1,));
-                        unsafe {
-                            self.nofd_index_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, x3, timestamp)| (x1,),
-                                |(x0, x1, x2, x3, timestamp)| (x0, x2, x3, timestamp),
-                            );
-                        }
+                        self.nofd_index_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, x3, timestamp)| (x1,),
+                            |(x0, x1, x2, x3, timestamp)| (x0, x2, x3, timestamp),
+                        );
                         self.all
                             .sort_unstable_by_key(|&(x0, x1, x2, x3, timestamp)| (x1, x2));
-                        unsafe {
-                            self.nofd_index_1_2.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, x3, timestamp)| (x1, x2),
-                                |(x0, x1, x2, x3, timestamp)| (x0, x3, timestamp),
-                            );
-                        }
+                        self.nofd_index_1_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, x3, timestamp)| (x1, x2),
+                            |(x0, x1, x2, x3, timestamp)| (x0, x3, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -19078,9 +21530,7 @@ fn lir_math() {
             impl IntegralRelation {
                 fn iter_all_0_1_2_to_3(
                     &self,
-                    x0: FuelUnit,
-                    x1: Math,
-                    x2: Math,
+                    (x0, x1, x2): (FuelUnit, Math, Math),
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1_2
                         .get(&(x0, x1, x2))
@@ -19090,39 +21540,34 @@ fn lir_math() {
                 }
                 fn iter_old_0_1_2_to_3(
                     &self,
-                    x0: FuelUnit,
-                    x1: Math,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1, x2): (FuelUnit, Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1_2
                         .get(&(x0, x1, x2))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x3, timestamp)| (timestamp < latest_timestamp).then_some((x3,)))
+                        .filter_map(move |(x3, timestamp)| (timestamp <= since).then_some((x3,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_2_to_3(
                     &self,
-                    x0: FuelUnit,
-                    x1: Math,
-                    x2: Math,
+                    (x0, x1, x2): (FuelUnit, Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x3,)) = self.iter_all_0_1_2_to_3(x0, x1, x2).next() {
+                    if let Some((x3,)) = self.iter_all_0_1_2_to_3((x0, x1, x2)).next() {
                         return (x3,);
                     }
                     let x3 = uf.math_.add_eclass();
                     delta.integral_.push((x0, x1, x2, x3));
                     (x3,)
                 }
-                fn check_0_1_2(&self, x0: FuelUnit, x1: Math, x2: Math) -> bool {
-                    self.iter_all_0_1_2_to_3(x0, x1, x2).next().is_some()
+                fn check_0_1_2(&self, (x0, x1, x2): (FuelUnit, Math, Math)) -> bool {
+                    self.iter_all_0_1_2_to_3((x0, x1, x2)).next().is_some()
                 }
                 fn iter_all_0_to_1_2_3(
                     &self,
-                    x0: FuelUnit,
+                    (x0,): (FuelUnit,),
                 ) -> impl Iterator<Item = (Math, Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
@@ -19130,22 +21575,19 @@ fn lir_math() {
                 }
                 fn iter_old_0_to_1_2_3(
                     &self,
-                    x0: FuelUnit,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (FuelUnit,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
-                        .filter_map(move |(x1, x2, x3, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x1, x2, x3))
-                        })
+                        .filter_map(move |(x1, x2, x3, timestamp)| (timestamp <= since).then_some((x1, x2, x3)))
                 }
-                fn check_0(&self, x0: FuelUnit) -> bool {
-                    self.iter_all_0_to_1_2_3(x0).next().is_some()
+                fn check_0(&self, (x0,): (FuelUnit,)) -> bool {
+                    self.iter_all_0_to_1_2_3((x0,)).next().is_some()
                 }
                 fn iter_all_0_1_to_2_3(
                     &self,
-                    x0: FuelUnit,
-                    x1: Math,
+                    (x0, x1): (FuelUnit, Math),
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0_1
                         .iter((x0, x1))
@@ -19153,22 +21595,19 @@ fn lir_math() {
                 }
                 fn iter_old_0_1_to_2_3(
                     &self,
-                    x0: FuelUnit,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (FuelUnit, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0_1
                         .iter((x0, x1))
-                        .filter_map(move |(x2, x3, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x2, x3))
-                        })
+                        .filter_map(move |(x2, x3, timestamp)| (timestamp <= since).then_some((x2, x3)))
                 }
-                fn check_0_1(&self, x0: FuelUnit, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2_3(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (FuelUnit, Math)) -> bool {
+                    self.iter_all_0_1_to_2_3((x0, x1)).next().is_some()
                 }
                 fn iter_all_1_to_0_2_3(
                     &self,
-                    x1: Math,
+                    (x1,): (Math,),
                 ) -> impl Iterator<Item = (FuelUnit, Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
@@ -19176,22 +21615,19 @@ fn lir_math() {
                 }
                 fn iter_old_1_to_0_2_3(
                     &self,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x1,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (FuelUnit, Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
-                        .filter_map(move |(x0, x2, x3, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x2, x3))
-                        })
+                        .filter_map(move |(x0, x2, x3, timestamp)| (timestamp <= since).then_some((x0, x2, x3)))
                 }
-                fn check_1(&self, x1: Math) -> bool {
-                    self.iter_all_1_to_0_2_3(x1).next().is_some()
+                fn check_1(&self, (x1,): (Math,)) -> bool {
+                    self.iter_all_1_to_0_2_3((x1,)).next().is_some()
                 }
                 fn iter_all_1_2_to_0_3(
                     &self,
-                    x1: Math,
-                    x2: Math,
+                    (x1, x2): (Math, Math),
                 ) -> impl Iterator<Item = (FuelUnit, Math)> + use<'_> {
                     self.nofd_index_1_2
                         .iter((x1, x2))
@@ -19199,28 +21635,27 @@ fn lir_math() {
                 }
                 fn iter_old_1_2_to_0_3(
                     &self,
-                    x1: Math,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x1, x2): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (FuelUnit, Math)> + use<'_> {
                     self.nofd_index_1_2
                         .iter((x1, x2))
-                        .filter_map(move |(x0, x3, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x3))
-                        })
+                        .filter_map(move |(x0, x3, timestamp)| (timestamp <= since).then_some((x0, x3)))
                 }
-                fn check_1_2(&self, x1: Math, x2: Math) -> bool {
-                    self.iter_all_1_2_to_0_3(x1, x2).next().is_some()
+                fn check_1_2(&self, (x1, x2): (Math, Math)) -> bool {
+                    self.iter_all_1_2_to_0_3((x1, x2)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct AddRelation {
+            pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_0: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 nofd_index_2: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for AddRelation {
@@ -19241,10 +21676,37 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -19263,10 +21725,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -19294,8 +21758,13 @@ fn lir_math() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -19304,6 +21773,12 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -19366,22 +21841,18 @@ fn lir_math() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort100::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0,),
-                                |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
-                            );
-                        }
-                        RowSort001::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_2.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x2,),
-                                |(x0, x1, x2, timestamp)| (x0, x1, timestamp),
-                            );
-                        }
+                        <RowSort100<()>>::sort(&mut self.all);
+                        self.nofd_index_0.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0,),
+                            |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
+                        );
+                        <RowSort001<()>>::sort(&mut self.all);
+                        self.nofd_index_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x2,),
+                            |(x0, x1, x2, timestamp)| (x0, x1, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -19391,7 +21862,7 @@ fn lir_math() {
                 }
             }
             impl AddRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -19400,80 +21871,75 @@ fn lir_math() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.add_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_0_to_1_2(&self, x0: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_0_to_1_2(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
                         .map(|(x1, x2, _timestamp)| (x1, x2))
                 }
                 fn iter_old_0_to_1_2(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
-                        .filter_map(move |(x1, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x1, x2))
-                        })
+                        .filter_map(move |(x1, x2, timestamp)| (timestamp <= since).then_some((x1, x2)))
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1_2(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1_2((x0,)).next().is_some()
                 }
-                fn iter_all_2_to_0_1(&self, x2: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_2_to_0_1(&self, (x2,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_2
                         .iter((x2,))
                         .map(|(x0, x1, _timestamp)| (x0, x1))
                 }
                 fn iter_old_2_to_0_1(
                     &self,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x2,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_2
                         .iter((x2,))
-                        .filter_map(move |(x0, x1, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x1))
-                        })
+                        .filter_map(move |(x0, x1, timestamp)| (timestamp <= since).then_some((x0, x1)))
                 }
-                fn check_2(&self, x2: Math) -> bool {
-                    self.iter_all_2_to_0_1(x2).next().is_some()
+                fn check_2(&self, (x2,): (Math,)) -> bool {
+                    self.iter_all_2_to_0_1((x2,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct SubRelation {
+            pub struct SubRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_2: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for SubRelation {
@@ -19494,10 +21960,37 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -19516,10 +22009,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -19547,8 +22042,13 @@ fn lir_math() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -19557,6 +22057,12 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -19619,14 +22125,12 @@ fn lir_math() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort001::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_2.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x2,),
-                                |(x0, x1, x2, timestamp)| (x0, x1, timestamp),
-                            );
-                        }
+                        <RowSort001<()>>::sort(&mut self.all);
+                        self.nofd_index_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x2,),
+                            |(x0, x1, x2, timestamp)| (x0, x1, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -19636,7 +22140,7 @@ fn lir_math() {
                 }
             }
             impl SubRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -19645,56 +22149,52 @@ fn lir_math() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.sub_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_2_to_0_1(&self, x2: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_2_to_0_1(&self, (x2,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_2
                         .iter((x2,))
                         .map(|(x0, x1, _timestamp)| (x0, x1))
                 }
                 fn iter_old_2_to_0_1(
                     &self,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x2,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_2
                         .iter((x2,))
-                        .filter_map(move |(x0, x1, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x1))
-                        })
+                        .filter_map(move |(x0, x1, timestamp)| (timestamp <= since).then_some((x0, x1)))
                 }
-                fn check_2(&self, x2: Math) -> bool {
-                    self.iter_all_2_to_0_1(x2).next().is_some()
+                fn check_2(&self, (x2,): (Math,)) -> bool {
+                    self.iter_all_2_to_0_1((x2,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct MulRelation {
+            pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
@@ -19702,6 +22202,7 @@ fn lir_math() {
                 nofd_index_0_2: runtime::IndexedSortedList<(Math, Math), (Math, TimeStamp)>,
                 nofd_index_2: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for MulRelation {
@@ -19722,10 +22223,37 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -19744,10 +22272,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -19775,8 +22305,13 @@ fn lir_math() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -19785,6 +22320,12 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -19847,30 +22388,24 @@ fn lir_math() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort100::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0,),
-                                |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
-                            );
-                        }
-                        RowSort101::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0_2.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0, x2),
-                                |(x0, x1, x2, timestamp)| (x1, timestamp),
-                            );
-                        }
-                        RowSort001::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_2.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x2,),
-                                |(x0, x1, x2, timestamp)| (x0, x1, timestamp),
-                            );
-                        }
+                        <RowSort100<()>>::sort(&mut self.all);
+                        self.nofd_index_0.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0,),
+                            |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
+                        );
+                        <RowSort101<()>>::sort(&mut self.all);
+                        self.nofd_index_0_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0, x2),
+                            |(x0, x1, x2, timestamp)| (x1, timestamp),
+                        );
+                        <RowSort001<()>>::sort(&mut self.all);
+                        self.nofd_index_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x2,),
+                            |(x0, x1, x2, timestamp)| (x0, x1, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -19880,7 +22415,7 @@ fn lir_math() {
                 }
             }
             impl MulRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -19889,97 +22424,91 @@ fn lir_math() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.mul_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_0_to_1_2(&self, x0: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_0_to_1_2(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
                         .map(|(x1, x2, _timestamp)| (x1, x2))
                 }
                 fn iter_old_0_to_1_2(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
-                        .filter_map(move |(x1, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x1, x2))
-                        })
+                        .filter_map(move |(x1, x2, timestamp)| (timestamp <= since).then_some((x1, x2)))
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1_2(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1_2((x0,)).next().is_some()
                 }
-                fn iter_all_0_2_to_1(&self, x0: Math, x2: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_2_to_1(&self, (x0, x2): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0_2
                         .iter((x0, x2))
                         .map(|(x1, _timestamp)| (x1,))
                 }
                 fn iter_old_0_2_to_1(
                     &self,
-                    x0: Math,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x2): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0_2
                         .iter((x0, x2))
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                fn check_0_2(&self, x0: Math, x2: Math) -> bool {
-                    self.iter_all_0_2_to_1(x0, x2).next().is_some()
+                fn check_0_2(&self, (x0, x2): (Math, Math)) -> bool {
+                    self.iter_all_0_2_to_1((x0, x2)).next().is_some()
                 }
-                fn iter_all_2_to_0_1(&self, x2: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_2_to_0_1(&self, (x2,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_2
                         .iter((x2,))
                         .map(|(x0, x1, _timestamp)| (x0, x1))
                 }
                 fn iter_old_2_to_0_1(
                     &self,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x2,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_2
                         .iter((x2,))
-                        .filter_map(move |(x0, x1, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x1))
-                        })
+                        .filter_map(move |(x0, x1, timestamp)| (timestamp <= since).then_some((x0, x1)))
                 }
-                fn check_2(&self, x2: Math) -> bool {
-                    self.iter_all_2_to_0_1(x2).next().is_some()
+                fn check_2(&self, (x2,): (Math,)) -> bool {
+                    self.iter_all_2_to_0_1((x2,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct DivRelation {
+            pub struct DivRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for DivRelation {
@@ -20000,10 +22529,37 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -20022,10 +22578,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -20053,8 +22611,13 @@ fn lir_math() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -20063,6 +22626,12 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -20134,7 +22703,7 @@ fn lir_math() {
                 }
             }
             impl DivRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -20143,37 +22712,35 @@ fn lir_math() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.div_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct PowRelation {
+            pub struct PowRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
                 fd_index_0_1: runtime::HashMap<(Math, Math), (Math, TimeStamp)>,
@@ -20182,6 +22749,7 @@ fn lir_math() {
                 nofd_index_1: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 nofd_index_2: runtime::IndexedSortedList<(Math,), (Math, Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for PowRelation {
@@ -20202,10 +22770,37 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, x2, _timestamp)| (x0, x1, x2))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, x2, timestamp)| {
+                                    (timestamp > since).then_some((x0, x1, x2))
+                                })
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -20224,10 +22819,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -20255,8 +22852,13 @@ fn lir_math() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -20265,6 +22867,12 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0_1
                             .iter()
@@ -20327,38 +22935,30 @@ fn lir_math() {
                 fn deferred_update(&mut self) {
                     if self.deferred {
                         self.deferred = false;
-                        RowSort100::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0,),
-                                |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
-                            );
-                        }
-                        RowSort101::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_0_2.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x0, x2),
-                                |(x0, x1, x2, timestamp)| (x1, timestamp),
-                            );
-                        }
-                        RowSort010::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_1.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x1,),
-                                |(x0, x1, x2, timestamp)| (x0, x2, timestamp),
-                            );
-                        }
-                        RowSort001::sort(&mut self.all);
-                        unsafe {
-                            self.nofd_index_2.reconstruct(
-                                &mut self.all,
-                                |(x0, x1, x2, timestamp)| (x2,),
-                                |(x0, x1, x2, timestamp)| (x0, x1, timestamp),
-                            );
-                        }
+                        <RowSort100<()>>::sort(&mut self.all);
+                        self.nofd_index_0.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0,),
+                            |(x0, x1, x2, timestamp)| (x1, x2, timestamp),
+                        );
+                        <RowSort101<()>>::sort(&mut self.all);
+                        self.nofd_index_0_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x0, x2),
+                            |(x0, x1, x2, timestamp)| (x1, timestamp),
+                        );
+                        <RowSort010<()>>::sort(&mut self.all);
+                        self.nofd_index_1.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x1,),
+                            |(x0, x1, x2, timestamp)| (x0, x2, timestamp),
+                        );
+                        <RowSort001<()>>::sort(&mut self.all);
+                        self.nofd_index_2.reconstruct(
+                            &mut self.all,
+                            |(x0, x1, x2, timestamp)| (x2,),
+                            |(x0, x1, x2, timestamp)| (x0, x1, timestamp),
+                        );
                     }
                 }
                 fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
@@ -20368,7 +22968,7 @@ fn lir_math() {
                 }
             }
             impl PowRelation {
-                fn iter_all_0_1_to_2(&self, x0: Math, x1: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_1_to_2(&self, (x0, x1): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
@@ -20377,116 +22977,108 @@ fn lir_math() {
                 }
                 fn iter_old_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x1): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0_1
                         .get(&(x0, x1))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x2, timestamp)| (timestamp < latest_timestamp).then_some((x2,)))
+                        .filter_map(move |(x2, timestamp)| (timestamp <= since).then_some((x2,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_1_to_2(
                     &self,
-                    x0: Math,
-                    x1: Math,
+                    (x0, x1): (Math, Math),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x2,)) = self.iter_all_0_1_to_2(x0, x1).next() {
+                    if let Some((x2,)) = self.iter_all_0_1_to_2((x0, x1)).next() {
                         return (x2,);
                     }
                     let x2 = uf.math_.add_eclass();
                     delta.pow_.push((x0, x1, x2));
                     (x2,)
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_1_to_2(x0, x1).next().is_some()
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_1_to_2((x0, x1)).next().is_some()
                 }
-                fn iter_all_0_to_1_2(&self, x0: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_0_to_1_2(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
                         .map(|(x1, x2, _timestamp)| (x1, x2))
                 }
                 fn iter_old_0_to_1_2(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_0
                         .iter((x0,))
-                        .filter_map(move |(x1, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x1, x2))
-                        })
+                        .filter_map(move |(x1, x2, timestamp)| (timestamp <= since).then_some((x1, x2)))
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1_2(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1_2((x0,)).next().is_some()
                 }
-                fn iter_all_0_2_to_1(&self, x0: Math, x2: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_2_to_1(&self, (x0, x2): (Math, Math)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0_2
                         .iter((x0, x2))
                         .map(|(x1, _timestamp)| (x1,))
                 }
                 fn iter_old_0_2_to_1(
                     &self,
-                    x0: Math,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0, x2): (Math, Math),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.nofd_index_0_2
                         .iter((x0, x2))
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                fn check_0_2(&self, x0: Math, x2: Math) -> bool {
-                    self.iter_all_0_2_to_1(x0, x2).next().is_some()
+                fn check_0_2(&self, (x0, x2): (Math, Math)) -> bool {
+                    self.iter_all_0_2_to_1((x0, x2)).next().is_some()
                 }
-                fn iter_all_1_to_0_2(&self, x1: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_1_to_0_2(&self, (x1,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
                         .map(|(x0, x2, _timestamp)| (x0, x2))
                 }
                 fn iter_old_1_to_0_2(
                     &self,
-                    x1: Math,
-                    latest_timestamp: TimeStamp,
+                    (x1,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_1
                         .iter((x1,))
-                        .filter_map(move |(x0, x2, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x2))
-                        })
+                        .filter_map(move |(x0, x2, timestamp)| (timestamp <= since).then_some((x0, x2)))
                 }
-                fn check_1(&self, x1: Math) -> bool {
-                    self.iter_all_1_to_0_2(x1).next().is_some()
+                fn check_1(&self, (x1,): (Math,)) -> bool {
+                    self.iter_all_1_to_0_2((x1,)).next().is_some()
                 }
-                fn iter_all_2_to_0_1(&self, x2: Math) -> impl Iterator<Item = (Math, Math)> + use<'_> {
+                fn iter_all_2_to_0_1(&self, (x2,): (Math,)) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_2
                         .iter((x2,))
                         .map(|(x0, x1, _timestamp)| (x0, x1))
                 }
                 fn iter_old_2_to_0_1(
                     &self,
-                    x2: Math,
-                    latest_timestamp: TimeStamp,
+                    (x2,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math, Math)> + use<'_> {
                     self.nofd_index_2
                         .iter((x2,))
-                        .filter_map(move |(x0, x1, timestamp)| {
-                            (timestamp < latest_timestamp).then_some((x0, x1))
-                        })
+                        .filter_map(move |(x0, x1, timestamp)| (timestamp <= since).then_some((x0, x1)))
                 }
-                fn check_2(&self, x2: Math) -> bool {
-                    self.iter_all_2_to_0_1(x2).next().is_some()
+                fn check_2(&self, (x2,): (Math,)) -> bool {
+                    self.iter_all_2_to_0_1((x2,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct LnRelation {
+            pub struct LnRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(Math,), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for LnRelation {
@@ -20507,10 +23099,35 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -20526,10 +23143,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -20554,8 +23173,13 @@ fn lir_math() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -20564,6 +23188,12 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -20635,7 +23265,7 @@ fn lir_math() {
                 }
             }
             impl LnRelation {
-                fn iter_all_0_to_1(&self, x0: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -20644,34 +23274,35 @@ fn lir_math() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
-                fn entry_0_to_1(&self, x0: Math, delta: &mut Delta, uf: &mut Unification) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                fn entry_0_to_1(&self, (x0,): (Math,), delta: &mut Delta, uf: &mut Unification) -> (Math,) {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.ln_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct SqrtRelation {
+            pub struct SqrtRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(Math,), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for SqrtRelation {
@@ -20692,10 +23323,35 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -20711,10 +23367,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -20739,8 +23397,13 @@ fn lir_math() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -20749,6 +23412,12 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -20820,7 +23489,7 @@ fn lir_math() {
                 }
             }
             impl SqrtRelation {
-                fn iter_all_0_to_1(&self, x0: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -20829,34 +23498,35 @@ fn lir_math() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
-                fn entry_0_to_1(&self, x0: Math, delta: &mut Delta, uf: &mut Unification) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                fn entry_0_to_1(&self, (x0,): (Math,), delta: &mut Delta, uf: &mut Unification) -> (Math,) {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.sqrt_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct SinRelation {
+            pub struct SinRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(Math,), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for SinRelation {
@@ -20877,10 +23547,35 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -20896,10 +23591,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -20924,8 +23621,13 @@ fn lir_math() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -20934,6 +23636,12 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -21005,7 +23713,7 @@ fn lir_math() {
                 }
             }
             impl SinRelation {
-                fn iter_all_0_to_1(&self, x0: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -21014,39 +23722,40 @@ fn lir_math() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
-                fn entry_0_to_1(&self, x0: Math, delta: &mut Delta, uf: &mut Unification) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                fn entry_0_to_1(&self, (x0,): (Math,), delta: &mut Delta, uf: &mut Unification) -> (Math,) {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.sin_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_to_1(x0)
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_to_1((x0,))
                         .next()
                         .is_some_and(|(y1,)| true && x1 == y1)
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct CosRelation {
+            pub struct CosRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(Math,), (Math, TimeStamp)>,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for CosRelation {
@@ -21067,10 +23776,35 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -21086,10 +23820,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -21114,8 +23850,13 @@ fn lir_math() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -21124,6 +23865,12 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -21195,7 +23942,7 @@ fn lir_math() {
                 }
             }
             impl CosRelation {
-                fn iter_all_0_to_1(&self, x0: Math) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(&self, (x0,): (Math,)) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -21204,40 +23951,41 @@ fn lir_math() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: Math,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (Math,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
-                fn entry_0_to_1(&self, x0: Math, delta: &mut Delta, uf: &mut Unification) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                fn entry_0_to_1(&self, (x0,): (Math,), delta: &mut Delta, uf: &mut Unification) -> (Math,) {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.cos_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: Math) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (Math,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
-                fn check_0_1(&self, x0: Math, x1: Math) -> bool {
-                    self.iter_all_0_to_1(x0)
+                fn check_0_1(&self, (x0, x1): (Math, Math)) -> bool {
+                    self.iter_all_0_to_1((x0,))
                         .next()
                         .is_some_and(|(y1,)| true && x1 == y1)
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct ConstRelation {
+            pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(std::primitive::i64,), (Math, TimeStamp)>,
                 i64_num_uprooted_at_latest_retain: usize,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for ConstRelation {
@@ -21258,10 +24006,35 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -21277,10 +24050,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -21305,8 +24080,13 @@ fn lir_math() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -21315,6 +24095,12 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -21378,7 +24164,10 @@ fn lir_math() {
                 }
             }
             impl ConstRelation {
-                fn iter_all_0_to_1(&self, x0: std::primitive::i64) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(
+                    &self,
+                    (x0,): (std::primitive::i64,),
+                ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -21387,45 +24176,46 @@ fn lir_math() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (std::primitive::i64,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_to_1(
                     &self,
-                    x0: std::primitive::i64,
+                    (x0,): (std::primitive::i64,),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.const_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: std::primitive::i64) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (std::primitive::i64,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
-                fn check_0_1(&self, x0: std::primitive::i64, x1: Math) -> bool {
-                    self.iter_all_0_to_1(x0)
+                fn check_0_1(&self, (x0, x1): (std::primitive::i64, Math)) -> bool {
+                    self.iter_all_0_to_1((x0,))
                         .next()
                         .is_some_and(|(y1,)| true && x1 == y1)
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct VarRelation {
+            pub struct VarRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(runtime::IString, Math, TimeStamp)>,
                 fd_index_0: runtime::HashMap<(runtime::IString,), (Math, TimeStamp)>,
                 string_num_uprooted_at_latest_retain: usize,
                 math_num_uprooted_at_latest_retain: usize,
+                dirty: bool,
                 deferred: bool,
             }
             impl Relation for VarRelation {
@@ -21446,10 +24236,35 @@ fn lir_math() {
                 fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                     self.new.iter().copied()
                 }
+                fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
+                    self.all
+                        .iter()
+                        .copied()
+                        .map(|(x0, x1, _timestamp)| (x0, x1))
+                }
+                fn iter_since(
+                    &self,
+                    since: TimeStamp,
+                    latest_timestamp: TimeStamp,
+                ) -> impl '_ + Iterator<Item = Self::Row> {
+                    let empty = since >= latest_timestamp;
+                    let fast = !empty && since.0.checked_add(1) == Some(latest_timestamp.0);
+                    let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
+                    let slow_iter = (!empty && !fast)
+                        .then(|| {
+                            self.all
+                                .iter()
+                                .copied()
+                                .filter_map(move |(x0, x1, timestamp)| (timestamp > since).then_some((x0, x1)))
+                        })
+                        .into_iter()
+                        .flatten();
+                    fast_iter.chain(slow_iter)
+                }
                 fn len(&self) -> usize {
                     self.all.len()
                 }
-                #[allow(unreachable_code)]
+                #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
                 fn update_begin(
                     &mut self,
                     insertions: &[Self::Row],
@@ -21465,10 +24280,12 @@ fn lir_math() {
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
+                                    self.dirty = true;
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
+                                self.dirty = true;
                             }
                         }
                     }
@@ -21493,8 +24310,13 @@ fn lir_math() {
                                 false
                             }
                         });
-                    self.update_begin(&insertions[offset..], uf, latest_timestamp);
-                    true
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 fn update_finalize(
                     &mut self,
@@ -21503,6 +24325,12 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     assert!(self.new.is_empty());
+                    if !self.dirty {
+                        insertions.clear();
+                        self.math_num_uprooted_at_latest_retain = 0;
+                        return;
+                    }
+                    self.dirty = false;
                     self.new.extend(
                         self.fd_index_0
                             .iter()
@@ -21566,7 +24394,10 @@ fn lir_math() {
                 }
             }
             impl VarRelation {
-                fn iter_all_0_to_1(&self, x0: runtime::IString) -> impl Iterator<Item = (Math,)> + use<'_> {
+                fn iter_all_0_to_1(
+                    &self,
+                    (x0,): (runtime::IString,),
+                ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
@@ -21575,33 +24406,33 @@ fn lir_math() {
                 }
                 fn iter_old_0_to_1(
                     &self,
-                    x0: runtime::IString,
-                    latest_timestamp: TimeStamp,
+                    (x0,): (runtime::IString,),
+                    since: TimeStamp,
                 ) -> impl Iterator<Item = (Math,)> + use<'_> {
                     self.fd_index_0
                         .get(&(x0,))
                         .into_iter()
                         .copied()
-                        .filter_map(move |(x1, timestamp)| (timestamp < latest_timestamp).then_some((x1,)))
+                        .filter_map(move |(x1, timestamp)| (timestamp <= since).then_some((x1,)))
                 }
-                #[allow(unreachable_code)]
                 fn entry_0_to_1(
                     &self,
-                    x0: runtime::IString,
+                    (x0,): (runtime::IString,),
                     delta: &mut Delta,
                     uf: &mut Unification,
                 ) -> (Math,) {
-                    if let Some((x1,)) = self.iter_all_0_to_1(x0).next() {
+                    if let Some((x1,)) = self.iter_all_0_to_1((x0,)).next() {
                         return (x1,);
                     }
                     let x1 = uf.math_.add_eclass();
                     delta.var_.push((x0, x1));
                     (x1,)
                 }
-                fn check_0(&self, x0: runtime::IString) -> bool {
-                    self.iter_all_0_to_1(x0).next().is_some()
+                fn check_0(&self, (x0,): (runtime::IString,)) -> bool {
+                    self.iter_all_0_to_1((x0,)).next().is_some()
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Delta {
                 fuel_: Vec<<FuelRelation as Relation>::Row>,
@@ -21620,6 +24451,7 @@ fn lir_math() {
                 const_: Vec<<ConstRelation as Relation>::Row>,
                 var_: Vec<<VarRelation as Relation>::Row>,
             }
+            #[allow(unreachable_pub)]
             impl Delta {
                 fn new() -> Self {
                     Self::default()
@@ -21689,7 +24521,11 @@ fn lir_math() {
                     self.var_.push(x);
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Enode {
                 Fuel(Eclass),
@@ -21708,7 +24544,11 @@ fn lir_math() {
                 Const(std::primitive::i64),
                 Var(runtime::IString),
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum Eclass {
                 FuelUnit(FuelUnit),
@@ -21724,7 +24564,11 @@ fn lir_math() {
                     Eclass::Math(self)
                 }
             }
-            #[allow(clippy::empty_enum_variants_with_brackets)]
+            #[allow(
+                unreachable_pub,
+                unnameable_types,
+                clippy::empty_enum_variants_with_brackets
+            )]
             #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
             pub enum ExtractExpr {
                 Fuel(Box<Self>),
@@ -21808,8 +24652,9 @@ fn lir_math() {
                     })
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
-            struct Unification {
+            pub struct Unification {
                 pub fuel_unit_: UnionFind<FuelUnit>,
                 pub math_: UnionFind<Math>,
             }
@@ -21825,9 +24670,11 @@ fn lir_math() {
                     self.math_.reset_num_uprooted();
                 }
             }
+            #[allow(unreachable_pub, unnameable_types)]
             #[derive(Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
                 global_i64: GlobalVars<std::primitive::i64>,
@@ -21850,8 +24697,9 @@ fn lir_math() {
                 pub const_: ConstRelation,
                 pub var_: VarRelation,
             }
+            #[allow(unreachable_pub)]
             impl Theory {
-                #[allow(clippy::let_and_return)]
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
@@ -22128,645 +24976,555 @@ fn lir_math() {
                     theory.canonicalize();
                     theory
                 }
-                pub fn step(&mut self) {
+                pub fn step(&mut self) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
                     self.deferred_update();
-                    self.apply_rules();
-                    self.canonicalize();
+                    self.apply_rules(since);
+                    self.canonicalize()
                 }
+                #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
-                pub fn apply_rules(&mut self) {
-                    for (qfuel_3, qv203) in self.fuel_.iter_new() {
-                        for (qv229, qx_21, qv230) in self.integral_.iter_all_0_to_1_2_3(qv203) {
-                            for (qf, qg) in self.add_.iter_all_2_to_0_1(qv229) {
+                pub fn apply_rules(&mut self, since: TimeStamp) {
+                    for (qfuel_3, qv183) in self.fuel_.iter_since(since, self.latest_timestamp) {
+                        for (qv203, qx_18, qv204) in self.integral_.iter_all_0_to_1_2_3((qv183,)) {
+                            for (qf, qg) in self.add_.iter_all_2_to_0_1((qv203,)) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
-                                let (qv249,) = self.integral_.entry_0_1_2_to_3(
-                                    qfuel_3,
-                                    qg,
-                                    qx_21,
+                                let (qv223,) = self.integral_.entry_0_1_2_to_3(
+                                    (qfuel_3, qg, qx_18),
                                     &mut self.delta,
                                     &mut self.uf,
                                 );
-                                let (qv248,) = self.integral_.entry_0_1_2_to_3(
-                                    qfuel_3,
-                                    qf,
-                                    qx_21,
+                                let (qv222,) = self.integral_.entry_0_1_2_to_3(
+                                    (qfuel_3, qf, qx_18),
                                     &mut self.delta,
                                     &mut self.uf,
                                 );
-                                self.delta.insert_add((qv248, qv249, qv230));
-                                self.delta.insert_add((qv249, qv248, qv230));
+                                self.delta.insert_add((qv222, qv223, qv204));
+                                self.delta.insert_add((qv223, qv222, qv204));
                             }
-                            for (qf_4, qg_4) in self.sub_.iter_all_2_to_0_1(qv229) {
+                            for (qf_4, qg_4) in self.sub_.iter_all_2_to_0_1((qv203,)) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
-                                let (qv276,) = self.integral_.entry_0_1_2_to_3(
-                                    qfuel_3,
-                                    qg_4,
-                                    qx_21,
+                                let (qv250,) = self.integral_.entry_0_1_2_to_3(
+                                    (qfuel_3, qg_4, qx_18),
                                     &mut self.delta,
                                     &mut self.uf,
                                 );
-                                let (qv275,) = self.integral_.entry_0_1_2_to_3(
-                                    qfuel_3,
-                                    qf_4,
-                                    qx_21,
+                                let (qv249,) = self.integral_.entry_0_1_2_to_3(
+                                    (qfuel_3, qf_4, qx_18),
                                     &mut self.delta,
                                     &mut self.uf,
                                 );
-                                self.delta.insert_sub((qv275, qv276, qv230));
+                                self.delta.insert_sub((qv249, qv250, qv204));
                             }
-                            for (qa_27, qb_18) in self.mul_.iter_all_2_to_0_1(qv229) {
+                            for (qa_24, qb_18) in self.mul_.iter_all_2_to_0_1((qv203,)) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )"]
-                                let (qv302,) = self.integral_.entry_0_1_2_to_3(
-                                    qfuel_3,
-                                    qb_18,
-                                    qx_21,
+                                let (qv276,) = self.integral_.entry_0_1_2_to_3(
+                                    (qfuel_3, qb_18, qx_18),
                                     &mut self.delta,
                                     &mut self.uf,
                                 );
-                                let (qv303,) =
+                                let (qv277,) =
                                     self.mul_
-                                        .entry_0_1_to_2(qa_27, qv302, &mut self.delta, &mut self.uf);
-                                self.delta.insert_mul((qv302, qa_27, qv303));
-                                let (qv304,) =
+                                        .entry_0_1_to_2((qa_24, qv276), &mut self.delta, &mut self.uf);
+                                self.delta.insert_mul((qv276, qa_24, qv277));
+                                let (qv278,) =
                                     self.diff_
-                                        .entry_0_1_to_2(qx_21, qa_27, &mut self.delta, &mut self.uf);
-                                let (qv305,) =
+                                        .entry_0_1_to_2((qx_18, qa_24), &mut self.delta, &mut self.uf);
+                                let (qv279,) =
                                     self.mul_
-                                        .entry_0_1_to_2(qv302, qv304, &mut self.delta, &mut self.uf);
-                                self.delta.insert_mul((qv304, qv302, qv305));
-                                let (qv306,) = self.integral_.entry_0_1_2_to_3(
-                                    qfuel_3,
-                                    qv305,
-                                    qx_21,
+                                        .entry_0_1_to_2((qv276, qv278), &mut self.delta, &mut self.uf);
+                                self.delta.insert_mul((qv278, qv276, qv279));
+                                let (qv280,) = self.integral_.entry_0_1_2_to_3(
+                                    (qfuel_3, qv279, qx_18),
                                     &mut self.delta,
                                     &mut self.uf,
                                 );
-                                self.delta.insert_sub((qv303, qv306, qv230));
+                                self.delta.insert_sub((qv277, qv280, qv204));
                             }
-                            if self.cos_.check_0_1(qx_21, qv229) {
+                            if self.cos_.check_0_1((qx_18, qv203)) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )"]
-                                self.delta.insert_sin((qx_21, qv230));
+                                self.delta.insert_sin((qx_18, qv204));
                             }
                         }
-                        if let qv204 = self.global_i64.get(2usize) {
-                            for (qv205,) in self.const_.iter_all_0_to_1(qv204) {
-                                for (qx_17, qv207) in self.integral_.iter_all_0_1_to_2_3(qv203, qv205) {
+                        if let qv184 = self.global_i64.get(2usize) {
+                            for (qv185,) in self.const_.iter_all_0_to_1((qv184,)) {
+                                for (qx_15, qv187) in self.integral_.iter_all_0_1_to_2_3((qv183, qv185)) {
                                     #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )"]
-                                    self.uf.math_.union(qx_17, qv207);
+                                    self.uf.math_.union(qx_15, qv187);
                                 }
                             }
                         }
                     }
-                    for (qx_3, qv21, qv22) in self.diff_.iter_new() {
-                        for (qa_23, qb_14) in self.add_.iter_all_2_to_0_1(qv21) {
+                    for (qx_3, qv21, qv22) in self.diff_.iter_since(since, self.latest_timestamp) {
+                        for (qa_20, qb_14) in self.add_.iter_all_2_to_0_1((qv21,)) {
                             #[doc = "( rewrite ( Diff x ( Add a b ) ) ( Add ( Diff x a ) ( Diff x b ) ) )"]
-                            let (qv170,) =
+                            let (qv150,) =
                                 self.diff_
-                                    .entry_0_1_to_2(qx_3, qb_14, &mut self.delta, &mut self.uf);
-                            let (qv169,) =
+                                    .entry_0_1_to_2((qx_3, qb_14), &mut self.delta, &mut self.uf);
+                            let (qv149,) =
                                 self.diff_
-                                    .entry_0_1_to_2(qx_3, qa_23, &mut self.delta, &mut self.uf);
-                            self.delta.insert_add((qv169, qv170, qv22));
-                            self.delta.insert_add((qv170, qv169, qv22));
+                                    .entry_0_1_to_2((qx_3, qa_20), &mut self.delta, &mut self.uf);
+                            self.delta.insert_add((qv149, qv150, qv22));
+                            self.delta.insert_add((qv150, qv149, qv22));
                         }
-                        for (qa_25, qb_16) in self.mul_.iter_all_2_to_0_1(qv21) {
+                        for (qa_22, qb_16) in self.mul_.iter_all_2_to_0_1((qv21,)) {
                             #[doc = "( rewrite ( Diff x ( Mul a b ) ) ( Add ( Mul a ( Diff x b ) ) ( Mul b ( Diff x a ) ) ) )"]
-                            let (qv183,) =
+                            let (qv163,) =
                                 self.diff_
-                                    .entry_0_1_to_2(qx_3, qb_16, &mut self.delta, &mut self.uf);
-                            let (qv184,) =
+                                    .entry_0_1_to_2((qx_3, qb_16), &mut self.delta, &mut self.uf);
+                            let (qv164,) =
                                 self.mul_
-                                    .entry_0_1_to_2(qa_25, qv183, &mut self.delta, &mut self.uf);
-                            self.delta.insert_mul((qv183, qa_25, qv184));
-                            let (qv185,) =
+                                    .entry_0_1_to_2((qa_22, qv163), &mut self.delta, &mut self.uf);
+                            self.delta.insert_mul((qv163, qa_22, qv164));
+                            let (qv165,) =
                                 self.diff_
-                                    .entry_0_1_to_2(qx_3, qa_25, &mut self.delta, &mut self.uf);
-                            let (qv186,) =
+                                    .entry_0_1_to_2((qx_3, qa_22), &mut self.delta, &mut self.uf);
+                            let (qv166,) =
                                 self.mul_
-                                    .entry_0_1_to_2(qb_16, qv185, &mut self.delta, &mut self.uf);
-                            self.delta.insert_add((qv184, qv186, qv22));
-                            self.delta.insert_add((qv186, qv184, qv22));
-                            self.delta.insert_mul((qv185, qb_16, qv186));
+                                    .entry_0_1_to_2((qb_16, qv165), &mut self.delta, &mut self.uf);
+                            self.delta.insert_add((qv164, qv166, qv22));
+                            self.delta.insert_add((qv166, qv164, qv22));
+                            self.delta.insert_mul((qv165, qb_16, qv166));
                         }
-                        if self.sin_.check_0_1(qx_3, qv21) {
+                        if self.sin_.check_0_1((qx_3, qv21)) {
                             #[doc = "( rewrite ( Diff x ( Sin x ) ) ( Cos x ) )"]
                             self.delta.insert_cos((qx_3, qv22));
                         }
-                        if self.cos_.check_0_1(qx_3, qv21) {
+                        if self.cos_.check_0_1((qx_3, qv21)) {
                             #[doc = "( rewrite ( Diff x ( Cos x ) ) ( Mul ( Const -1 ) ( Sin x ) ) )"]
                             let qv23 = self.global_i64.get(0usize);
                             let (qv24,) = self
                                 .const_
-                                .entry_0_to_1(qv23, &mut self.delta, &mut self.uf);
-                            let (qv25,) = self.sin_.entry_0_to_1(qx_3, &mut self.delta, &mut self.uf);
+                                .entry_0_to_1((qv23,), &mut self.delta, &mut self.uf);
+                            let (qv25,) = self
+                                .sin_
+                                .entry_0_to_1((qx_3,), &mut self.delta, &mut self.uf);
                             self.delta.insert_mul((qv24, qv25, qv22));
                             self.delta.insert_mul((qv25, qv24, qv22));
                         }
                     }
-                    for (qfuel, qv2, qx, qv3) in self.integral_.iter_new() {
-                        if self.sin_.check_0_1(qx, qv2) {
+                    for (qfuel, qv2, qx, qv3) in self.integral_.iter_since(since, self.latest_timestamp) {
+                        if self.sin_.check_0_1((qx, qv2)) {
                             #[doc = "( rewrite ( Integral fuel ( Sin x ) x ) ( Mul ( Const -1 ) ( Cos x ) ) )"]
                             let qv4 = self.global_i64.get(0usize);
-                            let (qv5,) = self.const_.entry_0_to_1(qv4, &mut self.delta, &mut self.uf);
-                            let (qv6,) = self.cos_.entry_0_to_1(qx, &mut self.delta, &mut self.uf);
+                            let (qv5,) = self
+                                .const_
+                                .entry_0_to_1((qv4,), &mut self.delta, &mut self.uf);
+                            let (qv6,) = self.cos_.entry_0_to_1((qx,), &mut self.delta, &mut self.uf);
                             self.delta.insert_mul((qv5, qv6, qv3));
                             self.delta.insert_mul((qv6, qv5, qv3));
                         }
-                        if self.cos_.check_0_1(qx, qv2) {
-                            for (qfuel_8,) in self.fuel_.iter_old_1_to_0(qfuel, self.latest_timestamp) {
+                        if self.cos_.check_0_1((qx, qv2)) {
+                            for (qfuel_7,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )"]
                                 self.delta.insert_sin((qx, qv3));
                             }
                         }
-                        if let qv210 = self.global_i64.get(2usize) {
-                            if self.const_.check_0_1(qv210, qv2) {
-                                for (qfuel_4,) in self.fuel_.iter_old_1_to_0(qfuel, self.latest_timestamp) {
+                        if let qv190 = self.global_i64.get(2usize) {
+                            if self.const_.check_0_1((qv190, qv2)) {
+                                for (qfuel_4,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
                                     #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )"]
                                     self.uf.math_.union(qx, qv3);
                                 }
                             }
                         }
-                        if self.add_.check_2(qv2) {
-                            for (qfuel_11,) in self.fuel_.iter_old_1_to_0(qfuel, self.latest_timestamp) {
-                                for (qf_2, qg_2) in self.add_.iter_all_2_to_0_1(qv2) {
+                        if self.add_.check_2((qv2,)) {
+                            for (qfuel_10,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
+                                for (qf_2, qg_2) in self.add_.iter_all_2_to_0_1((qv2,)) {
                                     #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
-                                    let (qv258,) = self.integral_.entry_0_1_2_to_3(
-                                        qfuel_11,
-                                        qg_2,
-                                        qx,
+                                    let (qv232,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_10, qg_2, qx),
                                         &mut self.delta,
                                         &mut self.uf,
                                     );
-                                    let (qv257,) = self.integral_.entry_0_1_2_to_3(
-                                        qfuel_11,
-                                        qf_2,
-                                        qx,
+                                    let (qv231,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_10, qf_2, qx),
                                         &mut self.delta,
                                         &mut self.uf,
                                     );
-                                    self.delta.insert_add((qv257, qv258, qv3));
-                                    self.delta.insert_add((qv258, qv257, qv3));
+                                    self.delta.insert_add((qv231, qv232, qv3));
+                                    self.delta.insert_add((qv232, qv231, qv3));
                                 }
                             }
                         }
-                        if self.sub_.check_2(qv2) {
-                            for (qfuel_14,) in self.fuel_.iter_old_1_to_0(qfuel, self.latest_timestamp) {
-                                for (qf_5, qg_5) in self.sub_.iter_all_2_to_0_1(qv2) {
+                        if self.sub_.check_2((qv2,)) {
+                            for (qfuel_13,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
+                                for (qf_5, qg_5) in self.sub_.iter_all_2_to_0_1((qv2,)) {
                                     #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
-                                    let (qv285,) = self.integral_.entry_0_1_2_to_3(
-                                        qfuel_14,
-                                        qg_5,
-                                        qx,
+                                    let (qv259,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_13, qg_5, qx),
                                         &mut self.delta,
                                         &mut self.uf,
                                     );
-                                    let (qv284,) = self.integral_.entry_0_1_2_to_3(
-                                        qfuel_14,
-                                        qf_5,
-                                        qx,
+                                    let (qv258,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_13, qf_5, qx),
                                         &mut self.delta,
                                         &mut self.uf,
                                     );
-                                    self.delta.insert_sub((qv284, qv285, qv3));
+                                    self.delta.insert_sub((qv258, qv259, qv3));
                                 }
                             }
                         }
-                        if self.mul_.check_2(qv2) {
-                            for (qfuel_17,) in self.fuel_.iter_old_1_to_0(qfuel, self.latest_timestamp) {
-                                for (qa_28, qb_19) in self.mul_.iter_all_2_to_0_1(qv2) {
+                        if self.mul_.check_2((qv2,)) {
+                            for (qfuel_16,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
+                                for (qa_25, qb_19) in self.mul_.iter_all_2_to_0_1((qv2,)) {
                                     #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )"]
-                                    let (qv314,) = self.integral_.entry_0_1_2_to_3(
-                                        qfuel_17,
-                                        qb_19,
-                                        qx,
+                                    let (qv288,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_16, qb_19, qx),
                                         &mut self.delta,
                                         &mut self.uf,
                                     );
-                                    let (qv315,) =
+                                    let (qv289,) =
                                         self.mul_
-                                            .entry_0_1_to_2(qa_28, qv314, &mut self.delta, &mut self.uf);
-                                    self.delta.insert_mul((qv314, qa_28, qv315));
-                                    let (qv316,) =
+                                            .entry_0_1_to_2((qa_25, qv288), &mut self.delta, &mut self.uf);
+                                    self.delta.insert_mul((qv288, qa_25, qv289));
+                                    let (qv290,) =
                                         self.diff_
-                                            .entry_0_1_to_2(qx, qa_28, &mut self.delta, &mut self.uf);
-                                    let (qv317,) =
+                                            .entry_0_1_to_2((qx, qa_25), &mut self.delta, &mut self.uf);
+                                    let (qv291,) =
                                         self.mul_
-                                            .entry_0_1_to_2(qv314, qv316, &mut self.delta, &mut self.uf);
-                                    self.delta.insert_mul((qv316, qv314, qv317));
-                                    let (qv318,) = self.integral_.entry_0_1_2_to_3(
-                                        qfuel_17,
-                                        qv317,
-                                        qx,
+                                            .entry_0_1_to_2((qv288, qv290), &mut self.delta, &mut self.uf);
+                                    self.delta.insert_mul((qv290, qv288, qv291));
+                                    let (qv292,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_16, qv291, qx),
                                         &mut self.delta,
                                         &mut self.uf,
                                     );
-                                    self.delta.insert_sub((qv315, qv318, qv3));
+                                    self.delta.insert_sub((qv289, qv292, qv3));
                                 }
                             }
                         }
                     }
-                    for (qa_2, qb_2, qv34) in self.add_.iter_new() {
+                    for (qa_2, qb_2, qv34) in self.add_.iter_since(since, self.latest_timestamp) {
                         {
                             self.delta.insert_add((qa_2, qb_2, qv34));
                             self.delta.insert_add((qb_2, qa_2, qv34));
                         }
-                        for (qx_12, qv175) in self.diff_.iter_old_1_to_0_2(qv34, self.latest_timestamp) {
+                        for (qx_10, qv155) in self.diff_.iter_old_1_to_0_2((qv34,), since) {
                             #[doc = "( rewrite ( Diff x ( Add a b ) ) ( Add ( Diff x a ) ( Diff x b ) ) )"]
-                            let (qv177,) =
+                            let (qv157,) =
                                 self.diff_
-                                    .entry_0_1_to_2(qx_12, qb_2, &mut self.delta, &mut self.uf);
-                            let (qv176,) =
+                                    .entry_0_1_to_2((qx_10, qb_2), &mut self.delta, &mut self.uf);
+                            let (qv156,) =
                                 self.diff_
-                                    .entry_0_1_to_2(qx_12, qa_2, &mut self.delta, &mut self.uf);
-                            self.delta.insert_add((qv176, qv177, qv175));
-                            self.delta.insert_add((qv177, qv176, qv175));
+                                    .entry_0_1_to_2((qx_10, qa_2), &mut self.delta, &mut self.uf);
+                            self.delta.insert_add((qv156, qv157, qv155));
+                            self.delta.insert_add((qv157, qv156, qv155));
                         }
-                        for (qv260, qx_26, qv265) in self
-                            .integral_
-                            .iter_old_1_to_0_2_3(qv34, self.latest_timestamp)
-                        {
-                            for (qfuel_12,) in self.fuel_.iter_old_1_to_0(qv260, self.latest_timestamp) {
+                        for (qv234, qx_23, qv239) in self.integral_.iter_old_1_to_0_2_3((qv34,), since) {
+                            for (qfuel_11,) in self.fuel_.iter_old_1_to_0((qv234,), since) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
-                                let (qv267,) = self.integral_.entry_0_1_2_to_3(
-                                    qfuel_12,
-                                    qb_2,
-                                    qx_26,
+                                let (qv241,) = self.integral_.entry_0_1_2_to_3(
+                                    (qfuel_11, qb_2, qx_23),
                                     &mut self.delta,
                                     &mut self.uf,
                                 );
-                                let (qv266,) = self.integral_.entry_0_1_2_to_3(
-                                    qfuel_12,
-                                    qa_2,
-                                    qx_26,
+                                let (qv240,) = self.integral_.entry_0_1_2_to_3(
+                                    (qfuel_11, qa_2, qx_23),
                                     &mut self.delta,
                                     &mut self.uf,
                                 );
-                                self.delta.insert_add((qv266, qv267, qv265));
-                                self.delta.insert_add((qv267, qv266, qv265));
+                                self.delta.insert_add((qv240, qv241, qv239));
+                                self.delta.insert_add((qv241, qv240, qv239));
                             }
                         }
-                        for (qb_4, qc) in self.add_.iter_all_2_to_0_1(qb_2) {
+                        for (qb_4, qc) in self.add_.iter_all_2_to_0_1((qb_2,)) {
                             #[doc = "( rewrite ( Add a ( Add b c ) ) ( Add ( Add a b ) c ) )"]
                             let (qv43,) = self
                                 .add_
-                                .entry_0_1_to_2(qa_2, qb_4, &mut self.delta, &mut self.uf);
+                                .entry_0_1_to_2((qa_2, qb_4), &mut self.delta, &mut self.uf);
                             self.delta.insert_add((qb_4, qa_2, qv43));
                             self.delta.insert_add((qc, qv43, qv34));
                             self.delta.insert_add((qv43, qc, qv34));
                         }
-                        for (qa_5, qv48) in self.add_.iter_old_0_to_1_2(qv34, self.latest_timestamp) {
+                        for (qa_5, qv48) in self.add_.iter_old_0_to_1_2((qv34,), since) {
                             #[doc = "( rewrite ( Add a ( Add b c ) ) ( Add ( Add a b ) c ) )"]
                             let (qv49,) = self
                                 .add_
-                                .entry_0_1_to_2(qa_5, qa_2, &mut self.delta, &mut self.uf);
+                                .entry_0_1_to_2((qa_5, qa_2), &mut self.delta, &mut self.uf);
                             self.delta.insert_add((qa_2, qa_5, qv49));
                             self.delta.insert_add((qb_2, qv49, qv48));
                             self.delta.insert_add((qv49, qb_2, qv48));
                         }
-                        for (qa_17, qv102) in self.mul_.iter_all_0_to_1_2(qv34) {
+                        for (qa_14, qv90) in self.mul_.iter_all_0_to_1_2((qv34,)) {
                             #[doc = "( rewrite ( Mul a ( Add b c ) ) ( Add ( Mul a b ) ( Mul a c ) ) )"]
-                            let (qv104,) = self
-                                .mul_
-                                .entry_0_1_to_2(qa_17, qb_2, &mut self.delta, &mut self.uf);
-                            self.delta.insert_mul((qb_2, qa_17, qv104));
-                            let (qv103,) = self
-                                .mul_
-                                .entry_0_1_to_2(qa_17, qa_2, &mut self.delta, &mut self.uf);
-                            self.delta.insert_add((qv103, qv104, qv102));
-                            self.delta.insert_add((qv104, qv103, qv102));
-                            self.delta.insert_mul((qa_2, qa_17, qv103));
+                            let (qv92,) =
+                                self.mul_
+                                    .entry_0_1_to_2((qa_14, qb_2), &mut self.delta, &mut self.uf);
+                            self.delta.insert_mul((qb_2, qa_14, qv92));
+                            let (qv91,) =
+                                self.mul_
+                                    .entry_0_1_to_2((qa_14, qa_2), &mut self.delta, &mut self.uf);
+                            self.delta.insert_add((qv91, qv92, qv90));
+                            self.delta.insert_add((qv92, qv91, qv90));
+                            self.delta.insert_mul((qa_2, qa_14, qv91));
                         }
                         if let qv63 = self.global_i64.get(1usize) {
-                            if self.const_.check_0_1(qv63, qb_2) {
+                            if self.const_.check_0_1((qv63, qb_2)) {
                                 #[doc = "( rewrite ( Add a ( Const 0 ) ) a )"]
                                 self.uf.math_.union(qa_2, qv34);
                             }
                         }
-                        if self.mul_.check_2(qa_2) {
-                            for (qa_19, qc_7) in self.mul_.iter_all_2_to_0_1(qb_2) {
-                                for (qb_10,) in self.mul_.iter_all_0_2_to_1(qa_19, qa_2) {
+                        if self.mul_.check_2((qa_2,)) {
+                            for (qa_16, qc_7) in self.mul_.iter_all_2_to_0_1((qb_2,)) {
+                                for (qb_10,) in self.mul_.iter_all_0_2_to_1((qa_16, qa_2)) {
                                     #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
-                                    let (qv118,) =
+                                    let (qv106,) =
                                         self.add_
-                                            .entry_0_1_to_2(qb_10, qc_7, &mut self.delta, &mut self.uf);
-                                    self.delta.insert_add((qc_7, qb_10, qv118));
-                                    self.delta.insert_mul((qa_19, qv118, qv34));
-                                    self.delta.insert_mul((qv118, qa_19, qv34));
+                                            .entry_0_1_to_2((qb_10, qc_7), &mut self.delta, &mut self.uf);
+                                    self.delta.insert_add((qc_7, qb_10, qv106));
+                                    self.delta.insert_mul((qa_16, qv106, qv34));
+                                    self.delta.insert_mul((qv106, qa_16, qv34));
                                 }
                             }
                         }
                     }
-                    for (qa, qb, qv16) in self.sub_.iter_new() {
+                    for (qa, qb, qv16) in self.sub_.iter_since(since, self.latest_timestamp) {
                         {
                             let qv17 = self.global_i64.get(0usize);
                             let (qv18,) = self
                                 .const_
-                                .entry_0_to_1(qv17, &mut self.delta, &mut self.uf);
+                                .entry_0_to_1((qv17,), &mut self.delta, &mut self.uf);
                             let (qv19,) = self
                                 .mul_
-                                .entry_0_1_to_2(qb, qv18, &mut self.delta, &mut self.uf);
+                                .entry_0_1_to_2((qb, qv18), &mut self.delta, &mut self.uf);
                             self.delta.insert_add((qa, qv19, qv16));
                             self.delta.insert_add((qv19, qa, qv16));
                             self.delta.insert_mul((qv18, qb, qv19));
                         }
-                        for (qv287, qx_29, qv292) in self
-                            .integral_
-                            .iter_old_1_to_0_2_3(qv16, self.latest_timestamp)
-                        {
-                            for (qfuel_15,) in self.fuel_.iter_old_1_to_0(qv287, self.latest_timestamp) {
+                        for (qv261, qx_26, qv266) in self.integral_.iter_old_1_to_0_2_3((qv16,), since) {
+                            for (qfuel_14,) in self.fuel_.iter_old_1_to_0((qv261,), since) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
-                                let (qv294,) = self.integral_.entry_0_1_2_to_3(
-                                    qfuel_15,
-                                    qb,
-                                    qx_29,
+                                let (qv268,) = self.integral_.entry_0_1_2_to_3(
+                                    (qfuel_14, qb, qx_26),
                                     &mut self.delta,
                                     &mut self.uf,
                                 );
-                                let (qv293,) = self.integral_.entry_0_1_2_to_3(
-                                    qfuel_15,
-                                    qa,
-                                    qx_29,
+                                let (qv267,) = self.integral_.entry_0_1_2_to_3(
+                                    (qfuel_14, qa, qx_26),
                                     &mut self.delta,
                                     &mut self.uf,
                                 );
-                                self.delta.insert_sub((qv293, qv294, qv292));
+                                self.delta.insert_sub((qv267, qv268, qv266));
                             }
                         }
                     }
-                    for (qa_3, qb_3, qv37) in self.mul_.iter_new() {
+                    for (qa_3, qb_3, qv37) in self.mul_.iter_since(since, self.latest_timestamp) {
                         {
                             self.delta.insert_mul((qa_3, qb_3, qv37));
                             self.delta.insert_mul((qb_3, qa_3, qv37));
                         }
-                        for (qx_14, qv191) in self.diff_.iter_old_1_to_0_2(qv37, self.latest_timestamp) {
+                        for (qx_12, qv171) in self.diff_.iter_old_1_to_0_2((qv37,), since) {
                             #[doc = "( rewrite ( Diff x ( Mul a b ) ) ( Add ( Mul a ( Diff x b ) ) ( Mul b ( Diff x a ) ) ) )"]
-                            let (qv192,) =
+                            let (qv172,) =
                                 self.diff_
-                                    .entry_0_1_to_2(qx_14, qb_3, &mut self.delta, &mut self.uf);
-                            let (qv193,) = self
-                                .mul_
-                                .entry_0_1_to_2(qa_3, qv192, &mut self.delta, &mut self.uf);
-                            self.delta.insert_mul((qv192, qa_3, qv193));
-                            let (qv194,) =
+                                    .entry_0_1_to_2((qx_12, qb_3), &mut self.delta, &mut self.uf);
+                            let (qv173,) =
+                                self.mul_
+                                    .entry_0_1_to_2((qa_3, qv172), &mut self.delta, &mut self.uf);
+                            self.delta.insert_mul((qv172, qa_3, qv173));
+                            let (qv174,) =
                                 self.diff_
-                                    .entry_0_1_to_2(qx_14, qa_3, &mut self.delta, &mut self.uf);
-                            let (qv195,) = self
-                                .mul_
-                                .entry_0_1_to_2(qb_3, qv194, &mut self.delta, &mut self.uf);
-                            self.delta.insert_add((qv193, qv195, qv191));
-                            self.delta.insert_add((qv195, qv193, qv191));
-                            self.delta.insert_mul((qv194, qb_3, qv195));
+                                    .entry_0_1_to_2((qx_12, qa_3), &mut self.delta, &mut self.uf);
+                            let (qv175,) =
+                                self.mul_
+                                    .entry_0_1_to_2((qb_3, qv174), &mut self.delta, &mut self.uf);
+                            self.delta.insert_add((qv173, qv175, qv171));
+                            self.delta.insert_add((qv175, qv173, qv171));
+                            self.delta.insert_mul((qv174, qb_3, qv175));
                         }
-                        for (qv320, qx_32, qv325) in self
-                            .integral_
-                            .iter_old_1_to_0_2_3(qv37, self.latest_timestamp)
-                        {
-                            for (qfuel_18,) in self.fuel_.iter_old_1_to_0(qv320, self.latest_timestamp) {
+                        for (qv294, qx_29, qv299) in self.integral_.iter_old_1_to_0_2_3((qv37,), since) {
+                            for (qfuel_17,) in self.fuel_.iter_old_1_to_0((qv294,), since) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )"]
-                                let (qv326,) = self.integral_.entry_0_1_2_to_3(
-                                    qfuel_18,
-                                    qb_3,
-                                    qx_32,
+                                let (qv300,) = self.integral_.entry_0_1_2_to_3(
+                                    (qfuel_17, qb_3, qx_29),
                                     &mut self.delta,
                                     &mut self.uf,
                                 );
-                                let (qv327,) =
+                                let (qv301,) =
                                     self.mul_
-                                        .entry_0_1_to_2(qa_3, qv326, &mut self.delta, &mut self.uf);
-                                self.delta.insert_mul((qv326, qa_3, qv327));
-                                let (qv328,) =
+                                        .entry_0_1_to_2((qa_3, qv300), &mut self.delta, &mut self.uf);
+                                self.delta.insert_mul((qv300, qa_3, qv301));
+                                let (qv302,) =
                                     self.diff_
-                                        .entry_0_1_to_2(qx_32, qa_3, &mut self.delta, &mut self.uf);
-                                let (qv329,) =
+                                        .entry_0_1_to_2((qx_29, qa_3), &mut self.delta, &mut self.uf);
+                                let (qv303,) =
                                     self.mul_
-                                        .entry_0_1_to_2(qv326, qv328, &mut self.delta, &mut self.uf);
-                                self.delta.insert_mul((qv328, qv326, qv329));
-                                let (qv330,) = self.integral_.entry_0_1_2_to_3(
-                                    qfuel_18,
-                                    qv329,
-                                    qx_32,
+                                        .entry_0_1_to_2((qv300, qv302), &mut self.delta, &mut self.uf);
+                                self.delta.insert_mul((qv302, qv300, qv303));
+                                let (qv304,) = self.integral_.entry_0_1_2_to_3(
+                                    (qfuel_17, qv303, qx_29),
                                     &mut self.delta,
                                     &mut self.uf,
                                 );
-                                self.delta.insert_sub((qv327, qv330, qv325));
+                                self.delta.insert_sub((qv301, qv304, qv299));
                             }
                         }
-                        for (qb_9, qc_6) in self.add_.iter_old_2_to_0_1(qb_3, self.latest_timestamp) {
+                        for (qb_9, qc_6) in self.add_.iter_old_2_to_0_1((qb_3,), since) {
                             #[doc = "( rewrite ( Mul a ( Add b c ) ) ( Add ( Mul a b ) ( Mul a c ) ) )"]
-                            let (qv111,) = self
+                            let (qv99,) = self
                                 .mul_
-                                .entry_0_1_to_2(qa_3, qc_6, &mut self.delta, &mut self.uf);
-                            self.delta.insert_mul((qc_6, qa_3, qv111));
-                            let (qv110,) = self
+                                .entry_0_1_to_2((qa_3, qc_6), &mut self.delta, &mut self.uf);
+                            self.delta.insert_mul((qc_6, qa_3, qv99));
+                            let (qv98,) = self
                                 .mul_
-                                .entry_0_1_to_2(qa_3, qb_9, &mut self.delta, &mut self.uf);
-                            self.delta.insert_add((qv110, qv111, qv37));
-                            self.delta.insert_add((qv111, qv110, qv37));
-                            self.delta.insert_mul((qb_9, qa_3, qv110));
+                                .entry_0_1_to_2((qa_3, qb_9), &mut self.delta, &mut self.uf);
+                            self.delta.insert_add((qv98, qv99, qv37));
+                            self.delta.insert_add((qv99, qv98, qv37));
+                            self.delta.insert_mul((qb_9, qa_3, qv98));
                         }
-                        for (qb_6, qc_3) in self.mul_.iter_all_2_to_0_1(qb_3) {
+                        for (qb_6, qc_3) in self.mul_.iter_all_2_to_0_1((qb_3,)) {
                             #[doc = "( rewrite ( Mul a ( Mul b c ) ) ( Mul ( Mul a b ) c ) )"]
                             let (qv55,) = self
                                 .mul_
-                                .entry_0_1_to_2(qa_3, qb_6, &mut self.delta, &mut self.uf);
+                                .entry_0_1_to_2((qa_3, qb_6), &mut self.delta, &mut self.uf);
                             self.delta.insert_mul((qb_6, qa_3, qv55));
                             self.delta.insert_mul((qc_3, qv55, qv37));
                             self.delta.insert_mul((qv55, qc_3, qv37));
                         }
-                        for (qa_7, qv60) in self.mul_.iter_old_0_to_1_2(qv37, self.latest_timestamp) {
+                        for (qa_7, qv60) in self.mul_.iter_old_0_to_1_2((qv37,), since) {
                             #[doc = "( rewrite ( Mul a ( Mul b c ) ) ( Mul ( Mul a b ) c ) )"]
                             let (qv61,) = self
                                 .mul_
-                                .entry_0_1_to_2(qa_7, qa_3, &mut self.delta, &mut self.uf);
+                                .entry_0_1_to_2((qa_7, qa_3), &mut self.delta, &mut self.uf);
                             self.delta.insert_mul((qa_3, qa_7, qv61));
                             self.delta.insert_mul((qb_3, qv61, qv60));
                             self.delta.insert_mul((qv61, qb_3, qv60));
                         }
-                        if let qv75 = self.global_i64.get(1usize) {
-                            if self.const_.check_0_1(qv75, qb_3) {
+                        if let qv71 = self.global_i64.get(1usize) {
+                            if self.const_.check_0_1((qv71, qb_3)) {
                                 #[doc = "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"]
                                 self.uf.math_.union(qb_3, qv37);
                             }
                         }
-                        if let qv87 = self.global_i64.get(2usize) {
-                            if self.const_.check_0_1(qv87, qb_3) {
+                        if let qv79 = self.global_i64.get(2usize) {
+                            if self.const_.check_0_1((qv79, qb_3)) {
                                 #[doc = "( rewrite ( Mul a ( Const 1 ) ) a )"]
                                 self.uf.math_.union(qa_3, qv37);
                             }
                         }
-                        if self.mul_.check_0(qa_3) {
-                            for (qv123, qv124) in self.add_.iter_old_0_to_1_2(qv37, self.latest_timestamp) {
-                                for (qc_8,) in self.mul_.iter_all_0_2_to_1(qa_3, qv123) {
+                        if self.mul_.check_0((qa_3,)) {
+                            for (qv111, qv112) in self.add_.iter_old_0_to_1_2((qv37,), since) {
+                                for (qc_8,) in self.mul_.iter_all_0_2_to_1((qa_3, qv111)) {
                                     #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
-                                    let (qv125,) =
+                                    let (qv113,) =
                                         self.add_
-                                            .entry_0_1_to_2(qb_3, qc_8, &mut self.delta, &mut self.uf);
-                                    self.delta.insert_add((qc_8, qb_3, qv125));
-                                    self.delta.insert_mul((qa_3, qv125, qv124));
-                                    self.delta.insert_mul((qv125, qa_3, qv124));
+                                            .entry_0_1_to_2((qb_3, qc_8), &mut self.delta, &mut self.uf);
+                                    self.delta.insert_add((qc_8, qb_3, qv113));
+                                    self.delta.insert_mul((qa_3, qv113, qv112));
+                                    self.delta.insert_mul((qv113, qa_3, qv112));
                                 }
                             }
                         }
-                        if self.pow_.check_2(qa_3) {
-                            for (qa_21, qc_9) in self.pow_.iter_all_2_to_0_1(qb_3) {
-                                for (qb_12,) in self.pow_.iter_all_0_2_to_1(qa_21, qa_3) {
+                        if self.pow_.check_2((qa_3,)) {
+                            for (qa_18, qc_9) in self.pow_.iter_all_2_to_0_1((qb_3,)) {
+                                for (qb_12,) in self.pow_.iter_all_0_2_to_1((qa_18, qa_3)) {
                                     #[doc = "( rewrite ( Mul ( Pow a b ) ( Pow a c ) ) ( Pow a ( Add b c ) ) )"]
-                                    let (qv132,) =
+                                    let (qv120,) =
                                         self.add_
-                                            .entry_0_1_to_2(qb_12, qc_9, &mut self.delta, &mut self.uf);
-                                    self.delta.insert_add((qc_9, qb_12, qv132));
-                                    self.delta.insert_pow((qa_21, qv132, qv37));
+                                            .entry_0_1_to_2((qb_12, qc_9), &mut self.delta, &mut self.uf);
+                                    self.delta.insert_add((qc_9, qb_12, qv120));
+                                    self.delta.insert_pow((qa_18, qv120, qv37));
                                 }
                             }
                         }
                     }
-                    for (qa_22, qb_13, qv135) in self.pow_.iter_new() {
-                        if let qv141 = self.global_i64.get(2usize) {
-                            if self.const_.check_0_1(qv141, qb_13) {
+                    for (qa_19, qb_13, qv123) in self.pow_.iter_since(since, self.latest_timestamp) {
+                        if let qv129 = self.global_i64.get(2usize) {
+                            if self.const_.check_0_1((qv129, qb_13)) {
                                 #[doc = "( rewrite ( Pow x ( Const 1 ) ) x )"]
-                                self.uf.math_.union(qa_22, qv135);
+                                self.uf.math_.union(qa_19, qv123);
                             }
                         }
-                        if let qv153 = self.global_i64.get(3usize) {
-                            if self.const_.check_0_1(qv153, qb_13) {
+                        if let qv137 = self.global_i64.get(3usize) {
+                            if self.const_.check_0_1((qv137, qb_13)) {
                                 #[doc = "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"]
-                                self.delta.insert_mul((qa_22, qa_22, qv135));
+                                self.delta.insert_mul((qa_19, qa_19, qv123));
                             }
                         }
-                        if self.pow_.check_0(qa_22) {
-                            for (qv137, qv138) in self.mul_.iter_old_0_to_1_2(qv135, self.latest_timestamp) {
-                                for (qc_10,) in self.pow_.iter_all_0_2_to_1(qa_22, qv137) {
+                        if self.pow_.check_0((qa_19,)) {
+                            for (qv125, qv126) in self.mul_.iter_old_0_to_1_2((qv123,), since) {
+                                for (qc_10,) in self.pow_.iter_all_0_2_to_1((qa_19, qv125)) {
                                     #[doc = "( rewrite ( Mul ( Pow a b ) ( Pow a c ) ) ( Pow a ( Add b c ) ) )"]
-                                    let (qv139,) =
+                                    let (qv127,) =
                                         self.add_
-                                            .entry_0_1_to_2(qb_13, qc_10, &mut self.delta, &mut self.uf);
-                                    self.delta.insert_add((qc_10, qb_13, qv139));
-                                    self.delta.insert_pow((qa_22, qv139, qv138));
+                                            .entry_0_1_to_2((qb_13, qc_10), &mut self.delta, &mut self.uf);
+                                    self.delta.insert_add((qc_10, qb_13, qv127));
+                                    self.delta.insert_pow((qa_19, qv127, qv126));
                                 }
                             }
                         }
                     }
-                    for (qx_2, qv9) in self.sin_.iter_new() {
-                        for (qv201,) in self
-                            .diff_
-                            .iter_old_0_1_to_2(qx_2, qv9, self.latest_timestamp)
-                        {
+                    for (qx_2, qv9) in self.sin_.iter_since(since, self.latest_timestamp) {
+                        for (qv181,) in self.diff_.iter_old_0_1_to_2((qx_2, qv9), since) {
                             #[doc = "( rewrite ( Diff x ( Sin x ) ) ( Cos x ) )"]
-                            self.delta.insert_cos((qx_2, qv201));
+                            self.delta.insert_cos((qx_2, qv181));
                         }
-                        for (qfuel_2, qv10) in
-                            self.integral_
-                                .iter_old_1_2_to_0_3(qv9, qx_2, self.latest_timestamp)
-                        {
+                        for (qfuel_2, qv10) in self.integral_.iter_old_1_2_to_0_3((qv9, qx_2), since) {
                             #[doc = "( rewrite ( Integral fuel ( Sin x ) x ) ( Mul ( Const -1 ) ( Cos x ) ) )"]
                             let qv11 = self.global_i64.get(0usize);
                             let (qv12,) = self
                                 .const_
-                                .entry_0_to_1(qv11, &mut self.delta, &mut self.uf);
-                            let (qv13,) = self.cos_.entry_0_to_1(qx_2, &mut self.delta, &mut self.uf);
+                                .entry_0_to_1((qv11,), &mut self.delta, &mut self.uf);
+                            let (qv13,) = self
+                                .cos_
+                                .entry_0_to_1((qx_2,), &mut self.delta, &mut self.uf);
                             self.delta.insert_mul((qv12, qv13, qv10));
                             self.delta.insert_mul((qv13, qv12, qv10));
                         }
                     }
-                    for (qx_4, qv27) in self.cos_.iter_new() {
-                        for (qv28,) in self
-                            .diff_
-                            .iter_old_0_1_to_2(qx_4, qv27, self.latest_timestamp)
-                        {
+                    for (qx_4, qv27) in self.cos_.iter_since(since, self.latest_timestamp) {
+                        for (qv28,) in self.diff_.iter_old_0_1_to_2((qx_4, qv27), since) {
                             #[doc = "( rewrite ( Diff x ( Cos x ) ) ( Mul ( Const -1 ) ( Sin x ) ) )"]
                             let qv29 = self.global_i64.get(0usize);
                             let (qv30,) = self
                                 .const_
-                                .entry_0_to_1(qv29, &mut self.delta, &mut self.uf);
-                            let (qv31,) = self.sin_.entry_0_to_1(qx_4, &mut self.delta, &mut self.uf);
+                                .entry_0_to_1((qv29,), &mut self.delta, &mut self.uf);
+                            let (qv31,) = self
+                                .sin_
+                                .entry_0_to_1((qx_4,), &mut self.delta, &mut self.uf);
                             self.delta.insert_mul((qv30, qv31, qv28));
                             self.delta.insert_mul((qv31, qv30, qv28));
                         }
-                        for (qv237, qv240) in
-                            self.integral_
-                                .iter_old_1_2_to_0_3(qv27, qx_4, self.latest_timestamp)
-                        {
-                            for (qfuel_9,) in self.fuel_.iter_old_1_to_0(qv237, self.latest_timestamp) {
+                        for (qv211, qv214) in self.integral_.iter_old_1_2_to_0_3((qv27, qx_4), since) {
+                            for (qfuel_8,) in self.fuel_.iter_old_1_to_0((qv211,), since) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )"]
-                                self.delta.insert_sin((qx_4, qv240));
+                                self.delta.insert_sin((qx_4, qv214));
                             }
                         }
                     }
-                    for (qv67, qv68) in self.const_.iter_new() {
+                    for (qv67, qv68) in self.const_.iter_since(since, self.latest_timestamp) {
                         if qv67 == self.global_i64.get(1usize) {
-                            for (qa_9, qv69) in self.add_.iter_old_0_to_1_2(qv68, self.latest_timestamp) {
+                            for (qa_9, qv69) in self.add_.iter_old_0_to_1_2((qv68,), since) {
                                 #[doc = "( rewrite ( Add a ( Const 0 ) ) a )"]
                                 self.uf.math_.union(qa_9, qv69);
                             }
-                            for (qa_12, qv81) in self.mul_.iter_old_0_to_1_2(qv68, self.latest_timestamp) {
+                            for (qa_11, qv77) in self.mul_.iter_old_0_to_1_2((qv68,), since) {
                                 #[doc = "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"]
-                                self.uf.math_.union(qv68, qv81);
+                                self.uf.math_.union(qv68, qv77);
                             }
                         }
                         if qv67 == self.global_i64.get(2usize) {
-                            for (qv215, qx_19, qv219) in self
-                                .integral_
-                                .iter_old_1_to_0_2_3(qv68, self.latest_timestamp)
-                            {
-                                for (qfuel_5,) in self.fuel_.iter_old_1_to_0(qv215, self.latest_timestamp) {
+                            for (qv195, qx_17, qv199) in self.integral_.iter_old_1_to_0_2_3((qv68,), since) {
+                                for (qfuel_5,) in self.fuel_.iter_old_1_to_0((qv195,), since) {
                                     #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )"]
-                                    self.uf.math_.union(qx_19, qv219);
+                                    self.uf.math_.union(qx_17, qv199);
                                 }
                             }
-                            for (qa_15, qv93) in self.mul_.iter_old_0_to_1_2(qv68, self.latest_timestamp) {
+                            for (qa_13, qv85) in self.mul_.iter_old_0_to_1_2((qv68,), since) {
                                 #[doc = "( rewrite ( Mul a ( Const 1 ) ) a )"]
-                                self.uf.math_.union(qa_15, qv93);
+                                self.uf.math_.union(qa_13, qv85);
                             }
-                            for (qx_6, qv147) in self.pow_.iter_old_1_to_0_2(qv68, self.latest_timestamp) {
+                            for (qx_6, qv135) in self.pow_.iter_old_1_to_0_2((qv68,), since) {
                                 #[doc = "( rewrite ( Pow x ( Const 1 ) ) x )"]
-                                self.uf.math_.union(qx_6, qv147);
+                                self.uf.math_.union(qx_6, qv135);
                             }
                         }
                         if qv67 == self.global_i64.get(3usize) {
-                            for (qx_9, qv159) in self.pow_.iter_old_1_to_0_2(qv68, self.latest_timestamp) {
+                            for (qx_8, qv143) in self.pow_.iter_old_1_to_0_2((qv68,), since) {
                                 #[doc = "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"]
-                                self.delta.insert_mul((qx_9, qx_9, qv159));
-                            }
-                        }
-                    }
-                    if let Some(qv71) = self.global_i64.get_new(1usize) {
-                        for (qv72,) in self.const_.iter_old_0_to_1(qv71, self.latest_timestamp) {
-                            for (qa_10, qv73) in self.add_.iter_old_0_to_1_2(qv72, self.latest_timestamp) {
-                                #[doc = "( rewrite ( Add a ( Const 0 ) ) a )"]
-                                self.uf.math_.union(qa_10, qv73);
-                            }
-                            for (qa_13, qv85) in self.mul_.iter_old_0_to_1_2(qv72, self.latest_timestamp) {
-                                #[doc = "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"]
-                                self.uf.math_.union(qv72, qv85);
-                            }
-                        }
-                    }
-                    if let Some(qv95) = self.global_i64.get_new(2usize) {
-                        for (qv96,) in self.const_.iter_old_0_to_1(qv95, self.latest_timestamp) {
-                            for (qv221, qx_20, qv225) in self
-                                .integral_
-                                .iter_old_1_to_0_2_3(qv96, self.latest_timestamp)
-                            {
-                                for (qfuel_6,) in self.fuel_.iter_old_1_to_0(qv221, self.latest_timestamp) {
-                                    #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )"]
-                                    self.uf.math_.union(qx_20, qv225);
-                                }
-                            }
-                            for (qa_16, qv97) in self.mul_.iter_old_0_to_1_2(qv96, self.latest_timestamp) {
-                                #[doc = "( rewrite ( Mul a ( Const 1 ) ) a )"]
-                                self.uf.math_.union(qa_16, qv97);
-                            }
-                            for (qx_7, qv151) in self.pow_.iter_old_1_to_0_2(qv96, self.latest_timestamp) {
-                                #[doc = "( rewrite ( Pow x ( Const 1 ) ) x )"]
-                                self.uf.math_.union(qx_7, qv151);
-                            }
-                        }
-                    }
-                    if let Some(qv161) = self.global_i64.get_new(3usize) {
-                        for (qv162,) in self.const_.iter_old_0_to_1(qv161, self.latest_timestamp) {
-                            for (qx_10, qv163) in self.pow_.iter_old_1_to_0_2(qv162, self.latest_timestamp) {
-                                #[doc = "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"]
-                                self.delta.insert_mul((qx_10, qx_10, qv163));
+                                self.delta.insert_mul((qx_8, qx_8, qv143));
                             }
                         }
                     }
@@ -22847,8 +25605,15 @@ fn lir_math() {
                 }
                 #[allow(unused_mut)]
                 #[inline(never)]
-                #[inline(never)]
-                pub fn canonicalize(&mut self) {
+                pub fn canonicalize(&mut self) -> bool {
+                    let has_pending_globals = false
+                        || self.global_i64.has_pending()
+                        || self.global_string.has_pending()
+                        || self.global_fuel_unit.has_pending()
+                        || self.global_math.has_pending();
+                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                        return false;
+                    }
                     self.latest_timestamp.0 += 1;
                     self.fuel_.clear_new();
                     self.zero_fuel_.clear_new();
@@ -22865,9 +25630,6 @@ fn lir_math() {
                     self.cos_.clear_new();
                     self.const_.clear_new();
                     self.var_.clear_new();
-                    if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 {
-                        return;
-                    }
                     self.fuel_
                         .update_begin(&mut self.delta.fuel_, &mut self.uf, self.latest_timestamp);
                     self.zero_fuel_.update_begin(
@@ -22997,11 +25759,28 @@ fn lir_math() {
                         .update_finalize(&mut self.delta.var_, &mut self.uf, self.latest_timestamp);
                     self.global_fuel_unit.update(&mut self.uf.fuel_unit_);
                     self.global_math.update(&mut self.uf.math_);
-                    self.global_i64.update_finalize();
-                    self.global_string.update_finalize();
-                    self.global_fuel_unit.update_finalize();
-                    self.global_math.update_finalize();
+                    let mut changed = self.uf.num_uprooted() > 0;
+                    changed |= self.global_i64.update_finalize(self.latest_timestamp);
+                    changed |= self.global_string.update_finalize(self.latest_timestamp);
+                    changed |= self.global_fuel_unit.update_finalize(self.latest_timestamp);
+                    changed |= self.global_math.update_finalize(self.latest_timestamp);
+                    changed |= self.fuel_.has_new();
+                    changed |= self.zero_fuel_.has_new();
+                    changed |= self.diff_.has_new();
+                    changed |= self.integral_.has_new();
+                    changed |= self.add_.has_new();
+                    changed |= self.sub_.has_new();
+                    changed |= self.mul_.has_new();
+                    changed |= self.div_.has_new();
+                    changed |= self.pow_.has_new();
+                    changed |= self.ln_.has_new();
+                    changed |= self.sqrt_.has_new();
+                    changed |= self.sin_.has_new();
+                    changed |= self.cos_.has_new();
+                    changed |= self.const_.has_new();
+                    changed |= self.var_.has_new();
                     self.uf.reset_num_uprooted();
+                    changed
                 }
                 fn deferred_update(&mut self) {
                     self.fuel_.deferred_update();
