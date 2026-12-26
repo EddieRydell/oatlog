@@ -61,13 +61,50 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
         })
         .collect();
 
+    let mut check_plans: Vec<lir::CheckPlan> = theory
+        .check_rules
+        .iter()
+        .map(|rule| {
+            if rule.atoms.is_empty() {
+                lir::CheckPlan {
+                    rule_variables: TVec::new(),
+                    rule_tries: Vec::new(),
+                }
+            } else {
+                let (mut variables, trie) =
+                    tir::schedule_rules(vec![rule.clone()], &theory.relations);
+                let (rule_tries, rule_variables) =
+                    tir::lowering(&trie, &mut variables, &theory.relations, &mut table_uses);
+                lir::CheckPlan {
+                    rule_variables,
+                    rule_tries,
+                }
+            }
+        })
+        .collect();
+
     let mut table_index_remap: TVec<RelationId, TVec<IndexId, IndexId>> =
         table_uses.new_same_size();
 
     let mut table_can_subsume: TVec<RelationId, bool> = tvec![false; non_new_relations];
+    let mut table_can_delete: TVec<RelationId, bool> = tvec![false; non_new_relations];
     for rule in &theory.symbolic_rules {
         for &(rel, _) in &rule.subsume {
             table_can_subsume[rel] = true;
+        }
+        for &(rel, _) in &rule.delete {
+            table_can_delete[rel] = true;
+        }
+    }
+    for initial in &theory.initial {
+        match initial {
+            lir::Initial::Subsume { relation, .. } => {
+                table_can_subsume[*relation] = true;
+            }
+            lir::Initial::Delete { relation, .. } => {
+                table_can_delete[*relation] = true;
+            }
+            _ => {}
         }
     }
 
@@ -82,7 +119,11 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                 let lir_relation = lir::RelationData::new_global(None, ty, *id);
                 lir_relations.push_expected(relation_id, Some(lir_relation));
             }
-            RelationTy::Primitive { syn, ident } => {
+            RelationTy::Primitive {
+                syn,
+                ident,
+                takes_uf,
+            } => {
                 let out_col = relation.implicit_rules[ImplicitRuleId(0)]
                     .out
                     .iter()
@@ -93,6 +134,7 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                     relation.columns.clone(),
                     syn.clone(),
                     out_col,
+                    *takes_uf,
                 );
                 lir_relations.push_expected(relation_id, Some(lir_relation));
             }
@@ -127,6 +169,8 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                     relation.columns.clone(),
                     indexes,
                     table_can_subsume[relation_id],
+                    table_can_delete[relation_id],
+                    relation.extract_cost,
                 );
                 lir_relations.push_expected(relation_id, Some(lir_relation));
 
@@ -167,6 +211,9 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
     for plan in &mut named_rulesets {
         fixup_trie_index_ids(&mut plan.rule_tries, &table_index_remap);
     }
+    for plan in &mut check_plans {
+        fixup_trie_index_ids(&mut plan.rule_tries, &table_index_remap);
+    }
 
     let types = theory
         .types
@@ -183,16 +230,22 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
     for plan in &mut named_rulesets {
         remove_variable_collisions(plan.rule_variables.inner_mut().as_mut_slice());
     }
+    for plan in &mut check_plans {
+        remove_variable_collisions(plan.rule_variables.inner_mut().as_mut_slice());
+    }
 
     let lir_theory = lir::Theory {
         name: theory.name,
         types,
+        containers: theory.containers.clone(),
         relations: lir_relations,
         global_variable_types: theory.global_types.clone(),
         rule_variables: lir_variables,
         rule_tries: tries,
         named_rulesets,
+        check_plans,
         initial: theory.initial.clone(),
+        interner: theory.interner.clone(),
     };
 
     (theory, tir, lir_theory)

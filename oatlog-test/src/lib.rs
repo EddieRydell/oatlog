@@ -186,6 +186,11 @@ mod test {
         use oatlog::runtime::RelationElement;
 
         #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
+        #[cfg_attr(
+            feature = "serde",
+            derive(oatlog::runtime::serde::Serialize, oatlog::runtime::serde::Deserialize),
+            serde(crate = "oatlog::runtime::serde")
+        )]
         pub struct Bounds {
             pub lo: i32,
             pub hi: i32,
@@ -346,6 +351,593 @@ mod test {
                 t.canonicalize();
                 t.insert_tag((x, 20));
                 t.canonicalize();
+            }
+        }
+
+        mod phase1_clone_snapshots_typed_api_strings {
+            use oatlog::runtime::EclassProvider;
+
+            oatlog::compile_egraph_strict!((
+                (datatype Expr
+                    (Num i64)
+                    (Var String)
+                    (Add Expr Expr)
+                )
+                (function weight (Expr) i64 :merge (max old new))
+
+                (let x (Var "compile_time_x"))
+                (push)
+                (let temp (Num 999))
+                (pop)
+                (let one (Num 1))
+                (rewrite (Add a b) (Add b a))
+            ));
+
+            #[test]
+            fn test_clone_push_pop_and_snapshots() {
+                let mut theory = Theory::new();
+                // `temp` was popped during Theory::new()
+                assert_eq!(theory.iter_num().count(), 1);
+
+                let n10 = theory.make_num(10);
+                let n20 = theory.make_num(20);
+                let sum = theory.make_add(n10, n20);
+                theory.set_weight(sum, 5);
+                theory.canonicalize();
+
+                assert_eq!(theory.get_weight(sum), Some(5));
+                assert_eq!(theory.get_add(n10, n20), Some(theory.find(sum)));
+
+                // Snapshot + push/pop
+                let snap = theory.snapshot();
+                theory.push();
+                let n30 = theory.make_num(30);
+                theory.set_weight(sum, 42);
+                theory.canonicalize();
+                assert_eq!(theory.get_weight(sum), Some(42));
+                assert_eq!(theory.get_num(30), Some(theory.find(n30)));
+
+                assert!(theory.pop());
+                assert!(!theory.pop());
+                assert_eq!(theory.get_weight(sum), Some(5));
+                assert_eq!(theory.get_num(30), None);
+
+                // Clone + restore
+                let mut cloned = theory.clone();
+                let n77 = cloned.make_num(77);
+                cloned.canonicalize();
+                assert_eq!(cloned.get_num(77), Some(cloned.find(n77)));
+                assert_eq!(theory.get_num(77), None);
+
+                cloned.restore(snap);
+                assert_eq!(cloned.get_num(77), None);
+                assert_eq!(cloned.get_weight(sum), Some(5));
+            }
+
+            #[test]
+            fn test_typed_api_and_runtime_strings() {
+                let mut t = Theory::new();
+                // Compile-time literal is already interned and resolvable
+                let ct_id = t.intern_str("compile_time_x");
+                assert_eq!(t.resolve_str(ct_id), "compile_time_x");
+                assert_eq!(t.try_resolve_str(ct_id), Some("compile_time_x"));
+                assert!(t.get_var(ct_id).is_some());
+
+                // Runtime interned string does not collide with compile-time string
+                let rt_id = t.intern_str("runtime_y");
+                assert_ne!(ct_id, rt_id);
+                assert_eq!(t.resolve_str(rt_id), "runtime_y");
+
+                let v = t.make_var(rt_id);
+                t.canonicalize();
+                assert_eq!(t.get_var(rt_id), Some(t.find(v)));
+                assert_eq!(t.iter_var().count(), 2);
+            }
+
+            #[cfg(feature = "serde")]
+            #[test]
+            fn test_serde_json_roundtrip() {
+                let mut t = Theory::new();
+                let a = t.make_num(7);
+                let b = t.make_num(8);
+                let sum = t.make_add(a, b);
+                t.set_weight(sum, 15);
+                t.canonicalize();
+                while t.step() {}
+
+                let json = serde_json::to_string(&t).expect("serialize Theory to JSON");
+                let mut restored: Theory =
+                    serde_json::from_str(&json).expect("deserialize Theory from JSON");
+                assert_eq!(restored.get_weight(sum), Some(15));
+                assert_eq!(restored.get_add(b, a), Some(restored.find(sum)));
+                let ct = restored.intern_str("compile_time_x");
+                assert_eq!(restored.resolve_str(ct), "compile_time_x");
+            }
+        }
+
+        mod phase1_datatypes_panic_f64_i64 {
+            use oatlog::runtime::{EclassProvider, OrdF64};
+
+            oatlog::compile_egraph_strict!((
+                (datatype*
+                    (Expr
+                        (FVal f64)
+                        (IVal i64)
+                        (Block Stmt Expr)
+                    )
+                    (Stmt
+                        (Assign i64 Expr)
+                        (Noop)
+                    )
+                )
+                (relation flag (i64))
+                (relation trigger-panic (i64))
+
+                (rule ((= e (FVal x)) (< x 0.0))
+                      ((union e (FVal (abs x)))))
+                (rule ((= e (IVal n)) (< n 0))
+                      ((union e (IVal (abs n)))
+                       (flag (neg n))))
+                (rule ((= e (Block (Assign k (IVal n)) body)) (>= n 10))
+                      ((flag (+ k n))))
+                (rule ((trigger-panic n))
+                      ((panic "triggered rule panic")))
+            ));
+
+            #[test]
+            fn test_mutually_recursive_datatypes_and_primitives() {
+                let mut t = Theory::new();
+                let neg_f = t.make_f_val(OrdF64(-3.5));
+                let pos_f = t.make_f_val(OrdF64(3.5));
+                let neg_i = t.make_i_val(-12);
+                let pos_i = t.make_i_val(12);
+                let stmt = t.make_assign(5, pos_i);
+                let _blk = t.make_block(stmt, pos_f);
+                t.canonicalize();
+
+                while t.step() {}
+                assert_eq!(t.find(neg_f), t.find(pos_f));
+                assert_eq!(t.find(neg_i), t.find(pos_i));
+                let flags: Vec<i64> = t.iter_flag().map(|(x,)| x).collect();
+                assert!(flags.contains(&12));
+                assert!(flags.contains(&17));
+            }
+
+            #[test]
+            #[should_panic(expected = "triggered rule panic")]
+            fn test_rule_panic_action() {
+                let mut t = Theory::new();
+                t.insert_trigger_panic((1,));
+                t.canonicalize();
+                t.step();
+            }
+        }
+
+        mod phase2_costs_and_dag_extraction {
+            use oatlog::runtime::{CostFunction, EclassProvider};
+
+            oatlog::compile_egraph_strict!((
+                (datatype Expr
+                    (Num i64 :cost 1)
+                    (Add Expr Expr :cost 2)
+                    (Mul Expr Expr :cost 10)
+                    (Temp Expr :unextractable)
+                )
+                // Create a cycle: Add(x, y) == Add(y, x) and Temp(x) == x
+                (rewrite (Add a b) (Add b a))
+                (rewrite (Mul a (Num 2)) (Add a a))
+                (rule ((= e (Temp x))) ((union e x)))
+            ));
+
+            struct PreferMulCost;
+            impl CostFunction<Enode, Eclass> for PreferMulCost {
+                type Cost = u64;
+                fn cost(
+                    &mut self,
+                    enode: Enode,
+                    mut costs: impl FnMut(Eclass) -> u64,
+                ) -> Option<u64> {
+                    use oatlog::runtime::EnodeInputs as _;
+                    let base = match enode {
+                        Enode::Num(_) | Enode::Mul(_, _) => 1,
+                        Enode::Add(_, _) => 100,
+                        Enode::Temp(_) => return None,
+                    };
+                    Some(
+                        enode
+                            .inputs()
+                            .into_iter()
+                            .fold(base, |acc, c| acc.saturating_add(costs(c))),
+                    )
+                }
+            }
+
+            #[test]
+            fn test_costs_unextractable_custom_cost_and_dag() {
+                let mut t = Theory::new();
+                let n5 = t.make_num(5);
+                let n2 = t.make_num(2);
+                let prod = t.make_mul(n5, n2);
+                let tmp = t.make_temp(prod);
+                let big = t.make_add(tmp, tmp);
+                t.canonicalize();
+                while t.step() {}
+
+                // Default extraction must pick Add(Num(5), Num(5)) (cost 4) over Mul(Num(5), Num(2)) (cost 12),
+                // and must never emit :unextractable Temp.
+                let tree = t.extract(prod).expect("extractable");
+                assert_eq!(
+                    tree,
+                    ExtractExpr::Add(
+                        Box::new(ExtractExpr::Num(5)),
+                        Box::new(ExtractExpr::Num(5))
+                    )
+                );
+
+                // Custom CostFunction prefers Mul over Add
+                let mul_tree = t
+                    .extract_with_cost(prod, &mut PreferMulCost)
+                    .expect("custom extract");
+                assert_eq!(
+                    mul_tree,
+                    ExtractExpr::Mul(
+                        Box::new(ExtractExpr::Num(5)),
+                        Box::new(ExtractExpr::Num(2))
+                    )
+                );
+
+                // DAG extraction deduplicates shared subexpressions:
+                // big = Add(tmp, tmp) = Add(Add(5, 5), Add(5, 5)) -> only 3 unique DAG nodes:
+                // Num(5), Add(0, 0), Add(1, 1)
+                let dag = t.extract_dag(big).expect("dag extract");
+                assert_eq!(dag.nodes.len(), 3, "expected 3 shared DAG nodes, got {dag:?}");
+                assert_eq!(dag.roots.len(), 1);
+
+                // Multi-root DAG extraction shares subgraphs across roots
+                let prod_r = t.find(prod);
+                let big_r = t.find(big);
+                let multi = t
+                    .extract_many_dag_with_cost(
+                        [Eclass::from(prod_r), Eclass::from(big_r)],
+                        &mut oatlog::runtime::DefaultCost,
+                    )
+                    .expect("multi-root dag");
+                assert_eq!(multi.roots.len(), 2);
+                assert_eq!(multi.nodes.len(), 3);
+            }
+        }
+
+        mod phase2_budgets_stats_backoff {
+            use oatlog::runtime::{BackoffScheduler, RunBudget, StopReason, TheoryStats};
+
+            oatlog::compile_egraph_strict!((
+                (datatype Nat
+                    (Zero)
+                    (Succ Nat)
+                )
+                (rule ((= x (Succ y)))
+                      ((Succ x))
+                      :name "grow")
+            ));
+
+            #[test]
+            fn test_budget_limits_and_stats() {
+                // StepLimit
+                let mut t = Theory::new();
+                let z = t.make_zero();
+                let _s = t.make_succ(z);
+                t.canonicalize();
+                let rep = t.run_with_budget(&RunBudget::new().with_max_steps(3));
+                assert_eq!(rep.stop_reason, StopReason::StepLimit);
+                assert_eq!(rep.stats.steps, 3);
+                assert!(rep.stats.matches >= 3);
+                assert!(rep.stats.rule_matches.get("grow").copied().unwrap_or(0) >= 3);
+
+                // NodeLimit
+                let mut t2 = Theory::new();
+                let z2 = t2.make_zero();
+                let _s2 = t2.make_succ(z2);
+                t2.canonicalize();
+                let rep2 = t2.run_with_budget(&RunBudget::new().with_max_nodes(5));
+                assert_eq!(rep2.stop_reason, StopReason::NodeLimit);
+
+                // MatchLimit
+                let mut t3 = Theory::new();
+                let z3 = t3.make_zero();
+                let _s3 = t3.make_succ(z3);
+                t3.canonicalize();
+                let rep3 = t3.run_with_budget(&RunBudget::new().with_max_matches(2));
+                assert_eq!(rep3.stop_reason, StopReason::MatchLimit);
+
+                // Manual step_with_stats + BackoffScheduler
+                let mut stats = TheoryStats::new();
+                let mut sched = BackoffScheduler::new(2, 1);
+                assert!(sched.should_run("grow"));
+                sched.record_matches("grow", 3); // exceeds initial_match_limit (2) -> banned
+                sched.next_iteration(); // fast-forwards to unban since "grow" is only tracked ruleset
+                assert!(sched.should_run("grow"));
+                assert!(sched.iteration() >= 2);
+                t3.step_with_stats(&mut stats);
+                assert_eq!(stats.steps, 1);
+            }
+        }
+
+        mod phase2_schedules_checks_actions_delete {
+            use oatlog::runtime::EclassProvider;
+
+            oatlog::compile_egraph_strict!((
+                (datatype Expr
+                    (Num i64)
+                    (Add Expr Expr)
+                )
+                (function score (Expr) i64 :merge (max old new))
+                (relation active (Expr))
+                (relation done (i64))
+
+                (ruleset grow)
+                (ruleset cleanup)
+
+                (rule ((active x) (= x (Num n)) (< n 5))
+                      ((let next (Num (+ n 1)))
+                       (active next)
+                       (delete (active x))
+                       (set (score next) (+ n 10)))
+                      :ruleset grow)
+
+                (rule ((active x) (= x (Num 5)))
+                      ((done 5)
+                       (delete (score x)))
+                      :ruleset cleanup)
+
+                (let n0 (Num 0))
+                (let n0_alias (Num 100))
+                (union n0 n0_alias)
+                (active n0)
+                (set (score n0) 1)
+
+                (run-schedule
+                    (seq
+                        (saturate (run grow :until (active (Num 5))))
+                        (repeat 2 (run cleanup))
+                    )
+                )
+
+                (check (done 5))
+                (check (= (Num 0) (Num 100)))
+                (fail (check (active (Num 0))))
+                (fail (check (= (score (Num 5)) 15)))
+            ));
+
+            #[test]
+            fn test_schedules_checks_and_delete() {
+                let mut t = Theory::new();
+                // All (check ...) and (fail (check ...)) inside Theory::new() already succeeded!
+                assert_eq!(t.iter_done().collect::<Vec<_>>(), vec![(5,)]);
+                // n0 == n0_alias from top-level (union ...)
+                let n0 = t.get_num(0).unwrap();
+                let n100 = t.get_num(100).unwrap();
+                assert_eq!(t.find(n0), t.find(n100));
+
+                // score(Num(5)) was deleted by cleanup rule; verify re-insertion after delete works!
+                let n5 = t.get_num(5).unwrap();
+                assert_eq!(t.get_score(n5), None);
+                t.set_score(n5, 99);
+                t.canonicalize();
+                assert_eq!(t.get_score(n5), Some(99));
+
+                // active(Num(0)) was deleted by grow rule; verify re-insertion works!
+                t.insert_active((n0,));
+                t.canonicalize();
+                let n0_root = t.find(n0);
+                let active_rows: Vec<_> = t.iter_active().collect();
+                assert!(active_rows.into_iter().any(|(e,)| t.find(e) == n0_root));
+            }
+        }
+
+        mod phase2_failing_check {
+            oatlog::compile_egraph_strict!((
+                (relation ok (i64))
+                (check (ok 42))
+            ));
+
+            #[test]
+            #[should_panic(expected = "check failed")]
+            fn test_check_failure_panics() {
+                let _theory: Theory = Theory::new();
+            }
+        }
+
+        mod phase3_explanations {
+            use oatlog::runtime::{EclassProvider, ProofStepReason};
+
+            oatlog::compile_egraph_strict!((
+                (datatype Expr
+                    (Var i64)
+                    (Add Expr Expr)
+                    (Mul Expr Expr)
+                )
+                (rule ((= x (Var 1)) (= y (Var 2)))
+                      ((union x y))
+                      :name "v1_eq_v2")
+                (rule ((= x (Var 2)) (= y (Var 3)))
+                      ((union x y))
+                      :name "v2_eq_v3")
+            ));
+
+            #[test]
+            fn test_direct_transitive_and_congruence_explanations() {
+                let mut t = Theory::new_with_explanations();
+                assert!(t.explanations_enabled());
+
+                let v1 = t.make_var(1);
+                let v2 = t.make_var(2);
+                let v3 = t.make_var(3);
+                let c = t.make_var(10);
+                let d = t.make_var(20);
+
+                let add1 = t.make_add(v1, c);
+                let add3 = t.make_add(v3, c);
+                let mul1 = t.make_mul(add1, d);
+                let mul3 = t.make_mul(add3, d);
+                t.canonicalize();
+
+                while t.step() {}
+                assert_eq!(t.find(v1), t.find(v3));
+                assert_eq!(t.find(add1), t.find(add3));
+                assert_eq!(t.find(mul1), t.find(mul3));
+
+                // 1. Direct rule proof: v1 == v2
+                let ex_direct = t.explain(v1, v2).expect("direct explanation");
+                assert_eq!(ex_direct.steps.len(), 1);
+                assert_eq!(
+                    ex_direct.steps[0].reason,
+                    ProofStepReason::Rule("v1_eq_v2".to_owned())
+                );
+
+                // 2. Transitive proof: v1 == v3 via v2
+                let ex_trans = t.explain(v1, v3).expect("transitive explanation");
+                assert_eq!(ex_trans.steps.len(), 2);
+
+                // 3. Nested congruence proof: Mul(Add(v1, c), d) == Mul(Add(v3, c), d)
+                let ex_cong = t.explain(mul1, mul3).expect("congruence explanation");
+                assert!(ex_cong.steps.len() >= 1);
+                let flat = ex_cong.to_flat_string();
+                assert!(
+                    flat.contains("congruence on Mul"),
+                    "expected Mul congruence in:\n{flat}"
+                );
+                assert!(
+                    flat.contains("congruence on Add"),
+                    "expected Add congruence in:\n{flat}"
+                );
+                assert!(
+                    flat.contains("v1_eq_v2") && flat.contains("v2_eq_v3"),
+                    "expected leaf rule proofs in:\n{flat}"
+                );
+            }
+        }
+
+        mod phase3_containers_vec_set_map {
+            use oatlog::runtime::EclassProvider;
+
+            oatlog::compile_egraph_strict!((
+                (datatype*
+                    (Expr
+                        (Num i64)
+                        (Call ExprVec)
+                    )
+                    (sort ExprVec (Vec Expr))
+                )
+                (sort IntVec (Vec i64))
+                (sort IntSet (Set i64))
+                (sort ExprSet (Set Expr))
+                (sort ExprMap (Map Expr Expr))
+
+                (function live (Expr) IntSet :merge (set-union old new))
+                (relation vec-check (i64))
+                (relation map-check (Expr))
+
+                // Exercise Vec ops in rules
+                (let iv (vec-of 10 20 30))
+                (rule ((= n (vec-length iv)) (= first (vec-get iv 0)) (vec-contains iv 20) (vec-not-contains iv 99))
+                      ((vec-check (+ n first))))
+
+                // Exercise Set lattice merge
+                (let e1 (Num 1))
+                (let e2 (Num 2))
+                (set (live e1) (set-of 1 2))
+                (set (live e1) (set-of 2 3))
+
+                // Exercise symbolic Vec congruence: Call([e1, e2]) vs Call([e3, e2]) when e1 == e3
+                (let e3 (Num 3))
+                (let ev1 (vec-of e1 e2))
+                (let ev2 (vec-of e3 e2))
+                (let c1 (Call ev1))
+                (let c2 (Call ev2))
+
+                // Exercise symbolic Set canonicalization: {e1, e3} shrinks when e1 == e3
+                (let es (set-of e1 e3))
+                (let es_single (set-of e1))
+
+                // Exercise symbolic Map canonicalization: {e1 -> v_a, e3 -> v_b} merges keys & unifies v_a == v_b
+                (let va (Num 100))
+                (let vb (Num 200))
+                (let m0 (map-empty))
+                (let m1 (map-insert m0 e1 va))
+                (let m2 (map-insert m1 e3 vb))
+
+                (rule ((= v (map-get m2 e1)) (map-contains m2 e1))
+                      ((map-check v)))
+            ));
+
+            #[test]
+            fn test_vec_set_map_containers_and_canonicalization() {
+                let mut t = Theory::new();
+                while t.step() {}
+
+                // Primitive Vec ops ran in rule: length 3 + first 10 == 13
+                assert_eq!(t.iter_vec_check().collect::<Vec<_>>(), vec![(13,)]);
+
+                // Set lattice merge: {1, 2} U {2, 3} == {1, 2, 3}
+                let e1 = t.get_num(1).unwrap();
+                let e2 = t.get_num(2).unwrap();
+                let e3 = t.get_num(3).unwrap();
+                let live_id = t.get_live(e1).expect("live set");
+                let live_elems: Vec<i64> = t.get_int_set(live_id).iter().copied().collect();
+                assert_eq!(live_elems, vec![1, 2, 3]);
+
+                // Before unioning e1 and e3, Call([e1, e2]) != Call([e3, e2])
+                let ev1 = t.intern_expr_vec([e1, e2]);
+                let ev2 = t.intern_expr_vec([e3, e2]);
+                let c1 = t.get_call(ev1).unwrap();
+                let c2 = t.get_call(ev2).unwrap();
+                assert_ne!(t.find(ev1), t.find(ev2));
+                assert_ne!(t.find(c1), t.find(c2));
+
+                let es = t.intern_expr_set([e1, e3]);
+                let es_single = t.intern_expr_set([e1]);
+                assert_eq!(t.get_expr_set(es).len(), 2);
+                assert_ne!(t.find(es), t.find(es_single));
+
+                let va = t.get_num(100).unwrap();
+                let vb = t.get_num(200).unwrap();
+                assert_ne!(t.find(va), t.find(vb));
+
+                // Now union e1 == e3 and canonicalize!
+                t.union(e1, e3);
+                t.canonicalize();
+
+                // 1. Symbolic Vecs canonicalized & unified, propagating congruence to Call!
+                assert_eq!(t.find(ev1), t.find(ev2));
+                assert_eq!(t.find(c1), t.find(c2));
+                let e1_r = t.find(e1);
+                let e2_r = t.find(e2);
+                assert_eq!(t.get_expr_vec(ev1), &[e1_r, e2_r]);
+
+                // 2. Symbolic Set shrunk from 2 elements to 1 and unified with singleton set!
+                assert_eq!(t.find(es), t.find(es_single));
+                assert_eq!(t.get_expr_set(es).len(), 1);
+
+                // 3. Symbolic Map merged colliding keys e1 & e3 AND unified their symbolic values va == vb!
+                assert_eq!(t.find(va), t.find(vb));
+
+                // Primitive Rust intern/get API
+                let pv = t.intern_int_vec([4, 5, 6]);
+                assert_eq!(t.get_int_vec(pv), &[4, 5, 6]);
+            }
+
+            #[cfg(feature = "serde")]
+            #[test]
+            fn test_containers_serde_json_roundtrip() {
+                let mut t = Theory::new();
+                while t.step() {}
+                let e1 = t.get_num(1).unwrap();
+                let json = serde_json::to_string(&t).expect("serialize container Theory");
+                let mut restored: Theory =
+                    serde_json::from_str(&json).expect("deserialize container Theory");
+                let live_id = restored.get_live(e1).expect("live set after serde");
+                let elems: Vec<i64> = restored.get_int_set(live_id).iter().copied().collect();
+                assert_eq!(elems, vec![1, 2, 3]);
             }
         }
     }

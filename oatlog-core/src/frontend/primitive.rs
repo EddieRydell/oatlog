@@ -46,6 +46,7 @@ pub(crate) struct PrimIndex {
     pub(crate) fd: bool,
     pub(crate) syn: syn::ItemFn,
     pub(crate) ident: String,
+    pub(crate) takes_uf: bool,
 }
 impl std::fmt::Debug for PrimIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
@@ -55,6 +56,7 @@ impl std::fmt::Debug for PrimIndex {
             fd,
             syn,
             ident,
+            takes_uf: _,
         } = self;
         f.debug_struct("PrimIndex")
             .field("out", out)
@@ -142,6 +144,7 @@ pub(crate) fn parse_prim_funcs(
                         fd: meta.fd.unwrap_or(!outputs.is_empty()),
                         syn: item,
                         ident,
+                        takes_uf: false,
                     }
                 })
                 .collect();
@@ -305,6 +308,39 @@ pub(crate) fn runtime_primitive_functions() -> proc_macro2::TokenStream {
 
         #[prim_func(name = "to-f64", id = "i64_to_f64", index = [0, 1], fd = true)]
         fn i64_to_f6401(a: i64) -> impl Iterator<Item = (OrdF64,)> { once((OrdF64(a as f64),)) }
+
+        #[prim_func(name = "<", id = "f64_lt", index = [0, 1], fd = true)]
+        fn f64_lt01(a: OrdF64, b: OrdF64) -> impl Iterator<Item = ()> { (a.0 < b.0).then_some(()).into_iter() }
+
+        #[prim_func(name = ">", id = "f64_gt", index = [0, 1], fd = true)]
+        fn f64_gt01(a: OrdF64, b: OrdF64) -> impl Iterator<Item = ()> { (a.0 > b.0).then_some(()).into_iter() }
+
+        #[prim_func(name = "<=", id = "f64_lte", index = [0, 1], fd = true)]
+        fn f64_lte01(a: OrdF64, b: OrdF64) -> impl Iterator<Item = ()> { (a.0 <= b.0).then_some(()).into_iter() }
+
+        #[prim_func(name = ">=", id = "f64_gte", index = [0, 1], fd = true)]
+        fn f64_gte01(a: OrdF64, b: OrdF64) -> impl Iterator<Item = ()> { (a.0 >= b.0).then_some(()).into_iter() }
+
+        #[prim_func(name = "min", id = "f64_min", index = [0, 1, 2], fd = true)]
+        fn f64_min012(a: OrdF64, b: OrdF64) -> impl Iterator<Item = (OrdF64,)> { once((OrdF64(a.0.min(b.0)),)) }
+
+        #[prim_func(name = "max", id = "f64_max", index = [0, 1, 2], fd = true)]
+        fn f64_max012(a: OrdF64, b: OrdF64) -> impl Iterator<Item = (OrdF64,)> { once((OrdF64(a.0.max(b.0)),)) }
+
+        #[prim_func(name = "neg", id = "f64_neg", index = [0, 1], fd = true)]
+        fn f64_neg01(a: OrdF64) -> impl Iterator<Item = (OrdF64,)> { once((OrdF64(-a.0),)) }
+
+        #[prim_func(name = "abs", id = "f64_abs", index = [0, 1], fd = true)]
+        fn f64_abs01(a: OrdF64) -> impl Iterator<Item = (OrdF64,)> { once((OrdF64(a.0.abs()),)) }
+
+        #[prim_func(name = "bool-=", id = "f64_bool_eq", index = [0, 1, 2], fd = true)]
+        fn f64_bool_eq012(a: OrdF64, b: OrdF64) -> impl Iterator<Item = (bool,)> { once((a == b,)) }
+
+        #[prim_func(name = "abs", id = "i64_abs", index = [0, 1], fd = true)]
+        fn i64_abs01(a: i64) -> impl Iterator<Item = (i64,)> { a.checked_abs().map(|x| (x,)).into_iter() }
+
+        #[prim_func(name = "neg", id = "i64_neg", index = [0, 1], fd = true)]
+        fn i64_neg01(a: i64) -> impl Iterator<Item = (i64,)> { a.checked_neg().map(|x| (x,)).into_iter() }
 
     }
 }

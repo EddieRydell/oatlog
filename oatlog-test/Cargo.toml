@@ -3,11 +3,15 @@ name = "oatlog-test"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+serde = ["oatlog/serde"]
+
 [dependencies]
 oatlog.workspace = true
 
 [dev-dependencies]
 expect-test.workspace = true
+serde_json = "1"
 
 [lints]
 workspace = true

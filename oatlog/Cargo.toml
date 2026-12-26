@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 cli = ["dep:clap", "dep:regex", "dep:tracing", "dep:tracing-subscriber"]
+serde = ["oatlog-core/serde", "oatlog-macro/serde"]
 
 [[bin]]
 name = "oatlog"

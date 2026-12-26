@@ -137,8 +137,7 @@ struct TypeData {
 }
 impl TypeData {
     fn can_unify(&self) -> bool {
-        // TODO: make sure i64 and similar is actually primitive.
-        self.collection.is_none() && self.primitive.is_none()
+        self.primitive.is_none()
     }
 }
 
@@ -352,10 +351,12 @@ pub(crate) struct Parser {
     /// * primitive functions
     lang_relations: BTreeMap<RelationId, LangFunction>,
 
-    /// Type data, containing additional info for primitives (and TODO collections).
+    /// Type data, containing additional info for primitives and collections.
     types: TVec<TypeId, TypeData>,
     /// Mapping type names to `TypeId`.
     type_ids: StringIds<TypeId>,
+    /// Declared container sorts (`Vec`, `Set`, `Map`).
+    containers: Vec<lir::ContainerSpec>,
 
     /// Every type has a forall relation containing all its instances.
     type_to_forall: BTreeMap<TypeId, RelationId>,
@@ -371,6 +372,8 @@ pub(crate) struct Parser {
 
     /// Rules written explicitly.
     symbolic_rules: Vec<hir::SymbolicRule>,
+    /// Read-only check queries for `(check ...)`, `(fail (check ...))`, and `:until`.
+    check_rules: Vec<hir::SymbolicRule>,
 
     interner: crate::runtime::StringIntern,
 }
@@ -386,9 +389,11 @@ impl Parser {
             hir_relations: TVec::new(),
             rulesets: BTreeMap::new(),
             symbolic_rules: Vec::new(),
+            check_rules: Vec::new(),
             type_ids: StringIds::new("type"),
             type_to_forall: BTreeMap::new(),
             types: TVec::new(),
+            containers: Vec::new(),
             interner: crate::runtime::StringIntern::new(),
             lang_relations: BTreeMap::new(),
         };
@@ -424,18 +429,19 @@ impl Parser {
         let types: TVec<TypeId, hir::Type> = self
             .types
             .iter()
-            .map(|t| match (t.primitive, &t.collection) {
-                (_, Some(_)) => todo!("collection not implemented"),
-                (Some(primitive), None) => hir::Type::new_primitive(*t.name, primitive),
-                (None, None) => hir::Type::new_symbolic(*t.name),
+            .map(|t| match t.primitive {
+                Some(primitive) => hir::Type::new_primitive(*t.name, primitive),
+                None => hir::Type::new_symbolic(*t.name),
             })
             .collect();
         hir::Theory {
             symbolic_rules: self.symbolic_rules.clone(),
             rulesets: self.rulesets.keys().map(|k| **k).collect(),
+            check_rules: self.check_rules.clone(),
             relations: self.hir_relations.clone(),
             name: None,
             types,
+            containers: self.containers.clone(),
             global_types: self.global_variables.iter().map(|i| i.ty).collect(),
             global_to_relation: self
                 .global_variables
@@ -480,14 +486,14 @@ impl Parser {
         // TODO: emit warnings for things that are ignored such as printing.
         register_span!(ast.span);
         let refuse_msg = err!("will not implement, this only makes sense for an interpreter");
-        let unimplemented_msg = err!("not implemented yet");
         match ast.x {
             egglog_ast::Statement::SetOption { .. } => return refuse_msg,
             egglog_ast::Statement::Sort { name, primitive } => {
-                if let Some(primitive) = primitive {
-                    return err!("collections are not supported yet: {primitive:?}");
+                if let Some((container, args)) = primitive {
+                    let _: TypeId = self.add_container_sort(name, container, args)?;
+                } else {
+                    let _: TypeId = self.add_sort(name, None, None)?;
                 }
-                let _: TypeId = self.add_sort(name, None, None)?;
             }
             egglog_ast::Statement::ExternSort { name, type_path } => {
                 let _: TypeId = self.add_sort(name, None, Some(*type_path))?;
@@ -502,8 +508,46 @@ impl Parser {
                     })?;
                 }
             }
-            egglog_ast::Statement::Datatypes { .. } => {
-                return err!("TODO: forward declarations");
+            egglog_ast::Statement::Datatypes { datatypes } => {
+                // Pass 1a: register all regular datatype sorts so mutually recursive references resolve.
+                for item in &datatypes {
+                    let (name, sub) = &item.x;
+                    if matches!(sub, egglog_ast::SubDatatypes::Variants(_)) {
+                        let _: TypeId = self.add_sort(*name, None, None)?;
+                    }
+                }
+                // Pass 1b: register any nested sort declarations (e.g., containers) that may reference the sorts above.
+                for item in &datatypes {
+                    let (name, sub) = &item.x;
+                    if let egglog_ast::SubDatatypes::NewSort(container, args) = sub {
+                        self.parse_egglog_ast(
+                            Spanned::new(
+                                egglog_ast::Statement::Sort {
+                                    name: *name,
+                                    primitive: Some((*container, args.clone())),
+                                },
+                                item.span,
+                            ),
+                            config,
+                        )?;
+                    }
+                }
+                // Pass 2: register all constructors for every datatype.
+                for item in datatypes {
+                    let (name, sub) = item.x;
+                    if let egglog_ast::SubDatatypes::Variants(variants) = sub {
+                        let output = self.type_ids.lookup(name)?;
+                        for egglog_ast::Variant { name, types, cost } in
+                            variants.into_iter().map(|x| x.x)
+                        {
+                            self.add_function(FunctionKind::Egg {
+                                name,
+                                inputs: types.mapf(|x| self.type_ids.lookup(x))?,
+                                kind: EggFunctionKind::Constructor { output, cost },
+                            })?;
+                        }
+                    }
+                }
             }
             egglog_ast::Statement::Constructor {
                 name,
@@ -626,40 +670,104 @@ impl Parser {
                     egglog_ast::Action::Let { name, expr } => {
                         self.add_toplevel_binding(Some(name), expr)?;
                     }
-                    egglog_ast::Action::Set { .. } => {
-                        return unimplemented_msg;
+                    egglog_ast::Action::Set {
+                        table,
+                        args,
+                        result,
+                    } => {
+                        let (rel_id, mut arg_globals) =
+                            self.resolve_toplevel_table_call(table, args)?;
+                        let expected_out = self.lang_relations[&rel_id].output;
+                        let (res_id, res_ty) =
+                            self.eval_toplevel_expr_typed(result, Some(expected_out))?;
+                        if expected_out != res_ty {
+                            return err!("set value type mismatch");
+                        }
+                        arg_globals.push(res_id);
+                        self.initial.push(lir::Initial::Set {
+                            relation: rel_id,
+                            args: arg_globals,
+                        });
                     }
-                    egglog_ast::Action::Panic { .. } => return unimplemented_msg,
-                    egglog_ast::Action::Union { .. } => {
-                        // (unimplemented for toplevel)
-                        return unimplemented_msg;
+                    egglog_ast::Action::Panic { message } => {
+                        self.initial.push(lir::Initial::Panic(*message));
+                    }
+                    egglog_ast::Action::Union { lhs, rhs } => {
+                        let (lhs_id, lhs_ty) = self.eval_toplevel_expr(lhs)?;
+                        let (rhs_id, rhs_ty) = self.eval_toplevel_expr(rhs)?;
+                        if lhs_ty != rhs_ty || !self.types[lhs_ty].can_unify() {
+                            return err!("union requires two expressions of the same symbolic sort");
+                        }
+                        self.initial.push(lir::Initial::Union(lhs_id, rhs_id));
                     }
                     egglog_ast::Action::Expr(expr) => {
                         self.add_toplevel_binding(None, expr)?;
                     }
-                    egglog_ast::Action::Change { .. } => return unimplemented_msg,
+                    egglog_ast::Action::Change {
+                        table,
+                        args,
+                        change,
+                    } => {
+                        let (rel_id, arg_globals) =
+                            self.resolve_toplevel_table_call(table, args)?;
+                        match change {
+                            egglog_ast::Change::Subsume => {
+                                let rel = &self.hir_relations[rel_id];
+                                if !matches!(rel.kind, hir::RelationTy::Table)
+                                    || rel.implicit_rules.len() == 0
+                                {
+                                    return err!(
+                                        "subsume is only supported on constructors and functions"
+                                    );
+                                }
+                                self.initial.push(lir::Initial::Subsume {
+                                    relation: rel_id,
+                                    args: arg_globals,
+                                });
+                            }
+                            egglog_ast::Change::Delete => {
+                                let rel = &self.hir_relations[rel_id];
+                                if !matches!(rel.kind, hir::RelationTy::Table) {
+                                    return err!("delete is only supported on table relations");
+                                }
+                                self.initial.push(lir::Initial::Delete {
+                                    relation: rel_id,
+                                    args: arg_globals,
+                                });
+                            }
+                        }
+                    }
                     egglog_ast::Action::Extract { .. } => return refuse_msg,
                 }
             }
             egglog_ast::Statement::RunSchedule(schedule) => match schedule.x {
-                egglog_ast::Schedule::Repeat(repeat, inner) => match *inner {
-                    egglog_ast::Schedule::Run(egglog_ast::RunConfig {
+                egglog_ast::Schedule::Repeat(repeat, ref inner)
+                    if matches!(
+                        **inner,
+                        egglog_ast::Schedule::Run(egglog_ast::RunConfig { until: None, .. })
+                    ) =>
+                {
+                    let egglog_ast::Schedule::Run(egglog_ast::RunConfig {
                         ruleset,
                         until: None,
-                    }) => {
-                        if let Some(rs) = ruleset {
-                            if !self.rulesets.contains_key(&rs) {
-                                return err!("unknown ruleset");
-                            }
-                        }
-                        if let Some(repeat) = NonZeroU64::new(repeat) {
-                            self.initial
-                                .push(lir::Initial::run(ruleset.map(|x| *x), repeat));
+                    }) = **inner
+                    else {
+                        unreachable!()
+                    };
+                    if let Some(rs) = ruleset {
+                        if !self.rulesets.contains_key(&rs) {
+                            return err!("unknown ruleset");
                         }
                     }
-                    _ => return unimplemented_msg,
-                },
-                _ => return unimplemented_msg,
+                    if let Some(repeat) = NonZeroU64::new(repeat) {
+                        self.initial
+                            .push(lir::Initial::run(ruleset.map(|x| *x), repeat));
+                    }
+                }
+                other => {
+                    let lowered = self.lower_schedule(other, span!())?;
+                    self.initial.push(lir::Initial::RunSchedule(lowered));
+                }
             },
             egglog_ast::Statement::PrintOverallStatistics => {
                 // ignored
@@ -668,8 +776,14 @@ impl Parser {
             egglog_ast::Statement::QueryExtract { .. } => {
                 return err!("not implemented");
             }
-            egglog_ast::Statement::Check(..) => {
-                // TODO: impl
+            egglog_ast::Statement::Check(facts) => {
+                let src = span!().map_or("", |x| x.text_compact);
+                let check_id = self.add_check_query(facts, span!())?;
+                self.initial.push(lir::Initial::Check {
+                    check_id,
+                    expect_fail: false,
+                    src,
+                });
             }
             egglog_ast::Statement::PrintFunction(..) => {
                 // ignored
@@ -683,18 +797,26 @@ impl Parser {
             egglog_ast::Statement::Output { .. } => {
                 return refuse_msg;
             }
-            egglog_ast::Statement::Push(..) => {
-                // TODO: impl
-                return unimplemented_msg;
+            egglog_ast::Statement::Push(count) => {
+                self.initial.push(lir::Initial::Push(count));
             }
-            egglog_ast::Statement::Pop(..) => {
-                // TODO: impl
-                return unimplemented_msg;
+            egglog_ast::Statement::Pop(count) => {
+                self.initial.push(lir::Initial::Pop(count));
             }
-            egglog_ast::Statement::Fail(..) => {
-                // TODO: impl
-                // ignored
-            }
+            egglog_ast::Statement::Fail(inner) => match inner.x {
+                egglog_ast::Statement::Check(facts) => {
+                    let src = inner.span.map_or("", |x| x.text_compact);
+                    let check_id = self.add_check_query(facts, inner.span)?;
+                    self.initial.push(lir::Initial::Check {
+                        check_id,
+                        expect_fail: true,
+                        src,
+                    });
+                }
+                _ => {
+                    // Other `(fail <stmt>)` statements are ignored as before.
+                }
+            },
             egglog_ast::Statement::Include(filepath) => {
                 let working_directory = std::env::current_dir().unwrap();
                 tracing::info!(?working_directory, "include relative to");
@@ -742,7 +864,7 @@ impl Parser {
             },
         );
         // Auto-register `!=` for every sort except `()` and `i64` (which defines `!=` in runtime primitives).
-        if *name != BUILTIN_UNIT && *name != BUILTIN_I64 && collection.is_none() {
+        if *name != BUILTIN_UNIT && *name != BUILTIN_I64 {
             let rust_ty: proc_macro2::TokenStream = match primitive {
                 Some(path) => path.parse().unwrap(),
                 None => {
@@ -770,14 +892,14 @@ impl Parser {
                     fd: true,
                     syn: item_fn,
                     ident: fn_ident.to_string(),
+                    takes_uf: false,
                 }]
                 .into_iter()
                 .collect(),
             };
             self.add_function(FunctionKind::Primitive(ne_prim))?;
         }
-        // TODO: should collection types have a forall?
-        if collection.is_none() && primitive.is_none() {
+        if primitive.is_none() {
             let relation_id = self
                 .hir_relations
                 .push(hir::Relation::forall(*name, type_id));
@@ -787,6 +909,702 @@ impl Parser {
             self.type_to_forall.insert(type_id, relation_id);
         }
         Ok(type_id)
+    }
+
+    fn rust_type_tokens(&self, ty: TypeId) -> proc_macro2::TokenStream {
+        use heck::ToPascalCase as _;
+        match self.types[ty].primitive {
+            Some(path) => path.parse().unwrap(),
+            None => {
+                let ident = quote::format_ident!("{}", self.types[ty].name.to_pascal_case());
+                quote::quote!(#ident)
+            }
+        }
+    }
+
+    fn canon_var_tokens(&self, ty: TypeId, var: &syn::Ident) -> proc_macro2::TokenStream {
+        use heck::ToSnakeCase as _;
+        if self.types[ty].can_unify() {
+            let uf = quote::format_ident!("{}_", self.types[ty].name.to_snake_case());
+            quote::quote!(let #var = uf.#uf.find(#var);)
+        } else {
+            quote::quote!()
+        }
+    }
+
+    fn register_uf_prim(
+        &mut self,
+        egg_name: &'static str,
+        columns: Vec<TypeId>,
+        has_output: bool,
+        item_fn: syn::ItemFn,
+    ) -> MResult<()> {
+        let ident = item_fn.sig.ident.to_string();
+        let mut out = std::collections::BTreeSet::new();
+        if has_output {
+            out.insert(ColumnId(columns.len() - 1));
+        }
+        let index_to_main = (0..columns.len()).map(ColumnId).collect();
+        let prim = primitive::PrimFunc {
+            name: Spanned::new(egg_name, None),
+            columns: columns.into_iter().collect(),
+            indexes: [primitive::PrimIndex {
+                out,
+                index_to_main,
+                fd: true,
+                syn: item_fn,
+                ident,
+                takes_uf: true,
+            }]
+            .into_iter()
+            .collect(),
+        };
+        self.add_function(FunctionKind::Primitive(prim))
+    }
+
+    fn add_container_sort(
+        &mut self,
+        name: Str,
+        container: Str,
+        args: Vec<Spanned<Expr>>,
+    ) -> MResult<TypeId> {
+        use heck::{ToPascalCase as _, ToSnakeCase as _};
+
+        let parse_type_arg = |parser: &Self, expr: &Spanned<Expr>| -> MResult<TypeId> {
+            match &expr.x {
+                Expr::Var(s) => parser.type_ids.lookup(*s),
+                _ => err_!(expr.span, "expected sort name as container type parameter"),
+            }
+        };
+
+        let (kind, is_symbolic) = match *container {
+            "Vec" => {
+                let [elem_expr] = args.as_slice() else {
+                    return err_!(container.span, "Vec expects exactly 1 type parameter");
+                };
+                let elem_ty = parse_type_arg(self, elem_expr)?;
+                (
+                    lir::ContainerKind::Vec(elem_ty),
+                    self.types[elem_ty].can_unify(),
+                )
+            }
+            "Set" => {
+                let [elem_expr] = args.as_slice() else {
+                    return err_!(container.span, "Set expects exactly 1 type parameter");
+                };
+                let elem_ty = parse_type_arg(self, elem_expr)?;
+                (
+                    lir::ContainerKind::Set(elem_ty),
+                    self.types[elem_ty].can_unify(),
+                )
+            }
+            "Map" => {
+                let [key_expr, val_expr] = args.as_slice() else {
+                    return err_!(container.span, "Map expects exactly 2 type parameters");
+                };
+                let key_ty = parse_type_arg(self, key_expr)?;
+                let val_ty = parse_type_arg(self, val_expr)?;
+                (
+                    lir::ContainerKind::Map(key_ty, val_ty),
+                    self.types[key_ty].can_unify() || self.types[val_ty].can_unify(),
+                )
+            }
+            other => {
+                return err_!(
+                    container.span,
+                    "unsupported container sort `{other}` (expected Vec, Set, or Map)"
+                );
+            }
+        };
+
+        let pascal_name: &'static str = name.to_pascal_case().leak();
+        let snake_name = name.to_snake_case();
+        let prim_path = if is_symbolic { None } else { Some(pascal_name) };
+        let sort_ty_id = self.add_sort(name, Some(vec![container]), prim_path)?;
+        self.containers.push(lir::ContainerSpec {
+            ty: sort_ty_id,
+            kind: kind.clone(),
+        });
+
+        let sort_ty = quote::format_ident!("{pascal_name}");
+        let arena_field = quote::format_ident!("{snake_name}_");
+        let uf_field = quote::format_ident!("{snake_name}_");
+        let i64_ty = self
+            .type_ids
+            .lookup(Spanned::new(BUILTIN_I64, None))
+            .unwrap();
+
+        let intern_val = if is_symbolic {
+            quote::quote!(uf.containers.#arena_field.intern_sym(&mut uf.#uf_field, val))
+        } else {
+            quote::quote!(uf.containers.#arena_field.intern_prim(val))
+        };
+        let canon_self = |v: &syn::Ident| {
+            if is_symbolic {
+                quote::quote!(let #v = uf.#uf_field.find(#v);)
+            } else {
+                quote::quote!()
+            }
+        };
+
+        match kind {
+            lir::ContainerKind::Vec(elem_ty_id) => {
+                let elem_ty = self.rust_type_tokens(elem_ty_id);
+                let v_id = quote::format_ident!("v");
+                let a_id = quote::format_ident!("a");
+                let b_id = quote::format_ident!("b");
+                let x_id = quote::format_ident!("x");
+                let e_id = quote::format_ident!("e");
+                let canon_v = canon_self(&v_id);
+                let canon_a = canon_self(&a_id);
+                let canon_b = canon_self(&b_id);
+                let canon_x = self.canon_var_tokens(elem_ty_id, &x_id);
+                let canon_e = self.canon_var_tokens(elem_ty_id, &e_id);
+
+                let fn_empty = quote::format_ident!("oatlog_vec_empty_{snake_name}");
+                self.register_uf_prim(
+                    "vec-empty",
+                    vec![sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_empty(uf: &mut Unification) -> std::option::IntoIter<(#sort_ty,)> {
+                            let val = Vec::new();
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_singleton = quote::format_ident!("oatlog_vec_singleton_{snake_name}");
+                self.register_uf_prim(
+                    "vec-singleton",
+                    vec![elem_ty_id, sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_singleton(uf: &mut Unification, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                            #canon_x
+                            let val = vec![#x_id];
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_push = quote::format_ident!("oatlog_vec_push_{snake_name}");
+                self.register_uf_prim(
+                    "vec-push",
+                    vec![sort_ty_id, elem_ty_id, sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_push(uf: &mut Unification, #v_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                            #canon_v
+                            #canon_x
+                            let mut val = uf.containers.#arena_field.get(#v_id).to_vec();
+                            val.push(#x_id);
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_pop = quote::format_ident!("oatlog_vec_pop_{snake_name}");
+                self.register_uf_prim(
+                    "vec-pop",
+                    vec![sort_ty_id, sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_pop(uf: &mut Unification, #v_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                            #canon_v
+                            let mut val = uf.containers.#arena_field.get(#v_id).to_vec();
+                            if val.pop().is_none() {
+                                return None.into_iter();
+                            }
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_len = quote::format_ident!("oatlog_vec_length_{snake_name}");
+                self.register_uf_prim(
+                    "vec-length",
+                    vec![sort_ty_id, i64_ty],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut, clippy::unwrap_used)]
+                        fn #fn_len(uf: &mut Unification, #v_id: #sort_ty) -> std::option::IntoIter<(i64,)> {
+                            #canon_v
+                            Some((i64::try_from(uf.containers.#arena_field.get(#v_id).len()).unwrap(),)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_get = quote::format_ident!("oatlog_vec_get_{snake_name}");
+                self.register_uf_prim(
+                    "vec-get",
+                    vec![sort_ty_id, i64_ty, elem_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_get(uf: &mut Unification, #v_id: #sort_ty, idx: i64) -> std::option::IntoIter<(#elem_ty,)> {
+                            #canon_v
+                            let Ok(i) = usize::try_from(idx) else { return None.into_iter(); };
+                            let Some(&#x_id) = uf.containers.#arena_field.get(#v_id).get(i) else { return None.into_iter(); };
+                            #canon_x
+                            Some((#x_id,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_set = quote::format_ident!("oatlog_vec_set_{snake_name}");
+                self.register_uf_prim(
+                    "vec-set",
+                    vec![sort_ty_id, i64_ty, elem_ty_id, sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_set(uf: &mut Unification, #v_id: #sort_ty, idx: i64, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                            #canon_v
+                            #canon_x
+                            let Ok(i) = usize::try_from(idx) else { return None.into_iter(); };
+                            let mut val = uf.containers.#arena_field.get(#v_id).to_vec();
+                            if i >= val.len() { return None.into_iter(); }
+                            val[i] = #x_id;
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_append = quote::format_ident!("oatlog_vec_append_{snake_name}");
+                self.register_uf_prim(
+                    "vec-append",
+                    vec![sort_ty_id, sort_ty_id, sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_append(uf: &mut Unification, #a_id: #sort_ty, #b_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                            #canon_a
+                            #canon_b
+                            let mut val = uf.containers.#arena_field.get(#a_id).to_vec();
+                            val.extend_from_slice(uf.containers.#arena_field.get(#b_id));
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_remove = quote::format_ident!("oatlog_vec_remove_{snake_name}");
+                self.register_uf_prim(
+                    "vec-remove",
+                    vec![sort_ty_id, i64_ty, sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_remove(uf: &mut Unification, #v_id: #sort_ty, idx: i64) -> std::option::IntoIter<(#sort_ty,)> {
+                            #canon_v
+                            let Ok(i) = usize::try_from(idx) else { return None.into_iter(); };
+                            let mut val = uf.containers.#arena_field.get(#v_id).to_vec();
+                            if i >= val.len() { return None.into_iter(); }
+                            val.remove(i);
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_contains = quote::format_ident!("oatlog_vec_contains_{snake_name}");
+                self.register_uf_prim(
+                    "vec-contains",
+                    vec![sort_ty_id, elem_ty_id],
+                    false,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_contains(uf: &mut Unification, #v_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<()> {
+                            #canon_v
+                            #canon_x
+                            let found = uf.containers.#arena_field.get(#v_id).iter().any(|&#e_id| {
+                                #canon_e
+                                #e_id == #x_id
+                            });
+                            found.then_some(()).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_not_contains = quote::format_ident!("oatlog_vec_not_contains_{snake_name}");
+                self.register_uf_prim(
+                    "vec-not-contains",
+                    vec![sort_ty_id, elem_ty_id],
+                    false,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_not_contains(uf: &mut Unification, #v_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<()> {
+                            #canon_v
+                            #canon_x
+                            let found = uf.containers.#arena_field.get(#v_id).iter().any(|&#e_id| {
+                                #canon_e
+                                #e_id == #x_id
+                            });
+                            (!found).then_some(()).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+            }
+            lir::ContainerKind::Set(elem_ty_id) => {
+                let elem_ty = self.rust_type_tokens(elem_ty_id);
+                let s_id = quote::format_ident!("s");
+                let a_id = quote::format_ident!("a");
+                let b_id = quote::format_ident!("b");
+                let x_id = quote::format_ident!("x");
+                let e_id = quote::format_ident!("e");
+                let canon_s = canon_self(&s_id);
+                let canon_a = canon_self(&a_id);
+                let canon_b = canon_self(&b_id);
+                let canon_x = self.canon_var_tokens(elem_ty_id, &x_id);
+                let canon_e = self.canon_var_tokens(elem_ty_id, &e_id);
+
+                let fn_empty = quote::format_ident!("oatlog_set_empty_{snake_name}");
+                self.register_uf_prim(
+                    "set-empty",
+                    vec![sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_empty(uf: &mut Unification) -> std::option::IntoIter<(#sort_ty,)> {
+                            let val = std::collections::BTreeSet::new();
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_singleton = quote::format_ident!("oatlog_set_singleton_{snake_name}");
+                self.register_uf_prim(
+                    "set-singleton",
+                    vec![elem_ty_id, sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_singleton(uf: &mut Unification, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                            #canon_x
+                            let mut val = std::collections::BTreeSet::new();
+                            val.insert(#x_id);
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_insert = quote::format_ident!("oatlog_set_insert_{snake_name}");
+                self.register_uf_prim(
+                    "set-insert",
+                    vec![sort_ty_id, elem_ty_id, sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_insert(uf: &mut Unification, #s_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                            #canon_s
+                            #canon_x
+                            let mut val = uf.containers.#arena_field.get(#s_id).clone();
+                            val.insert(#x_id);
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_remove = quote::format_ident!("oatlog_set_remove_{snake_name}");
+                self.register_uf_prim(
+                    "set-remove",
+                    vec![sort_ty_id, elem_ty_id, sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_remove(uf: &mut Unification, #s_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                            #canon_s
+                            #canon_x
+                            let mut val = std::collections::BTreeSet::new();
+                            for &#e_id in uf.containers.#arena_field.get(#s_id) {
+                                #canon_e
+                                if #e_id != #x_id {
+                                    val.insert(#e_id);
+                                }
+                            }
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_union = quote::format_ident!("oatlog_set_union_{snake_name}");
+                self.register_uf_prim(
+                    "set-union",
+                    vec![sort_ty_id, sort_ty_id, sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_union(uf: &mut Unification, #a_id: #sort_ty, #b_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                            #canon_a
+                            #canon_b
+                            let mut val = uf.containers.#arena_field.get(#a_id).clone();
+                            val.extend(uf.containers.#arena_field.get(#b_id).iter().copied());
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_intersect = quote::format_ident!("oatlog_set_intersect_{snake_name}");
+                self.register_uf_prim(
+                    "set-intersect",
+                    vec![sort_ty_id, sort_ty_id, sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_intersect(uf: &mut Unification, #a_id: #sort_ty, #b_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                            #canon_a
+                            #canon_b
+                            let sa = uf.containers.#arena_field.get(#a_id);
+                            let sb = uf.containers.#arena_field.get(#b_id);
+                            let val: std::collections::BTreeSet<#elem_ty> = sa.intersection(sb).copied().collect();
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_diff = quote::format_ident!("oatlog_set_diff_{snake_name}");
+                self.register_uf_prim(
+                    "set-diff",
+                    vec![sort_ty_id, sort_ty_id, sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_diff(uf: &mut Unification, #a_id: #sort_ty, #b_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                            #canon_a
+                            #canon_b
+                            let sa = uf.containers.#arena_field.get(#a_id);
+                            let sb = uf.containers.#arena_field.get(#b_id);
+                            let val: std::collections::BTreeSet<#elem_ty> = sa.difference(sb).copied().collect();
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_contains = quote::format_ident!("oatlog_set_contains_{snake_name}");
+                self.register_uf_prim(
+                    "set-contains",
+                    vec![sort_ty_id, elem_ty_id],
+                    false,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_contains(uf: &mut Unification, #s_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<()> {
+                            #canon_s
+                            #canon_x
+                            let found = uf.containers.#arena_field.get(#s_id).iter().any(|&#e_id| {
+                                #canon_e
+                                #e_id == #x_id
+                            });
+                            found.then_some(()).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_not_contains = quote::format_ident!("oatlog_set_not_contains_{snake_name}");
+                self.register_uf_prim(
+                    "set-not-contains",
+                    vec![sort_ty_id, elem_ty_id],
+                    false,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_not_contains(uf: &mut Unification, #s_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<()> {
+                            #canon_s
+                            #canon_x
+                            let found = uf.containers.#arena_field.get(#s_id).iter().any(|&#e_id| {
+                                #canon_e
+                                #e_id == #x_id
+                            });
+                            (!found).then_some(()).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_len = quote::format_ident!("oatlog_set_length_{snake_name}");
+                self.register_uf_prim(
+                    "set-length",
+                    vec![sort_ty_id, i64_ty],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut, clippy::unwrap_used)]
+                        fn #fn_len(uf: &mut Unification, #s_id: #sort_ty) -> std::option::IntoIter<(i64,)> {
+                            #canon_s
+                            Some((i64::try_from(uf.containers.#arena_field.get(#s_id).len()).unwrap(),)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+            }
+            lir::ContainerKind::Map(key_ty_id, val_ty_id) => {
+                let key_ty = self.rust_type_tokens(key_ty_id);
+                let val_ty = self.rust_type_tokens(val_ty_id);
+                let m_id = quote::format_ident!("m");
+                let k_id = quote::format_ident!("k");
+                let v_id = quote::format_ident!("v");
+                let ek_id = quote::format_ident!("ek");
+                let canon_m = canon_self(&m_id);
+                let canon_k = self.canon_var_tokens(key_ty_id, &k_id);
+                let canon_v = self.canon_var_tokens(val_ty_id, &v_id);
+                let canon_ek = self.canon_var_tokens(key_ty_id, &ek_id);
+
+                let fn_empty = quote::format_ident!("oatlog_map_empty_{snake_name}");
+                self.register_uf_prim(
+                    "map-empty",
+                    vec![sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_empty(uf: &mut Unification) -> std::option::IntoIter<(#sort_ty,)> {
+                            let val = std::collections::BTreeMap::new();
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_insert = quote::format_ident!("oatlog_map_insert_{snake_name}");
+                self.register_uf_prim(
+                    "map-insert",
+                    vec![sort_ty_id, key_ty_id, val_ty_id, sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_insert(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty, #v_id: #val_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                            #canon_m
+                            #canon_k
+                            #canon_v
+                            let mut val = uf.containers.#arena_field.get(#m_id).clone();
+                            val.insert(#k_id, #v_id);
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_remove = quote::format_ident!("oatlog_map_remove_{snake_name}");
+                self.register_uf_prim(
+                    "map-remove",
+                    vec![sort_ty_id, key_ty_id, sort_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_remove(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                            #canon_m
+                            #canon_k
+                            let mut val = std::collections::BTreeMap::new();
+                            for (&#ek_id, &ev) in uf.containers.#arena_field.get(#m_id) {
+                                #canon_ek
+                                if #ek_id != #k_id {
+                                    val.insert(#ek_id, ev);
+                                }
+                            }
+                            Some((#intern_val,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_get = quote::format_ident!("oatlog_map_get_{snake_name}");
+                self.register_uf_prim(
+                    "map-get",
+                    vec![sort_ty_id, key_ty_id, val_ty_id],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_get(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty) -> std::option::IntoIter<(#val_ty,)> {
+                            #canon_m
+                            #canon_k
+                            let found = uf.containers.#arena_field.get(#m_id).iter().find_map(|(&#ek_id, &ev)| {
+                                #canon_ek
+                                (#ek_id == #k_id).then_some(ev)
+                            });
+                            let Some(#v_id) = found else { return None.into_iter(); };
+                            #canon_v
+                            Some((#v_id,)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_contains = quote::format_ident!("oatlog_map_contains_{snake_name}");
+                self.register_uf_prim(
+                    "map-contains",
+                    vec![sort_ty_id, key_ty_id],
+                    false,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_contains(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty) -> std::option::IntoIter<()> {
+                            #canon_m
+                            #canon_k
+                            let found = uf.containers.#arena_field.get(#m_id).keys().any(|&#ek_id| {
+                                #canon_ek
+                                #ek_id == #k_id
+                            });
+                            found.then_some(()).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_not_contains = quote::format_ident!("oatlog_map_not_contains_{snake_name}");
+                self.register_uf_prim(
+                    "map-not-contains",
+                    vec![sort_ty_id, key_ty_id],
+                    false,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                        fn #fn_not_contains(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty) -> std::option::IntoIter<()> {
+                            #canon_m
+                            #canon_k
+                            let found = uf.containers.#arena_field.get(#m_id).keys().any(|&#ek_id| {
+                                #canon_ek
+                                #ek_id == #k_id
+                            });
+                            (!found).then_some(()).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+
+                let fn_len = quote::format_ident!("oatlog_map_length_{snake_name}");
+                self.register_uf_prim(
+                    "map-length",
+                    vec![sort_ty_id, i64_ty],
+                    true,
+                    syn::parse2(quote::quote! {
+                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut, clippy::unwrap_used)]
+                        fn #fn_len(uf: &mut Unification, #m_id: #sort_ty) -> std::option::IntoIter<(i64,)> {
+                            #canon_m
+                            Some((i64::try_from(uf.containers.#arena_field.get(#m_id).len()).unwrap(),)).into_iter()
+                        }
+                    })
+                    .unwrap(),
+                )?;
+            }
+        }
+
+        Ok(sort_ty_id)
     }
 
     /// Add new global variable, anonymous if missing name.
@@ -865,6 +1683,11 @@ impl Parser {
                     inputs.iter().copied().chain(output).collect();
                 let num_columns = columns.len();
 
+                let extract_cost = match &kind {
+                    EggFunctionKind::Constructor { cost, .. } => *cost,
+                    EggFunctionKind::Function { .. } => Some(1),
+                    EggFunctionKind::Relation => None,
+                };
                 let mut insert_only = false;
                 let relation_id = self.hir_relations.push(hir::Relation::table(
                     *name,
@@ -975,6 +1798,7 @@ impl Parser {
                         }
                         EggFunctionKind::Relation => tvec![],
                     },
+                    extract_cost,
                 ));
 
                 self.lang_relations.insert(
@@ -1005,6 +1829,7 @@ impl Parser {
                     fd,
                     syn,
                     ident,
+                    takes_uf,
                 } = indexes[ImplicitRuleId(0)].clone();
 
                 assert!(
@@ -1021,9 +1846,9 @@ impl Parser {
                         let lang_function = LangFunction::new(name, inputs, None, false);
                         let ident = ident.leak();
 
-                        let relation_id = self
-                            .hir_relations
-                            .push(hir::Relation::primitive(columns, *name, None, syn, ident));
+                        let relation_id = self.hir_relations.push(hir::Relation::primitive(
+                            columns, *name, None, syn, ident, takes_uf,
+                        ));
 
                         self.lang_relations.insert(relation_id, lang_function);
 
@@ -1049,6 +1874,7 @@ impl Parser {
                             Some(out_col),
                             syn,
                             ident,
+                            takes_uf,
                         ));
 
                         self.lang_relations.insert(relation_id, lang_function);
@@ -1174,79 +2000,240 @@ impl Parser {
             .lookup(Str::new(name, None))
             .expect("builtin types defined")
     }
+    fn desugar_variadic_expr(expr: &Spanned<Expr>) -> Option<Spanned<Expr>> {
+        let Expr::Call(name, args) = &expr.x else {
+            return None;
+        };
+        let span = expr.span;
+        match **name {
+            "vec-of" => {
+                if args.is_empty() {
+                    Some(Spanned::new(
+                        Expr::Call(Spanned::new("vec-empty", name.span), vec![]),
+                        span,
+                    ))
+                } else {
+                    let mut acc = Spanned::new(
+                        Expr::Call(
+                            Spanned::new("vec-singleton", name.span),
+                            vec![args[0].clone()],
+                        ),
+                        span,
+                    );
+                    for arg in &args[1..] {
+                        acc = Spanned::new(
+                            Expr::Call(Spanned::new("vec-push", name.span), vec![acc, arg.clone()]),
+                            span,
+                        );
+                    }
+                    Some(acc)
+                }
+            }
+            "set-of" => {
+                if args.is_empty() {
+                    Some(Spanned::new(
+                        Expr::Call(Spanned::new("set-empty", name.span), vec![]),
+                        span,
+                    ))
+                } else {
+                    let mut acc = Spanned::new(
+                        Expr::Call(
+                            Spanned::new("set-singleton", name.span),
+                            vec![args[0].clone()],
+                        ),
+                        span,
+                    );
+                    for arg in &args[1..] {
+                        acc = Spanned::new(
+                            Expr::Call(
+                                Spanned::new("set-insert", name.span),
+                                vec![acc, arg.clone()],
+                            ),
+                            span,
+                        );
+                    }
+                    Some(acc)
+                }
+            }
+            _ => None,
+        }
+    }
+    fn eval_toplevel_expr(&mut self, expr: Spanned<Expr>) -> MResult<(GlobalId, TypeId)> {
+        self.eval_toplevel_expr_typed(expr, None)
+    }
+    fn eval_toplevel_expr_typed(
+        &mut self,
+        expr: Spanned<Expr>,
+        expected_ty: Option<TypeId>,
+    ) -> MResult<(GlobalId, TypeId)> {
+        if let Some(desugared) = Self::desugar_variadic_expr(&expr) {
+            return self.eval_toplevel_expr_typed(desugared, expected_ty);
+        }
+        Ok(match expr.x {
+            Expr::Literal(x) => {
+                let compute = ComputeMethod::Literal(*x);
+                let ty = self.literal_type(*x);
+
+                (self.add_global(ty, compute), ty)
+            }
+            Expr::Var(x) => {
+                let id = self.global_variable_names.lookup(x, "global variable")?;
+                (id, self.global_variables[id].ty)
+            }
+            Expr::Call(name, args) => {
+                let possible_ids = self.function_possible_ids.lookup(name, "function")?;
+                // Compute per-argument expected type if all arity/output-compatible candidates agree.
+                let candidates: Vec<RelationId> = possible_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        let f = &self.lang_relations[id];
+                        f.inputs.len() == args.len()
+                            && expected_ty.is_none_or(|exp| f.output == exp)
+                    })
+                    .collect();
+                let arg_expected: Vec<Option<TypeId>> = (0..args.len())
+                    .map(|i| {
+                        let first = candidates
+                            .first()
+                            .map(|id| self.lang_relations[id].inputs[ColumnId(i)])?;
+                        candidates
+                            .iter()
+                            .all(|id| self.lang_relations[id].inputs[ColumnId(i)] == first)
+                            .then_some(first)
+                    })
+                    .collect();
+
+                let (args, arg_ty): (Vec<_>, Vec<_>) = args
+                    .into_iter()
+                    .zip(arg_expected)
+                    .map(|(expr, exp)| self.eval_toplevel_expr_typed(expr, exp))
+                    .collect::<MResult<_>>()?;
+
+                let arg_ty_opt: Vec<_> = arg_ty.iter().copied().map(Some).collect();
+
+                let ids: Vec<_> = possible_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| self.lang_relations[id].check_compatible(&arg_ty_opt, expected_ty))
+                    .collect();
+
+                let inputs_ty_s = arg_ty
+                    .iter()
+                    .map(|ty| *self.types[ty].name)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+
+                match ids.as_slice() {
+                    [id] => {
+                        let compute = ComputeMethod::Function {
+                            function: *id,
+                            args,
+                        };
+                        let ty = self.lang_relations[id].output;
+                        (self.add_global(ty, compute), ty)
+                    }
+                    [] => {
+                        let mut err = bare_!(
+                            name.span,
+                            "{name} has no variant for fn({inputs_ty_s}) -> _"
+                        );
+                        for id in possible_ids {
+                            self.err_function_defined_here(id, &mut err);
+                        }
+                        return Err(err);
+                    }
+                    _ => {
+                        let mut err = bare_!(
+                            name.span,
+                            "{name} multiple possible variants for fn({inputs_ty_s}) -> _"
+                        );
+                        for id in ids {
+                            self.err_function_defined_here(id, &mut err);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        })
+    }
+    fn resolve_toplevel_table_call(
+        &mut self,
+        table: Str,
+        args: Vec<Spanned<Expr>>,
+    ) -> MResult<(RelationId, Vec<GlobalId>)> {
+        let possible_ids = self.function_possible_ids.lookup(table, "table")?;
+        let (arg_globals, arg_ty): (Vec<_>, Vec<_>) = args
+            .into_iter()
+            .map(|expr| self.eval_toplevel_expr(expr))
+            .collect::<MResult<_>>()?;
+        let arg_ty_opt: Vec<_> = arg_ty.iter().copied().map(Some).collect();
+        let ids: Vec<_> = possible_ids
+            .iter()
+            .copied()
+            .filter(|id| self.lang_relations[id].check_compatible(&arg_ty_opt, None))
+            .collect();
+        match ids.as_slice() {
+            [id] => Ok((*id, arg_globals)),
+            [] => Err(bare_!(table.span, "{table} has no matching variant")),
+            _ => Err(bare_!(table.span, "{table} has multiple matching variants")),
+        }
+    }
+    fn lower_schedule(
+        &mut self,
+        schedule: egglog_ast::Schedule,
+        span: Option<QSpan>,
+    ) -> MResult<lir::Schedule> {
+        register_span!(span);
+        Ok(match schedule {
+            egglog_ast::Schedule::Run(egglog_ast::RunConfig { ruleset, until }) => {
+                if let Some(rs) = ruleset {
+                    if !self.rulesets.contains_key(&rs) {
+                        return err!("unknown ruleset");
+                    }
+                }
+                let until_id = match until {
+                    Some(facts) => Some(self.add_check_query(facts, span)?),
+                    None => None,
+                };
+                lir::Schedule::Run {
+                    ruleset: ruleset.map(|x| *x),
+                    until: until_id,
+                }
+            }
+            egglog_ast::Schedule::Repeat(count, inner) => {
+                let inner = self.lower_schedule(*inner, span)?;
+                lir::Schedule::Repeat(count, Box::new(inner))
+            }
+            egglog_ast::Schedule::Saturate(inner) => {
+                let inner = self.lower_schedule(*inner, span)?;
+                lir::Schedule::Saturate(Box::new(inner))
+            }
+            egglog_ast::Schedule::Sequence(items) => {
+                let mut seq = Vec::with_capacity(items.len());
+                for item in items {
+                    seq.push(self.lower_schedule(item.x, item.span)?);
+                }
+                lir::Schedule::Seq(seq)
+            }
+        })
+    }
+    fn add_check_query(
+        &mut self,
+        facts: Vec<Spanned<egglog_ast::Fact>>,
+        span: Option<QSpan>,
+    ) -> MResult<usize> {
+        let rule = compile_rule::build_check_rule(self, facts, span)?;
+        let id = self.check_rules.len();
+        self.check_rules.push(rule);
+        Ok(id)
+    }
     fn add_toplevel_binding(
         &mut self,
         binding_name: Option<Str>,
         expr: Spanned<Expr>,
     ) -> MResult<()> {
-        // only performs forward type inference.
-        fn parse(parser: &mut Parser, expr: Spanned<Expr>) -> MResult<(GlobalId, TypeId)> {
-            Ok(match expr.x {
-                Expr::Literal(x) => {
-                    let compute = ComputeMethod::Literal(*x);
-                    let ty = parser.literal_type(*x);
-
-                    (parser.add_global(ty, compute), ty)
-                }
-                Expr::Var(x) => {
-                    let id = parser.global_variable_names.lookup(x, "global variable")?;
-                    (id, parser.global_variables[id].ty)
-                }
-                Expr::Call(name, args) => {
-                    let possible_ids = parser.function_possible_ids.lookup(name, "function")?;
-                    let (args, arg_ty): (Vec<_>, Vec<_>) = args
-                        .into_iter()
-                        .map(|expr| parse(parser, expr))
-                        .collect::<MResult<_>>()?;
-
-                    let arg_ty_opt: Vec<_> = arg_ty.iter().copied().map(Some).collect();
-
-                    let ids: Vec<_> = possible_ids
-                        .iter()
-                        .copied()
-                        .filter(|id| parser.lang_relations[id].check_compatible(&arg_ty_opt, None))
-                        .collect();
-
-                    let inputs_ty_s = arg_ty
-                        .iter()
-                        .map(|ty| *parser.types[ty].name)
-                        .collect::<Vec<_>>()
-                        .join(" ");
-
-                    match ids.as_slice() {
-                        [id] => {
-                            let compute = ComputeMethod::Function {
-                                function: *id,
-                                args,
-                            };
-                            let ty = parser.lang_relations[id].output;
-                            (parser.add_global(ty, compute), ty)
-                        }
-                        [] => {
-                            let mut err = bare_!(
-                                name.span,
-                                "{name} has no variant for fn({inputs_ty_s}) -> _"
-                            );
-                            for id in possible_ids {
-                                parser.err_function_defined_here(id, &mut err);
-                            }
-                            return Err(err);
-                        }
-                        _ => {
-                            let mut err = bare_!(
-                                name.span,
-                                "{name} multiple possible variants for fn({inputs_ty_s}) -> _"
-                            );
-                            for id in ids {
-                                parser.err_function_defined_here(id, &mut err);
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
-            })
-        }
-        let (id, _ty) = parse(self, expr)?;
+        let (id, _ty) = self.eval_toplevel_expr(expr)?;
         if let Some(binding_name) = binding_name {
             self.add_global_binding(binding_name, id)?;
         }
@@ -1368,6 +2355,9 @@ mod compile_rule {
     }
     impl Flatten<'_> {
         fn flatten(&mut self, expr: &Spanned<Expr>) -> VariableId {
+            if let Some(desugared) = Parser::desugar_variadic_expr(expr) {
+                return self.flatten(&desugared);
+            }
             let span = expr.span;
             match &expr.x {
                 Expr::Literal(x) => {
@@ -1388,8 +2378,10 @@ mod compile_rule {
                 }
                 Expr::Var(s) => {
                     if let Some(&global_id) = self.parser.global_variable_names.get(s) {
-                        let relation_id = self.parser.global_variables[&global_id].relation_id;
-                        let _: VariableId = self.type_uf.0.push(None);
+                        let global = &self.parser.global_variables[&global_id];
+                        let relation_id = global.relation_id;
+                        let ty = global.ty;
+                        let _: VariableId = self.type_uf.0.push(Some(ty));
                         let _: VariableId = self.spans.push(span);
                         let _: VariableId = self.labels.push(**s);
                         self.flattened.push(FlatExpr::Possible(
@@ -1460,6 +2452,14 @@ mod compile_rule {
         }
     }
 
+    pub(crate) fn build_check_rule(
+        parser: &mut Parser,
+        facts: Vec<span::Spanned<egglog_ast::Fact>>,
+        span: Option<QSpan>,
+    ) -> MResult<hir::SymbolicRule> {
+        build_rule_inner(parser, None, None, facts, Vec::new(), true, span)
+    }
+
     pub(crate) fn add_rule(
         parser: &mut Parser,
         name: Option<Str>,
@@ -1468,6 +2468,20 @@ mod compile_rule {
         actions: Vec<span::Spanned<egglog_ast::Action>>,
         span: Option<QSpan>,
     ) -> MResult<()> {
+        let rule = build_rule_inner(parser, name, ruleset, facts, actions, false, span)?;
+        parser.symbolic_rules.push(rule);
+        Ok(())
+    }
+
+    fn build_rule_inner(
+        parser: &mut Parser,
+        name: Option<Str>,
+        ruleset: Option<Str>,
+        facts: Vec<span::Spanned<egglog_ast::Fact>>,
+        actions: Vec<span::Spanned<egglog_ast::Action>>,
+        check_match: bool,
+        span: Option<QSpan>,
+    ) -> MResult<hir::SymbolicRule> {
         if let Some(rs) = ruleset {
             if !parser.rulesets.contains_key(&rs) {
                 let name = *rs;
@@ -1502,6 +2516,8 @@ mod compile_rule {
         let mut action_union = vec![];
         let mut promote_insert = BTreeSet::new();
         let mut subsume_actions = BTreeSet::new();
+        let mut delete_actions = BTreeSet::new();
+        let mut action_panics = vec![];
         for action in actions {
             register_span!(action.span);
             match action.x {
@@ -1522,7 +2538,9 @@ mod compile_rule {
                     let res = flat.flatten(&result);
                     to_merge.push((id, res, span!()));
                 }
-                egglog_ast::Action::Panic { .. } => return err!("panic not implemented"),
+                egglog_ast::Action::Panic { message } => {
+                    action_panics.push(*message);
+                }
                 egglog_ast::Action::Union { lhs, rhs } => {
                     let lhs = flat.flatten(&lhs);
                     let rhs = flat.flatten(&rhs);
@@ -1535,14 +2553,18 @@ mod compile_rule {
                     table,
                     args,
                     change,
-                } => match change {
-                    egglog_ast::Change::Subsume => {
-                        let id: VariableId =
-                            flat.flatten(&spanned!(Expr::Call(table, args.clone())));
-                        subsume_actions.insert(id);
+                } => {
+                    let id: VariableId =
+                        flat.flatten(&spanned!(Expr::Call(table, args.clone())));
+                    match change {
+                        egglog_ast::Change::Subsume => {
+                            subsume_actions.insert(id);
+                        }
+                        egglog_ast::Change::Delete => {
+                            delete_actions.insert(id);
+                        }
                     }
-                    egglog_ast::Change::Delete => return err!("delete not implemented"),
-                },
+                }
                 egglog_ast::Action::Extract { .. } => {
                     return err!("extract action will not be implemented");
                 }
@@ -1617,9 +2639,12 @@ mod compile_rule {
         })?;
         let mut action_inserts = Vec::new();
         let mut action_subsumes = Vec::new();
+        let mut action_deletes = Vec::new();
         foreach_resolved(parser, &flattened, &type_uf, n_fact..n, |i, f, args| {
             if subsume_actions.contains(&i) {
                 action_subsumes.push((f, args.clone(), spans[i]));
+            } else if delete_actions.contains(&i) {
+                action_deletes.push((f, args.clone(), spans[i]));
             } else {
                 action_inserts.push((f, args.clone(), i));
             }
@@ -1630,6 +2655,15 @@ mod compile_rule {
                 return Err(bare_!(
                     span,
                     "subsume is only supported on constructors and functions"
+                ));
+            }
+        }
+        for &(relation, _, span) in &action_deletes {
+            let rel = &parser.hir_relations[relation];
+            if !matches!(rel.kind, hir::RelationTy::Table) {
+                return Err(bare_!(
+                    span,
+                    "delete is only supported on table relations"
                 ));
             }
         }
@@ -1674,13 +2708,17 @@ mod compile_rule {
                 .into_iter()
                 .map(|(relation, args, _)| (relation, args))
                 .collect(),
+            action_delete: action_deletes
+                .into_iter()
+                .map(|(relation, args, _)| (relation, args))
+                .collect(),
+            action_panics,
+            check_match,
             src: span.map_or("", |x| x.text_compact),
         }
         .build();
 
-        parser.symbolic_rules.push(rule);
-
-        Ok(())
+        Ok(rule)
     }
 
     fn foreach_resolved(

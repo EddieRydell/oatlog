@@ -112,6 +112,9 @@ pub(crate) struct Trie {
     actions: Vec<Atom>,
     unify: Vec<(VariableId, VariableId)>,
     subsume: Vec<(RelationId, TVec<ColumnId, VariableId>)>,
+    delete: Vec<(RelationId, TVec<ColumnId, VariableId>)>,
+    panics: Vec<&'static str>,
+    check_match: bool,
     map: BTreeMap<TrieLink, Trie>,
 }
 
@@ -273,6 +276,9 @@ mod construction {
         action: Vec<Atom>,
         unify: Vec<(VariableId, VariableId)>,
         subsume: Vec<(RelationId, TVec<ColumnId, VariableId>)>,
+        delete: Vec<(RelationId, TVec<ColumnId, VariableId>)>,
+        panics: Vec<&'static str>,
+        check_match: bool,
         // remaining semi-join
         semi: Vec<Atom>,
     }
@@ -284,6 +290,9 @@ mod construction {
                 action,
                 unify,
                 subsume,
+                delete,
+                panics: _,
+                check_match: _,
                 semi,
                 meta: _,
             } = self;
@@ -294,6 +303,7 @@ mod construction {
                 .chain(semi.iter().flat_map(|x| x.columns.iter().copied()))
                 .chain(unify.iter().copied().flat_map(|(a, b)| [a, b]))
                 .chain(subsume.iter().flat_map(|(_, cols)| cols.iter().copied()))
+                .chain(delete.iter().flat_map(|(_, cols)| cols.iter().copied()))
                 .collect()
         }
         fn map_v(self, mut f: impl FnMut(VariableId) -> VariableId) -> Self {
@@ -302,6 +312,9 @@ mod construction {
                 action,
                 unify,
                 subsume,
+                delete,
+                panics,
+                check_match,
                 semi,
                 meta,
             } = self;
@@ -313,6 +326,12 @@ mod construction {
                     .into_iter()
                     .map(|(rel, cols)| (rel, cols.map(|&v| f(v))))
                     .collect(),
+                delete: delete
+                    .into_iter()
+                    .map(|(rel, cols)| (rel, cols.map(|&v| f(v))))
+                    .collect(),
+                panics,
+                check_match,
                 semi: semi.into_iter().map(|x| x.map_columns(&mut f)).collect(),
                 meta,
             }
@@ -354,6 +373,9 @@ mod construction {
                      atoms,
                      unify,
                      subsume,
+                     delete,
+                     panics,
+                     check_match,
                      variables: local_variables,
                  }| {
                     let n = variables.len();
@@ -367,6 +389,11 @@ mod construction {
                         .into_iter()
                         .map(|(rel, cols)| (rel, cols.map(|&v| f(v))))
                         .collect();
+                    let delete: Vec<_> = delete
+                        .into_iter()
+                        .map(|(rel, cols)| (rel, cols.map(|&v| f(v))))
+                        .collect();
+                    let panics: Vec<_> = panics.into_iter().collect();
                     variables.extend(local_variables);
                     Rule {
                         meta,
@@ -374,6 +401,9 @@ mod construction {
                         action,
                         unify,
                         subsume,
+                        delete,
+                        panics,
+                        check_match,
                         semi: vec![],
                     }
                 },
@@ -476,6 +506,9 @@ mod construction {
         let mut actions = vec![];
         let mut unify = vec![];
         let mut subsume = vec![];
+        let mut delete = vec![];
+        let mut panics = vec![];
+        let mut check_match = false;
         let mut meta = vec![];
 
         for Rule {
@@ -483,6 +516,9 @@ mod construction {
             action: action_,
             unify: unify_,
             subsume: subsume_,
+            delete: delete_,
+            panics: panics_,
+            check_match: check_match_,
             semi: _,
             meta: meta_,
         } in finished
@@ -490,6 +526,9 @@ mod construction {
             actions.extend(action_);
             unify.extend(unify_);
             subsume.extend(subsume_);
+            delete.extend(delete_);
+            panics.extend(panics_);
+            check_match |= check_match_;
             meta.push(meta_);
         }
 
@@ -507,6 +546,9 @@ mod construction {
             actions,
             unify,
             subsume,
+            delete,
+            panics,
+            check_match,
             map,
             bound_premise: ctx.bound_premise,
             meta,
@@ -811,7 +853,7 @@ mod construction {
                     hir::RelationTy::Global { id: _ } => {
                         score = score.max(Global);
                     }
-                    hir::RelationTy::Primitive { syn: _, ident: _ } => {
+                    hir::RelationTy::Primitive { .. } => {
                         let Some(entry) = atom.entry else {
                             panic!("primitive premise atoms must use entry");
                         };
@@ -1180,6 +1222,9 @@ mod lowering {
             actions,
             unify,
             subsume,
+            delete,
+            panics,
+            check_match,
             map,
             bound_premise,
             meta,
@@ -1234,6 +1279,12 @@ mod lowering {
                 relation: *relation,
                 args: args.clone(),
             }))
+            .chain(delete.iter().map(|(relation, args)| lir::Action::Delete {
+                relation: *relation,
+                args: args.clone(),
+            }))
+            .chain(panics.iter().copied().map(lir::Action::Panic))
+            .chain(check_match.then_some(lir::Action::CheckMatch))
             .collect();
 
         let mut premises = match link {
@@ -1478,8 +1529,8 @@ mod lowering {
             let premise = premises.pop().unwrap();
             lir::RuleTrie {
                 premise,
-                meta: (then.is_empty() && !meta.is_empty())
-                    .then(|| &*meta.iter().map(|x| x.src).join("\n").leak()),
+                meta: (!actions.is_empty() && !meta.is_empty())
+                    .then(|| &*meta.iter().map(|x| x.name.unwrap_or(x.src)).join("\n").leak()),
                 actions,
                 then,
             }

@@ -893,11 +893,12 @@ mod parse {
     }
     fn parse_variant(x: SexpSpan) -> MResult<Spanned<Variant>> {
         register_span!(x.span);
-        usage!("(<name> <args>* <:cost <cost>>?)", {
+        usage!("(<name> <args>* <:cost <cost> | :unextractable>?)", {
             let (name, tail) = x.call("variant")?;
             pattern!(tail,
                 [(types @ ..  parse_atom), (Atom ":cost"), (Uint cost)] => { Variant { name, types, cost: Some(*cost) } }
-                [(types @ ..  parse_atom)] => { Variant { name, types, cost: None } }
+                [(types @ ..  parse_atom), (Atom ":unextractable")] => { Variant { name, types, cost: None } }
+                [(types @ ..  parse_atom)] => { Variant { name, types, cost: Some(1) } }
             )
         })
     }

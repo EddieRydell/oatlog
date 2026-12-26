@@ -30,9 +30,29 @@ pub(crate) struct RulesetPlan {
 }
 
 #[derive(Debug)]
+pub(crate) struct CheckPlan {
+    pub(crate) rule_variables: TVec<VariableId, VariableData>,
+    pub(crate) rule_tries: Vec<RuleTrie>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ContainerKind {
+    Vec(TypeId),
+    Set(TypeId),
+    Map(TypeId, TypeId),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ContainerSpec {
+    pub(crate) ty: TypeId,
+    pub(crate) kind: ContainerKind,
+}
+
+#[derive(Debug)]
 pub(crate) struct Theory {
     pub(crate) name: Option<&'static str>,
     pub(crate) types: TVec<TypeId, TypeData>,
+    pub(crate) containers: Vec<ContainerSpec>,
     // TODO loke: not all HIR relations become LIR relations, so the `RelationId` keyspace changes
     // between HIR and LIR. We should actually implement this, not do this `Option` hack.
     // TODO erik: is it actually critical that we have a contagious keyspace? We can just use a
@@ -42,7 +62,20 @@ pub(crate) struct Theory {
     pub(crate) global_variable_types: TVec<GlobalId, TypeId>,
     pub(crate) rule_tries: Vec<RuleTrie>,
     pub(crate) named_rulesets: Vec<RulesetPlan>,
+    pub(crate) check_plans: Vec<CheckPlan>,
     pub(crate) initial: Vec<Initial>,
+    pub(crate) interner: crate::runtime::StringIntern,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Schedule {
+    Run {
+        ruleset: Option<&'static str>,
+        until: Option<usize>,
+    },
+    Repeat(u64, Box<Schedule>),
+    Saturate(Box<Schedule>),
+    Seq(Vec<Schedule>),
 }
 
 #[derive(Debug, Clone)]
@@ -51,29 +84,37 @@ pub(crate) enum Initial {
         ruleset: Option<&'static str>,
         steps: NonZeroU64,
     },
+    RunSchedule(Schedule),
     ComputeGlobal {
         global_id: GlobalId,
         compute: GlobalCompute,
     },
-    // assert that rule matches database.
-    // Check {
-    //     ...
-    // }
-    // assert that rule does not match the database.
-    // Fail {
-    //     ...
-    // }
+    Union(GlobalId, GlobalId),
+    Set {
+        relation: RelationId,
+        args: Vec<GlobalId>,
+    },
+    Subsume {
+        relation: RelationId,
+        args: Vec<GlobalId>,
+    },
+    Delete {
+        relation: RelationId,
+        args: Vec<GlobalId>,
+    },
+    Check {
+        check_id: usize,
+        expect_fail: bool,
+        src: &'static str,
+    },
+    Push(u64),
+    Pop(u64),
+    Panic(&'static str),
 }
 impl Initial {
     pub(crate) fn run(ruleset: Option<&'static str>, steps: NonZeroU64) -> Self {
         Self::Run { ruleset, steps }
     }
-    // fn global_literal(id: GlobalId, literal: Literal) -> Self {
-    //     todo!()
-    // }
-    // fn global_call(id: GlobalId, relation: RelationId, args: Vec<GlobalId>) -> Self {
-    //     todo!()
-    // }
 }
 
 #[derive(Debug)]
@@ -128,6 +169,8 @@ impl RelationData {
         columns: TVec<ColumnId, TypeId>,
         index_to_info: TVec<IndexId, IndexInfo>,
         can_subsume: bool,
+        can_delete: bool,
+        extract_cost: Option<u64>,
     ) -> Self {
         Self {
             name,
@@ -135,6 +178,8 @@ impl RelationData {
             kind: RelationKind::Table {
                 index_to_info,
                 can_subsume,
+                can_delete,
+                extract_cost,
             },
         }
     }
@@ -151,11 +196,16 @@ impl RelationData {
         columns: TVec<ColumnId, TypeId>,
         codegen: proc_macro2::TokenStream,
         out_col: Option<ColumnId>,
+        takes_uf: bool,
     ) -> Self {
         Self {
             name: ident,
             columns,
-            kind: RelationKind::Primitive { codegen, out_col },
+            kind: RelationKind::Primitive {
+                codegen,
+                out_col,
+                takes_uf,
+            },
         }
     }
 
@@ -177,6 +227,10 @@ pub enum RelationKind {
         index_to_info: TVec<IndexId, IndexInfo>,
         /// Whether any rule subsumes rows in this table.
         can_subsume: bool,
+        /// Whether any rule or initial action deletes rows from this table.
+        can_delete: bool,
+        /// Extraction cost (`None` means `:unextractable`).
+        extract_cost: Option<u64>,
     },
     Global {
         id: GlobalId,
@@ -184,6 +238,7 @@ pub enum RelationKind {
     Primitive {
         codegen: proc_macro2::TokenStream,
         out_col: Option<ColumnId>,
+        takes_uf: bool,
     },
 }
 
@@ -352,6 +407,13 @@ pub(crate) enum Action {
         relation: RelationId,
         args: TVec<ColumnId, VariableId>,
     },
+    /// Delete tuple by key columns (or all columns for a non-FD relation).
+    Delete {
+        relation: RelationId,
+        args: TVec<ColumnId, VariableId>,
+    },
+    /// Record that a `(check ...)` / `:until` query matched and break early.
+    CheckMatch,
     /// Panic in the generated rust code.
     #[allow(unused)]
     Panic(&'static str),
@@ -380,12 +442,15 @@ impl Theory {
                 let Theory {
                     name,
                     types,
+                    containers: _,
                     relations,
                     rule_variables,
                     global_variable_types,
                     rule_tries,
                     named_rulesets,
+                    check_plans: _,
                     initial,
+                    interner: _,
                 } = self.0;
                 let mut dbg = f.debug_struct("Theory");
                 dbg.field("name", name)
@@ -453,6 +518,8 @@ impl Theory {
                     RelationKind::Table {
                         index_to_info,
                         can_subsume: _,
+                        can_delete: _,
+                        extract_cost: _,
                     } => f
                         .debug_struct("Table")
                         .field(
@@ -519,6 +586,7 @@ impl Theory {
                     RelationKind::Primitive {
                         codegen: _,
                         out_col: _,
+                        takes_uf: _,
                     } => {
                         write!(f, "{:?}", DbgStr(["Primitive".to_string()]))
                     }
@@ -661,6 +729,19 @@ impl Theory {
                             ])
                         )
                     }
+                    Action::Delete { relation, args } => {
+                        write!(
+                            f,
+                            "{:?}",
+                            DbgStr([
+                                "Action::Delete".to_string(),
+                                format!("{relation}({})", args.iter().join(", "))
+                            ])
+                        )
+                    }
+                    Action::CheckMatch => {
+                        write!(f, "{:?}", DbgStr(["Action::CheckMatch".to_string()]))
+                    }
                     Action::Panic(msg) => {
                         write!(f, "{:?}", DbgStr(["Panic".to_string(), (*msg).to_string()]))
                     }
@@ -677,11 +758,43 @@ impl Theory {
                         }
                         dbg.field("steps", steps).finish()
                     }
+                    Initial::RunSchedule(schedule) => {
+                        f.debug_tuple("RunSchedule").field(schedule).finish()
+                    }
                     Initial::ComputeGlobal { global_id, compute } => f
                         .debug_struct("ComputeGlobal")
                         .field("global_id", global_id)
                         .field("compute", &DbgStr([format!("{compute:?}")]))
                         .finish(),
+                    Initial::Union(a, b) => f.debug_tuple("Union").field(a).field(b).finish(),
+                    Initial::Set { relation, args } => f
+                        .debug_struct("Set")
+                        .field("relation", relation)
+                        .field("args", args)
+                        .finish(),
+                    Initial::Subsume { relation, args } => f
+                        .debug_struct("Subsume")
+                        .field("relation", relation)
+                        .field("args", args)
+                        .finish(),
+                    Initial::Delete { relation, args } => f
+                        .debug_struct("Delete")
+                        .field("relation", relation)
+                        .field("args", args)
+                        .finish(),
+                    Initial::Check {
+                        check_id,
+                        expect_fail,
+                        src,
+                    } => f
+                        .debug_struct("Check")
+                        .field("check_id", check_id)
+                        .field("expect_fail", expect_fail)
+                        .field("src", src)
+                        .finish(),
+                    Initial::Push(count) => f.debug_tuple("Push").field(count).finish(),
+                    Initial::Pop(count) => f.debug_tuple("Pop").field(count).finish(),
+                    Initial::Panic(msg) => f.debug_tuple("Panic").field(msg).finish(),
                 }
             }
         }

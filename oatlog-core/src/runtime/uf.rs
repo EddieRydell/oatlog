@@ -6,7 +6,8 @@ use crate::runtime::EclassRepr;
 
 /// The main union-find.
 /// Per eclass state.
-#[derive(Default)]
+#[derive(Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UnionFind<T> {
     /// `repr[i] == 0` for roots.
     /// Parent of `i` is `i-repr[i]` otherwise.
@@ -73,6 +74,20 @@ impl<T: EclassRepr> UnionFind<T> {
     #[inline]
     pub fn find(&mut self, t: T) -> T {
         T::new(self.find_inner(t.inner()))
+    }
+    /// Non-mutating find for read-only `&self` lookups.
+    #[inline]
+    #[must_use]
+    pub fn find_const(&self, t: T) -> T {
+        let mut i = t.inner();
+        assert!((i as usize) < self.repr.len(), "out of bounds uf access");
+        loop {
+            let parent = self.repr[i as usize];
+            if parent == i {
+                return T::new(i);
+            }
+            i = parent;
+        }
     }
     /// Sugar
     #[inline]

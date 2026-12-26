@@ -26,9 +26,11 @@ pub(crate) struct Theory {
     /// Name of final struct
     pub(crate) name: Option<&'static str>,
     pub(crate) types: TVec<TypeId, Type>,
+    pub(crate) containers: Vec<lir::ContainerSpec>,
 
     pub(crate) symbolic_rules: Vec<SymbolicRule>,
     pub(crate) rulesets: Vec<&'static str>,
+    pub(crate) check_rules: Vec<SymbolicRule>,
 
     pub(crate) relations: TVec<RelationId, Relation>,
 
@@ -259,6 +261,8 @@ pub(crate) struct Relation {
 
     /// Types of columns
     pub(crate) columns: TVec<ColumnId, TypeId>,
+    /// Extraction cost (`None` means `:unextractable`).
+    pub(crate) extract_cost: Option<u64>,
 }
 impl Relation {
     /// Given the variables in two atoms, and the functional dependencies (`implicit_rules`)
@@ -291,6 +295,7 @@ impl Relation {
         name: &'static str,
         columns: TVec<ColumnId, TypeId>,
         implicit_rules: TVec<ImplicitRuleId, ImplicitRule>,
+        extract_cost: Option<u64>,
     ) -> Self {
         Self {
             name,
@@ -298,6 +303,7 @@ impl Relation {
             implicit_rules,
             invariant_permutations: InvariantPermutationSubgroup::new_identity(),
             columns,
+            extract_cost,
         }
     }
     pub(crate) fn primitive(
@@ -306,6 +312,7 @@ impl Relation {
         out_col: Option<ColumnId>,
         syn: syn::ItemFn,
         ident: &'static str,
+        takes_uf: bool,
     ) -> Self {
         Self {
             name,
@@ -316,9 +323,11 @@ impl Relation {
             kind: RelationTy::Primitive {
                 syn: syn.to_token_stream(),
                 ident,
+                takes_uf,
             },
             invariant_permutations: InvariantPermutationSubgroup::new_identity(),
             columns,
+            extract_cost: None,
         }
     }
     pub(crate) fn forall(name: &'static str, ty: TypeId) -> Self {
@@ -330,6 +339,7 @@ impl Relation {
             implicit_rules: TVec::new(),
             invariant_permutations: InvariantPermutationSubgroup::new_identity(),
             columns,
+            extract_cost: None,
         }
     }
     pub(crate) fn global(name: &'static str, id: GlobalId, ty: TypeId) -> Self {
@@ -341,6 +351,7 @@ impl Relation {
             implicit_rules: tvec![ImplicitRule::new_panic(ColumnId(0), 1)],
             invariant_permutations: InvariantPermutationSubgroup::new_identity(),
             columns,
+            extract_cost: None,
         }
     }
     /// Whether it is sound to turn entry on this into an insert.
@@ -401,6 +412,8 @@ pub(crate) enum RelationTy {
         syn: proc_macro2::TokenStream,
         /// Name of rust function to call.
         ident: &'static str,
+        /// Whether this primitive requires `&mut Unification` as its first argument.
+        takes_uf: bool,
     },
     /// Conceptually a database view for everything with this type.
     /// Supports iteration (lookup desugars to no-op, since mentioning the key implies that it exists)
@@ -580,6 +593,12 @@ pub(crate) struct SymbolicRule {
     pub(crate) unify: UF<VariableId>,
     /// Constructor/function keys to subsume in actions.
     pub(crate) subsume: BTreeSet<(RelationId, TVec<ColumnId, VariableId>)>,
+    /// Table keys (or full rows for non-FD relations) to delete in actions.
+    pub(crate) delete: BTreeSet<(RelationId, TVec<ColumnId, VariableId>)>,
+    /// Explicit panic messages triggered when rule matches.
+    pub(crate) panics: BTreeSet<&'static str>,
+    /// True when this rule represents a `(check ...)` / `:until` query.
+    pub(crate) check_match: bool,
     pub(crate) variables: TVec<VariableId, VariableMeta>,
 }
 impl SymbolicRule {
@@ -732,7 +751,15 @@ impl SymbolicRule {
                     .iter()
                     .map(|(rel, cols)| (*rel, cols.map(|&v| final_map[v].unwrap())))
                     .collect();
+                let dx: BTreeSet<(RelationId, TVec<ColumnId, VariableId>)> = self
+                    .delete
+                    .iter()
+                    .map(|(rel, cols)| (*rel, cols.map(|&v| final_map[v].unwrap())))
+                    .collect();
                 sx == other.subsume
+                    && dx == other.delete
+                    && self.panics == other.panics
+                    && self.check_match == other.check_match
             },
         );
 
@@ -1230,6 +1257,11 @@ impl SymbolicRule {
                         .iter()
                         .flat_map(|(_, cols)| cols.iter().map(|&v| to_merge.find(v))),
                 )
+                .chain(
+                    self.delete
+                        .iter()
+                        .flat_map(|(_, cols)| cols.iter().map(|&v| to_merge.find(v))),
+                )
                 .collect();
             let mut n: usize = 0;
             let old_to_new: BTreeMap<VariableId, VariableId> = to_merge
@@ -1246,6 +1278,11 @@ impl SymbolicRule {
 
         let subsume: BTreeSet<(RelationId, TVec<ColumnId, VariableId>)> = self
             .subsume
+            .into_iter()
+            .map(|(relation, cols)| (relation, cols.map(|&v| old_to_new[&to_merge.find(v)])))
+            .collect();
+        let delete: BTreeSet<(RelationId, TVec<ColumnId, VariableId>)> = self
+            .delete
             .into_iter()
             .map(|(relation, cols)| (relation, cols.map(|&v| old_to_new[&to_merge.find(v)])))
             .collect();
@@ -1280,6 +1317,9 @@ impl SymbolicRule {
                     }),
             ),
             subsume,
+            delete,
+            panics: self.panics,
+            check_match: self.check_match,
             variables: TVec::from_iter_unordered(
                 to_merge
                     .iter_roots()
@@ -1349,6 +1389,12 @@ pub(crate) struct RuleArgs {
     pub(crate) action_unify: Vec<(VariableId, VariableId)>,
     /// Key columns to subsume when action is triggered.
     pub(crate) action_subsume: Vec<(RelationId, Vec<VariableId>)>,
+    /// Key columns (or full rows) to delete when action is triggered.
+    pub(crate) action_delete: Vec<(RelationId, Vec<VariableId>)>,
+    /// Explicit panic messages when action is triggered.
+    pub(crate) action_panics: Vec<&'static str>,
+    /// True for `(check ...)` / `:until` query rules.
+    pub(crate) check_match: bool,
 }
 impl RuleArgs {
     pub(crate) fn build(self) -> SymbolicRule {
@@ -1414,6 +1460,19 @@ impl RuleArgs {
             })
             .collect();
 
+        let delete = self
+            .action_delete
+            .into_iter()
+            .map(|(relation, args)| {
+                (
+                    relation,
+                    args.into_iter().map(|v| to_merge.find(v)).collect(),
+                )
+            })
+            .collect();
+
+        let panics = self.action_panics.into_iter().collect();
+
         let variables = to_merge
             .iter_all()
             .map(|(_, _, meta)| meta)
@@ -1425,6 +1484,9 @@ impl RuleArgs {
             atoms,
             unify,
             subsume,
+            delete,
+            panics,
+            check_match: self.check_match,
             variables,
         }
     }
@@ -1434,6 +1496,11 @@ impl Theory {
     pub(crate) fn optimize(mut self, config: Configuration) -> Self {
         self.symbolic_rules = self
             .symbolic_rules
+            .into_iter()
+            .map(|rule| rule.optimize(&self.relations))
+            .collect();
+        self.check_rules = self
+            .check_rules
             .into_iter()
             .map(|rule| rule.optimize(&self.relations))
             .collect();
@@ -1496,11 +1563,14 @@ impl Theory {
                 relations_to_keep[rel] = true;
             }
         }
-        for rule in &self.symbolic_rules {
+        for rule in self.symbolic_rules.iter().chain(self.check_rules.iter()) {
             rule.atoms
                 .iter()
                 .for_each(|Atom { relation, .. }| relations_to_keep[relation] = true);
             rule.subsume
+                .iter()
+                .for_each(|(relation, _)| relations_to_keep[relation] = true);
+            rule.delete
                 .iter()
                 .for_each(|(relation, _)| relations_to_keep[relation] = true);
             rule.variables
@@ -1513,18 +1583,44 @@ impl Theory {
         self.global_to_relation
             .iter()
             .for_each(|rel| relations_to_keep[rel] = true);
-        self.initial.iter().for_each(|initial| {
-            if let lir::Initial::ComputeGlobal {
+        self.initial.iter().for_each(|initial| match initial {
+            lir::Initial::ComputeGlobal {
                 compute: lir::GlobalCompute::Compute { relation, .. },
                 ..
-            } = initial
-            {
+            }
+            | lir::Initial::Set { relation, .. }
+            | lir::Initial::Subsume { relation, .. }
+            | lir::Initial::Delete { relation, .. } => {
                 relations_to_keep[relation] = true;
             }
+            _ => {}
         });
+        for container in &self.containers {
+            types_to_keep[container.ty] = true;
+        }
         let mut fixpoint = false;
         while !fixpoint {
             fixpoint = true;
+
+            for container in &self.containers {
+                if types_to_keep[container.ty] {
+                    match container.kind {
+                        lir::ContainerKind::Vec(elem) | lir::ContainerKind::Set(elem) => {
+                            if !mem::replace(&mut types_to_keep[elem], true) {
+                                fixpoint = false;
+                            }
+                        }
+                        lir::ContainerKind::Map(k, v) => {
+                            if !mem::replace(&mut types_to_keep[k], true) {
+                                fixpoint = false;
+                            }
+                            if !mem::replace(&mut types_to_keep[v], true) {
+                                fixpoint = false;
+                            }
+                        }
+                    }
+                }
+            }
 
             for (rel, relation) in self.relations.iter_enumerate() {
                 if relations_to_keep[rel] {
@@ -1552,7 +1648,11 @@ impl Theory {
         let remap_types = types_to_keep.into_remap_table();
         let remap_relations = relations_to_keep.into_remap_table();
 
-        for rule in &mut self.symbolic_rules {
+        for rule in self
+            .symbolic_rules
+            .iter_mut()
+            .chain(self.check_rules.iter_mut())
+        {
             rule.atoms = mem::take(&mut rule.atoms)
                 .into_iter()
                 .map(|mut atom| {
@@ -1561,6 +1661,10 @@ impl Theory {
                 })
                 .collect();
             rule.subsume = mem::take(&mut rule.subsume)
+                .into_iter()
+                .map(|(relation, cols)| (remap_relations[relation].unwrap(), cols))
+                .collect();
+            rule.delete = mem::take(&mut rule.delete)
                 .into_iter()
                 .map(|(relation, cols)| (remap_relations[relation].unwrap(), cols))
                 .collect();
@@ -1575,14 +1679,33 @@ impl Theory {
             *rel = remap_relations[*rel].unwrap();
         }
         for initial in &mut self.initial {
-            if let lir::Initial::ComputeGlobal {
-                compute: lir::GlobalCompute::Compute { relation, .. },
-                ..
-            } = initial
-            {
-                *relation = remap_relations[*relation].unwrap();
+            match initial {
+                lir::Initial::ComputeGlobal {
+                    compute: lir::GlobalCompute::Compute { relation, .. },
+                    ..
+                }
+                | lir::Initial::Set { relation, .. }
+                | lir::Initial::Subsume { relation, .. }
+                | lir::Initial::Delete { relation, .. } => {
+                    *relation = remap_relations[*relation].unwrap();
+                }
+                _ => {}
             }
         }
+        self.containers = mem::take(&mut self.containers)
+            .into_iter()
+            .filter_map(|c| {
+                let ty = remap_types[c.ty]?;
+                let kind = match c.kind {
+                    lir::ContainerKind::Vec(e) => lir::ContainerKind::Vec(remap_types[e].unwrap()),
+                    lir::ContainerKind::Set(e) => lir::ContainerKind::Set(remap_types[e].unwrap()),
+                    lir::ContainerKind::Map(k, v) => {
+                        lir::ContainerKind::Map(remap_types[k].unwrap(), remap_types[v].unwrap())
+                    }
+                };
+                Some(lir::ContainerSpec { ty, kind })
+            })
+            .collect();
         self.relations = TVec::from_iter_ordered(self.relations.into_iter_enumerate().filter_map(
             |(relation_id, mut relation)| {
                 remap_relations[relation_id].map(|new_relation_id| {
@@ -1654,8 +1777,10 @@ mod debug_print {
                 this @ Theory {
                     name,
                     types,
+                    containers: _,
                     symbolic_rules,
                     rulesets,
+                    check_rules: _,
                     relations,
                     global_types,
                     global_to_relation,
@@ -1717,6 +1842,9 @@ mod debug_print {
                     atoms,
                     unify,
                     subsume,
+                    delete,
+                    panics,
+                    check_match,
                     variables,
                 },
             ) = self;
@@ -1751,6 +1879,9 @@ mod debug_print {
             );
 
             let _: &BTreeSet<(RelationId, TVec<ColumnId, VariableId>)> = subsume;
+            let _: &BTreeSet<(RelationId, TVec<ColumnId, VariableId>)> = delete;
+            let _: &BTreeSet<&'static str> = panics;
+            let _: &bool = check_match;
             dbg.finish()
         }
     }
@@ -1765,6 +1896,7 @@ mod debug_print {
                     kind,
                     implicit_rules,
                     invariant_permutations,
+                    extract_cost: _,
                 },
             ) = self;
 
@@ -1772,7 +1904,11 @@ mod debug_print {
                 RelationTy::Table => "Table".to_string(),
                 RelationTy::Alias {} => "Alias".to_string(),
                 RelationTy::Global { id } => format!("Global({id})"),
-                RelationTy::Primitive { syn: _, ident } => format!("Primitive({ident})"),
+                RelationTy::Primitive {
+                    syn: _,
+                    ident,
+                    takes_uf: _,
+                } => format!("Primitive({ident})"),
                 RelationTy::Forall { ty } => format!("Forall({ty})"),
             };
             let mut dbg_struct = f.debug_struct(name);

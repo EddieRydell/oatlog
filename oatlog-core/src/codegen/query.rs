@@ -21,6 +21,7 @@ pub(crate) struct CodegenRuleTrieCtx<'a> {
 
     pub(crate) variables_bound: &'a mut TVec<VariableId, bool>,
     pub(crate) variable_bindings: Vec<VariableId>,
+    pub(crate) budgeted: bool,
 }
 
 impl CodegenRuleTrieCtx<'_> {
@@ -126,10 +127,23 @@ impl CodegenRuleTrieCtx<'_> {
         if let Some(meta) = meta {
             tracing::trace!("meta = {meta}");
         }
+        let label = meta.unwrap_or("<anonymous>");
+        let budget_hook = if self.budgeted && !actions.is_empty() {
+            quote! {
+                if !__budget.consume_match() {
+                    break 'oatlog_apply;
+                }
+                if let Some(__s) = __stats.as_deref_mut() {
+                    __s.record_match(#label);
+                }
+            }
+        } else {
+            quote! {}
+        };
         let meta = meta.iter();
         let actions = actions
             .iter()
-            .map(|action| self.codegen_action(action))
+            .map(|action| self.codegen_action(action, label))
             .collect_vec();
         let then = then.iter().map(|trie| self.codegen(trie)).collect_vec();
 
@@ -140,7 +154,8 @@ impl CodegenRuleTrieCtx<'_> {
         if then.is_empty() || actions.is_empty() {
             quote! {
                 #premise {
-                    #(#[doc=#meta])*
+                    #(#[doc=#meta] const _: () = ();)*
+                    #budget_hook
                     #(#actions)*
                     #(#then)*
                 }
@@ -148,14 +163,17 @@ impl CodegenRuleTrieCtx<'_> {
         } else {
             quote! {
                 #premise {
-                    #(#[doc=#meta])*
-                    { #(#actions)* }
+                    #(#[doc=#meta] const _: () = ();)*
+                    {
+                        #budget_hook
+                        #(#actions)*
+                    }
                     #(#then)*
                 }
             }
         }
     }
-    fn codegen_action(&mut self, action: &Action) -> TokenStream {
+    fn codegen_action(&mut self, action: &Action, rule_label: &'static str) -> TokenStream {
         match action {
             Action::Insert { relation, args } => {
                 args.iter()
@@ -185,10 +203,10 @@ impl CodegenRuleTrieCtx<'_> {
                 assert_eq!(self.var_of(*a).type_, self.var_of(*b).type_);
 
                 let ty = self.type_of(*a);
-                let uf_ident = ident::type_uf(ty);
+                let union_rule_fn = ident::type_union_rule(ty);
                 let a = ident::var_var(self.var_of(*a));
                 let b = ident::var_var(self.var_of(*b));
-                quote! { self.uf.#uf_ident.union(#a, #b); }
+                quote! { self.uf.#union_rule_fn(#a, #b, #rule_label); }
             }
             Action::Entry {
                 relation,
@@ -253,6 +271,7 @@ impl CodegenRuleTrieCtx<'_> {
                     RelationKind::Primitive {
                         codegen: _,
                         out_col,
+                        takes_uf,
                     } => {
                         args.iter_enumerate()
                             .filter_map(|(c, v)| (Some(c) != *out_col).then_some(v))
@@ -270,8 +289,13 @@ impl CodegenRuleTrieCtx<'_> {
                             unreachable!()
                         };
                         let rel = ident::rel_get(relation);
+                        let uf_arg = if *takes_uf {
+                            quote!(&mut self.uf,)
+                        } else {
+                            quote!()
+                        };
                         quote! {
-                            let (#output,) = #rel(#(#inputs),*).next().unwrap();
+                            let (#output,) = #rel(#uf_arg #(#inputs),*).next().unwrap();
                         }
                     }
                 }
@@ -296,6 +320,29 @@ impl CodegenRuleTrieCtx<'_> {
                     }
                 }
             }
+            Action::Delete { relation, args } => {
+                args.iter()
+                    .for_each(|a| assert!(self.is_bound(*a), "action={action:?}"));
+
+                let relation = &self.relations[relation]
+                    .as_ref()
+                    .expect("only LIR relations (the `Some` case) can be used in `Action::Delete`");
+
+                match &relation.kind {
+                    RelationKind::Table { .. } => {
+                        let delete_ident = ident::delta_delete_row(relation);
+                        let key = args.iter().map(|x| ident::var_var(self.var_of(*x)));
+                        quote! { self.delta.#delete_ident((#(#key,)*)); }
+                    }
+                    RelationKind::Global { .. } | RelationKind::Primitive { .. } => {
+                        panic!("Delete is only supported for table relations")
+                    }
+                }
+            }
+            Action::CheckMatch => quote! {
+                __matched = true;
+                break 'oatlog_check;
+            },
             Action::Panic(msg) => quote! {
                 panic!("explicit rule panic: {}", #msg)
             },
@@ -393,6 +440,7 @@ impl CodegenRuleTrieCtx<'_> {
                     RelationKind::Primitive {
                         codegen: _,
                         out_col,
+                        takes_uf,
                     } => {
                         // NOTE: assumes a single index on this primitive index
 
@@ -403,8 +451,13 @@ impl CodegenRuleTrieCtx<'_> {
                         }
 
                         let relation_ident = ident::rel_get(relation);
+                        let uf_arg = if *takes_uf {
+                            quote!(&mut self.uf,)
+                        } else {
+                            quote!()
+                        };
                         quote! {
-                            for (#(#new_columns,)*) in #relation_ident(#(#bound_columns,)*)
+                            for (#(#new_columns,)*) in #relation_ident(#uf_arg #(#bound_columns,)*)
                         }
                     }
                 }
@@ -443,8 +496,14 @@ impl CodegenRuleTrieCtx<'_> {
                     RelationKind::Primitive {
                         codegen: _,
                         out_col,
+                        takes_uf,
                     } => {
                         let relation_ident = ident::rel_get(relation);
+                        let uf_arg = if *takes_uf {
+                            quote!(&mut self.uf,)
+                        } else {
+                            quote!()
+                        };
                         match out_col {
                             None => {
                                 let inputs = args
@@ -455,7 +514,7 @@ impl CodegenRuleTrieCtx<'_> {
                                     })
                                     .collect_vec();
                                 quote! {
-                                    if #relation_ident(#(#inputs,)*).next().is_some()
+                                    if #relation_ident(#uf_arg #(#inputs,)*).next().is_some()
                                 }
                             }
                             Some(out_col) => {
@@ -470,7 +529,7 @@ impl CodegenRuleTrieCtx<'_> {
                                 let expected = ident::var_var(self.var_of(args[*out_col]));
                                 assert!(self.is_bound(args[*out_col]));
                                 quote! {
-                                    if #relation_ident(#(#inputs,)*).any(|(v,)| v == #expected)
+                                    if #relation_ident(#uf_arg #(#inputs,)*).any(|(v,)| v == #expected)
                                 }
                             }
                         }

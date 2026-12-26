@@ -330,7 +330,7 @@ fn test_edgecase3() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(TypeList);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct TNilRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(TypeList, TimeStamp)>,
@@ -390,11 +390,28 @@ fn test_edgecase3() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0,) in insertions {
-                        match self.fd_index_.entry(()) {
+                        let __canon_key = ();
+                        match self.fd_index_.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y0, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y0;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.type_list_.find(x0);
+                                    let __ry = uf.type_list_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "TNil",
+                                                "TypeList",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x0.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.type_list_.union_mut(&mut x0, y0));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -402,6 +419,14 @@ fn test_edgecase3() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "TNil",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x0.inner(),
+                                    );
+                                }
                                 entry.insert((uf.type_list_.find(x0), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -420,9 +445,19 @@ fn test_edgecase3() {
                     let offset = insertions.len();
                     self.type_list_num_uprooted_at_latest_retain = uf.type_list_.num_uprooted();
                     self.fd_index_.retain(|&(), &mut (mut x0, _timestamp)| {
+                        let __orig_key_hash = if uf.explain.is_some() {
+                            Some(runtime::explain::hash_key(&()))
+                        } else {
+                            None
+                        };
                         if uf.type_list_.is_root_mut(&mut x0) {
                             true
                         } else {
+                            if let Some(__h) = __orig_key_hash {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.stage_uprooted("TNil", __h, x0.inner());
+                                }
+                            }
                             insertions.push((x0,));
                             false
                         }
@@ -430,6 +465,9 @@ fn test_edgecase3() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("TNil");
+                        }
                         true
                     } else {
                         false
@@ -535,7 +573,7 @@ fn test_edgecase3() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct TypeListLengthRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(TypeList, std::primitive::i64, TimeStamp)>,
@@ -599,7 +637,8 @@ fn test_edgecase3() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((uf.type_list_.find(x0),)) {
+                        let __canon_key = (uf.type_list_.find(x0),);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
@@ -755,7 +794,7 @@ fn test_edgecase3() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 t_nil_: Vec<<TNilRelation as Relation>::Row>,
                 type_list_length_: Vec<<TypeListLengthRelation as Relation>::Row>,
@@ -797,9 +836,9 @@ fn test_edgecase3() {
             pub enum Eclass {
                 TypeList(TypeList),
             }
-            impl Into<Eclass> for TypeList {
-                fn into(self) -> Eclass {
-                    Eclass::TypeList(self)
+            impl From<TypeList> for Eclass {
+                fn from(val: TypeList) -> Self {
+                    Eclass::TypeList(val)
                 }
             }
             #[allow(
@@ -820,6 +859,14 @@ fn test_edgecase3() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::TNil(..) => Some(1u64),
+                        Enode::TypeListLength(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -832,10 +879,16 @@ fn test_edgecase3() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub type_list_: UnionFind<TypeList>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -845,17 +898,70 @@ fn test_edgecase3() {
                 fn reset_num_uprooted(&mut self) {
                     self.type_list_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_type_list_rule(
+                    &mut self,
+                    a: TypeList,
+                    b: TypeList,
+                    label: &'static str,
+                ) -> TypeList {
+                    let ra = self.type_list_.find(a);
+                    let rb = self.type_list_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "TypeList",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.type_list_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_type_list_explicit(
+                    &mut self,
+                    a: TypeList,
+                    b: TypeList,
+                    label: &'static str,
+                ) -> TypeList {
+                    let ra = self.type_list_.find(a);
+                    let rb = self.type_list_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "TypeList",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.type_list_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 global_i64: GlobalVars<std::primitive::i64>,
                 pub t_nil_: TNilRelation,
                 pub type_list_length_: TypeListLengthRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -867,6 +973,53 @@ fn test_edgecase3() {
                     theory.canonicalize();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory.global_i64.define(0usize, 0i64);
+                    theory.canonicalize();
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
@@ -874,14 +1027,143 @@ fn test_edgecase3() {
                     self.apply_rules(since);
                     self.canonicalize()
                 }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
+                }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
                 pub fn apply_rules(&mut self, since: TimeStamp) {
                     for (qv0,) in self.t_nil_.iter_since(since, self.latest_timestamp) {
                         #[doc = "( rule ( ( TNil ) ) ( ( set ( TypeList-length ( TNil ) ) 0 ) ) )"]
+                        const _: () = ();
                         let qv1 = self.global_i64.get(0usize);
                         self.delta.insert_type_list_length((qv0, qv1));
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qv0,) in self.t_nil_.iter_since(since, self.latest_timestamp) {
+                            #[doc = "( rule ( ( TNil ) ) ( ( set ( TypeList-length ( TNil ) ) 0 ) ) )"]
+                            const _: () = ();
+                            if !__budget.consume_match() {
+                                break 'oatlog_apply;
+                            }
+                            if let Some(__s) = __stats.as_deref_mut() {
+                                __s.record_match(
+                                    "( rule ( ( TNil ) ) ( ( set ( TypeList-length ( TNil ) ) 0 ) ) )",
+                                );
+                            }
+                            let qv1 = self.global_i64.get(0usize);
+                            self.delta.insert_type_list_length((qv0, qv1));
+                        }
+                    }
+                }
+                pub fn iter_t_nil(&self) -> impl '_ + Iterator<Item = <TNilRelation as Relation>::Row> {
+                    self.t_nil_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_t_nil(&mut self) -> Option<TypeList> {
+                    self.t_nil_
+                        .iter_all__to_0(())
+                        .next()
+                        .map(|(out,)| self.uf.type_list_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_t_nil(&mut self) -> TypeList {
+                    if let Some((out, _ts)) = self.t_nil_.fd_index_.get(&()).copied() {
+                        return self.uf.type_list_.find(out);
+                    }
+                    let out = self.uf.type_list_.add_eclass();
+                    self.delta.insert_t_nil((out,));
+                    out
+                }
+                pub fn iter_type_list_length(
+                    &self,
+                ) -> impl '_ + Iterator<Item = <TypeListLengthRelation as Relation>::Row> {
+                    self.type_list_length_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_type_list_length(&mut self, x0: TypeList) -> Option<std::primitive::i64> {
+                    let x0 = self.uf.type_list_.find(x0);
+                    self.type_list_length_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| out)
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn set_type_list_length(&mut self, x0: TypeList, value: std::primitive::i64) {
+                    self.delta.insert_type_list_length((x0, value));
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -913,7 +1195,7 @@ fn test_edgecase3() {
                     self.t_nil_.serialize(out);
                     self.type_list_length_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -922,6 +1204,70 @@ fn test_edgecase3() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::TypeList(a), Eclass::TypeList(b)) => {
+                            ex.explain("TypeList", a.inner(), b.inner())
+                        }
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -955,10 +1301,12 @@ fn test_edgecase3() {
                             &mut self.uf,
                             self.latest_timestamp,
                         );
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.t_nil_
                         .update_finalize(&mut self.delta.t_nil_, &mut self.uf, self.latest_timestamp);
                     self.type_list_length_.update_finalize(
@@ -966,7 +1314,7 @@ fn test_edgecase3() {
                         &mut self.uf,
                         self.latest_timestamp,
                     );
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.global_i64.update_finalize(self.latest_timestamp);
                     changed |= self.t_nil_.has_new();
                     changed |= self.type_list_length_.has_new();
@@ -986,7 +1334,7 @@ fn test_edgecase3() {
                     self.uf.type_list_.find(t)
                 }
                 fn union(&mut self, a: TypeList, b: TypeList) {
-                    self.uf.type_list_.union(a, b);
+                    let _ = self.uf.union_type_list_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -1272,7 +1620,7 @@ fn test_primitive_in_premise() {
                 a.checked_sub(b).map(|x| (x,)).into_iter()
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
@@ -1337,11 +1685,28 @@ fn test_primitive_in_premise() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((x0,)) {
+                        let __canon_key = (x0,);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Const",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -1349,6 +1714,14 @@ fn test_primitive_in_premise() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Const",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -1368,9 +1741,19 @@ fn test_primitive_in_premise() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Const", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -1378,6 +1761,9 @@ fn test_primitive_in_premise() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Const");
+                        }
                         true
                     } else {
                         false
@@ -1523,7 +1909,7 @@ fn test_primitive_in_premise() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 const_: Vec<<ConstRelation as Relation>::Row>,
             }
@@ -1559,9 +1945,9 @@ fn test_primitive_in_premise() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -1580,6 +1966,13 @@ fn test_primitive_in_premise() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Const(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -1589,10 +1982,16 @@ fn test_primitive_in_premise() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -1602,15 +2001,58 @@ fn test_primitive_in_premise() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 pub const_: ConstRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -1620,12 +2062,124 @@ fn test_primitive_in_premise() {
                     let mut theory = Self::default();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
                     self.deferred_update();
                     self.apply_rules(since);
                     self.canonicalize()
+                }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
                 }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
@@ -1635,6 +2189,7 @@ fn test_primitive_in_premise() {
                             for (qv4,) in i64_add012(qa, qb) {
                                 for (qv5,) in self.const_.iter_all_0_to_1((qv4,)) {
                                     #[doc = "( rule ( ( Const a ) ( Const b ) ( Const ( + a b ) ) ) ( ( Const ( - a b ) ) ) )"]
+                                    const _: () = ();
                                     let (qv6,) = i64_sub012(qa, qb).next().unwrap();
                                     let (qv7,) =
                                         self.const_
@@ -1643,6 +2198,7 @@ fn test_primitive_in_premise() {
                             }
                             for () in i64_ne01(qa, qb) {
                                 #[doc = "( rule ( ( Const a ) ( Const b ) ( != a b ) ) ( ( Const ( - a b ) ) ) )"]
+                                const _: () = ();
                                 let (qv28,) = i64_sub012(qa, qb).next().unwrap();
                                 let (qv29,) = self
                                     .const_
@@ -1652,6 +2208,7 @@ fn test_primitive_in_premise() {
                                 for (qb_6,) in i64_add012(qa_2, qa) {
                                     if qb == qb_6 {
                                         #[doc = "( rule ( ( Const a ) ( Const b ) ( Const ( + a b ) ) ) ( ( Const ( - a b ) ) ) )"]
+                                        const _: () = ();
                                         let (qv14,) = i64_sub012(qa_2, qa).next().unwrap();
                                         let (qv15,) =
                                             self.const_
@@ -1663,6 +2220,7 @@ fn test_primitive_in_premise() {
                         for (qa_2, qv9) in self.const_.iter_old__to_0_1((), since) {
                             for () in i64_ne01(qa_2, qa) {
                                 #[doc = "( rule ( ( Const a ) ( Const b ) ( != a b ) ) ( ( Const ( - a b ) ) ) )"]
+                                const _: () = ();
                                 let (qv34,) = i64_sub012(qa_2, qa).next().unwrap();
                                 let (qv35,) = self
                                     .const_
@@ -1672,6 +2230,7 @@ fn test_primitive_in_premise() {
                                 for (qa_6,) in i64_add012(qa_2, qb_3) {
                                     if qa == qa_6 {
                                         #[doc = "( rule ( ( Const a ) ( Const b ) ( Const ( + a b ) ) ) ( ( Const ( - a b ) ) ) )"]
+                                        const _: () = ();
                                         let (qv22,) = i64_sub012(qa_2, qb_3).next().unwrap();
                                         let (qv23,) =
                                             self.const_
@@ -1681,6 +2240,126 @@ fn test_primitive_in_premise() {
                             }
                         }
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qa, qv1) in self.const_.iter_since(since, self.latest_timestamp) {
+                            for (qb, qv3) in self.const_.iter_all__to_0_1(()) {
+                                for (qv4,) in i64_add012(qa, qb) {
+                                    for (qv5,) in self.const_.iter_all_0_to_1((qv4,)) {
+                                        #[doc = "( rule ( ( Const a ) ( Const b ) ( Const ( + a b ) ) ) ( ( Const ( - a b ) ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rule ( ( Const a ) ( Const b ) ( Const ( + a b ) ) ) ( ( Const ( - a b ) ) ) )") ;
+                                        }
+                                        let (qv6,) = i64_sub012(qa, qb).next().unwrap();
+                                        let (qv7,) =
+                                            self.const_
+                                                .entry_0_to_1((qv6,), &mut self.delta, &mut self.uf);
+                                    }
+                                }
+                                for () in i64_ne01(qa, qb) {
+                                    #[doc = "( rule ( ( Const a ) ( Const b ) ( != a b ) ) ( ( Const ( - a b ) ) ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s . record_match ("( rule ( ( Const a ) ( Const b ) ( != a b ) ) ( ( Const ( - a b ) ) ) )") ;
+                                    }
+                                    let (qv28,) = i64_sub012(qa, qb).next().unwrap();
+                                    let (qv29,) =
+                                        self.const_
+                                            .entry_0_to_1((qv28,), &mut self.delta, &mut self.uf);
+                                }
+                                for (qa_2, qv9) in self.const_.iter_old__to_0_1((), since) {
+                                    for (qb_6,) in i64_add012(qa_2, qa) {
+                                        if qb == qb_6 {
+                                            #[doc = "( rule ( ( Const a ) ( Const b ) ( Const ( + a b ) ) ) ( ( Const ( - a b ) ) ) )"]
+                                            const _: () = ();
+                                            if !__budget.consume_match() {
+                                                break 'oatlog_apply;
+                                            }
+                                            if let Some(__s) = __stats.as_deref_mut() {
+                                                __s . record_match ("( rule ( ( Const a ) ( Const b ) ( Const ( + a b ) ) ) ( ( Const ( - a b ) ) ) )") ;
+                                            }
+                                            let (qv14,) = i64_sub012(qa_2, qa).next().unwrap();
+                                            let (qv15,) = self.const_.entry_0_to_1(
+                                                (qv14,),
+                                                &mut self.delta,
+                                                &mut self.uf,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            for (qa_2, qv9) in self.const_.iter_old__to_0_1((), since) {
+                                for () in i64_ne01(qa_2, qa) {
+                                    #[doc = "( rule ( ( Const a ) ( Const b ) ( != a b ) ) ( ( Const ( - a b ) ) ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s . record_match ("( rule ( ( Const a ) ( Const b ) ( != a b ) ) ( ( Const ( - a b ) ) ) )") ;
+                                    }
+                                    let (qv34,) = i64_sub012(qa_2, qa).next().unwrap();
+                                    let (qv35,) =
+                                        self.const_
+                                            .entry_0_to_1((qv34,), &mut self.delta, &mut self.uf);
+                                }
+                                for (qb_3, qv19) in self.const_.iter_old__to_0_1((), since) {
+                                    for (qa_6,) in i64_add012(qa_2, qb_3) {
+                                        if qa == qa_6 {
+                                            #[doc = "( rule ( ( Const a ) ( Const b ) ( Const ( + a b ) ) ) ( ( Const ( - a b ) ) ) )"]
+                                            const _: () = ();
+                                            if !__budget.consume_match() {
+                                                break 'oatlog_apply;
+                                            }
+                                            if let Some(__s) = __stats.as_deref_mut() {
+                                                __s . record_match ("( rule ( ( Const a ) ( Const b ) ( Const ( + a b ) ) ) ( ( Const ( - a b ) ) ) )") ;
+                                            }
+                                            let (qv22,) = i64_sub012(qa_2, qb_3).next().unwrap();
+                                            let (qv23,) = self.const_.entry_0_to_1(
+                                                (qv22,),
+                                                &mut self.delta,
+                                                &mut self.uf,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pub fn iter_const(&self) -> impl '_ + Iterator<Item = <ConstRelation as Relation>::Row> {
+                    self.const_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_const(&mut self, x0: std::primitive::i64) -> Option<Math> {
+                    self.const_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_const(&mut self, x0: std::primitive::i64) -> Math {
+                    if let Some((out, _ts)) = self.const_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_const((x0, out));
+                    out
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -1703,7 +2382,7 @@ fn test_primitive_in_premise() {
                 pub fn serialize(&self, out: &mut Vec<(Enode, Eclass)>) {
                     self.const_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -1712,6 +2391,68 @@ fn test_primitive_in_premise() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -1734,13 +2475,15 @@ fn test_primitive_in_premise() {
                         progress |=
                             self.const_
                                 .update(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.const_
                         .update_finalize(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.const_.has_new();
                     self.uf.reset_num_uprooted();
                     changed
@@ -1757,7 +2500,7 @@ fn test_primitive_in_premise() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -2690,7 +3433,7 @@ fn regression_tir2() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -2755,14 +3498,31 @@ fn regression_tir2() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Mul",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -2770,6 +3530,17 @@ fn regression_tir2() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Mul",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -2789,12 +3560,22 @@ fn regression_tir2() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Mul", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -2802,6 +3583,9 @@ fn regression_tir2() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Mul");
+                        }
                         true
                     } else {
                         false
@@ -2927,7 +3711,7 @@ fn regression_tir2() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct PowRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -2993,14 +3777,31 @@ fn regression_tir2() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Pow",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -3008,6 +3809,17 @@ fn regression_tir2() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Pow",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -3027,12 +3839,22 @@ fn regression_tir2() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Pow", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -3040,6 +3862,9 @@ fn regression_tir2() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Pow");
+                        }
                         true
                     } else {
                         false
@@ -3188,7 +4013,7 @@ fn regression_tir2() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
@@ -3252,11 +4077,28 @@ fn regression_tir2() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((x0,)) {
+                        let __canon_key = (x0,);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Const",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -3264,6 +4106,14 @@ fn regression_tir2() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Const",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -3283,9 +4133,19 @@ fn regression_tir2() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Const", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -3293,6 +4153,9 @@ fn regression_tir2() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Const");
+                        }
                         true
                     } else {
                         false
@@ -3418,7 +4281,7 @@ fn regression_tir2() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 mul_: Vec<<MulRelation as Relation>::Row>,
                 pow_: Vec<<PowRelation as Relation>::Row>,
@@ -3466,9 +4329,9 @@ fn regression_tir2() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -3491,6 +4354,15 @@ fn regression_tir2() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Mul(..) => Some(1u64),
+                        Enode::Pow(..) => Some(1u64),
+                        Enode::Const(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -3508,10 +4380,16 @@ fn regression_tir2() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -3521,19 +4399,62 @@ fn regression_tir2() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 global_i64: GlobalVars<std::primitive::i64>,
                 global_math: GlobalVars<Math>,
                 pub mul_: MulRelation,
                 pub pow_: PowRelation,
                 pub const_: ConstRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -3566,12 +4487,147 @@ fn regression_tir2() {
                     theory.canonicalize();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory.global_i64.define(0usize, 2i64);
+                    theory.global_i64.define(1usize, 5i64);
+                    theory.global_math.define(0usize, {
+                        let tmp0 = theory.global_i64.get(1usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_const((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_i64.define(2usize, 3i64);
+                    theory.global_math.define(1usize, {
+                        let tmp0 = theory.global_i64.get(2usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_const((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(2usize, {
+                        let tmp0 = theory.global_math.get(0usize);
+                        let tmp1 = theory.global_math.get(1usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_pow((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.canonicalize();
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
                     self.deferred_update();
                     self.apply_rules(since);
                     self.canonicalize()
+                }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
                 }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
@@ -3580,6 +4636,7 @@ fn regression_tir2() {
                         if let qv1 = self.global_i64.get(0usize) {
                             if self.const_.check_0_1((qv1, qv2)) {
                                 #[doc = "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"]
+                                const _: () = ();
                                 self.delta.insert_mul((qx, qx, qv3));
                             }
                         }
@@ -3588,10 +4645,117 @@ fn regression_tir2() {
                         if qv5 == self.global_i64.get(0usize) {
                             for (qx_2, qv7) in self.pow_.iter_old_1_to_0_2((qv6,), since) {
                                 #[doc = "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"]
+                                const _: () = ();
                                 self.delta.insert_mul((qx_2, qx_2, qv7));
                             }
                         }
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qx, qv2, qv3) in self.pow_.iter_since(since, self.latest_timestamp) {
+                            if let qv1 = self.global_i64.get(0usize) {
+                                if self.const_.check_0_1((qv1, qv2)) {
+                                    #[doc = "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match("( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )");
+                                    }
+                                    self.delta.insert_mul((qx, qx, qv3));
+                                }
+                            }
+                        }
+                        for (qv5, qv6) in self.const_.iter_since(since, self.latest_timestamp) {
+                            if qv5 == self.global_i64.get(0usize) {
+                                for (qx_2, qv7) in self.pow_.iter_old_1_to_0_2((qv6,), since) {
+                                    #[doc = "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match("( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )");
+                                    }
+                                    self.delta.insert_mul((qx_2, qx_2, qv7));
+                                }
+                            }
+                        }
+                    }
+                }
+                pub fn iter_mul(&self) -> impl '_ + Iterator<Item = <MulRelation as Relation>::Row> {
+                    self.mul_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_mul(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.mul_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_mul(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.mul_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_mul((x0, x1, out));
+                    out
+                }
+                pub fn iter_pow(&self) -> impl '_ + Iterator<Item = <PowRelation as Relation>::Row> {
+                    self.pow_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_pow(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.pow_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_pow(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.pow_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_pow((x0, x1, out));
+                    out
+                }
+                pub fn iter_const(&self) -> impl '_ + Iterator<Item = <ConstRelation as Relation>::Row> {
+                    self.const_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_const(&mut self, x0: std::primitive::i64) -> Option<Math> {
+                    self.const_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_const(&mut self, x0: std::primitive::i64) -> Math {
+                    if let Some((out, _ts)) = self.const_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_const((x0, out));
+                    out
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -3622,7 +4786,7 @@ fn regression_tir2() {
                     self.pow_.serialize(out);
                     self.const_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -3631,6 +4795,68 @@ fn regression_tir2() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -3666,10 +4892,12 @@ fn regression_tir2() {
                         progress |=
                             self.const_
                                 .update(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.mul_
                         .update_finalize(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.pow_
@@ -3677,7 +4905,7 @@ fn regression_tir2() {
                     self.const_
                         .update_finalize(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
                     self.global_math.update(&mut self.uf.math_);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.global_i64.update_finalize(self.latest_timestamp);
                     changed |= self.global_math.update_finalize(self.latest_timestamp);
                     changed |= self.mul_.has_new();
@@ -3700,7 +4928,7 @@ fn regression_tir2() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -3838,7 +5066,7 @@ fn regression_tir1() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct SubRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -3903,14 +5131,31 @@ fn regression_tir1() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Sub",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -3918,6 +5163,17 @@ fn regression_tir1() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Sub",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -3937,12 +5193,22 @@ fn regression_tir1() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Sub", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -3950,6 +5216,9 @@ fn regression_tir1() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Sub");
+                        }
                         true
                     } else {
                         false
@@ -4075,7 +5344,7 @@ fn regression_tir1() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
@@ -4139,11 +5408,28 @@ fn regression_tir1() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((x0,)) {
+                        let __canon_key = (x0,);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Const",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -4151,6 +5437,14 @@ fn regression_tir1() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Const",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -4170,9 +5464,19 @@ fn regression_tir1() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Const", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -4180,6 +5484,9 @@ fn regression_tir1() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Const");
+                        }
                         true
                     } else {
                         false
@@ -4300,7 +5607,7 @@ fn regression_tir1() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 sub_: Vec<<SubRelation as Relation>::Row>,
                 const_: Vec<<ConstRelation as Relation>::Row>,
@@ -4342,9 +5649,9 @@ fn regression_tir1() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -4365,6 +5672,14 @@ fn regression_tir1() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Sub(..) => Some(1u64),
+                        Enode::Const(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -4378,10 +5693,16 @@ fn regression_tir1() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -4391,17 +5712,60 @@ fn regression_tir1() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 global_i64: GlobalVars<std::primitive::i64>,
                 pub sub_: SubRelation,
                 pub const_: ConstRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -4413,6 +5777,53 @@ fn regression_tir1() {
                     theory.canonicalize();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory.global_i64.define(0usize, 0i64);
+                    theory.canonicalize();
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
@@ -4420,20 +5831,169 @@ fn regression_tir1() {
                     self.apply_rules(since);
                     self.canonicalize()
                 }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
+                }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
                 pub fn apply_rules(&mut self, since: TimeStamp) {
                     for (qa, qa_2, qv1) in self.sub_.iter_since(since, self.latest_timestamp) {
                         if qa == qa_2 {
                             #[doc = "( rewrite ( Sub a a ) ( Const 0 ) )"]
+                            const _: () = ();
                             let qv2 = self.global_i64.get(0usize);
                             self.delta.insert_const((qv2, qv1));
                         }
                     }
                     for (qf, qg, qv5) in self.sub_.iter_since(since, self.latest_timestamp) {
                         #[doc = "( rewrite ( Sub f g ) g )"]
-                        self.uf.math_.union(qg, qv5);
+                        const _: () = ();
+                        self.uf
+                            .union_math_rule(qg, qv5, "( rewrite ( Sub f g ) g )");
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qa, qa_2, qv1) in self.sub_.iter_since(since, self.latest_timestamp) {
+                            if qa == qa_2 {
+                                #[doc = "( rewrite ( Sub a a ) ( Const 0 ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match("( rewrite ( Sub a a ) ( Const 0 ) )");
+                                }
+                                let qv2 = self.global_i64.get(0usize);
+                                self.delta.insert_const((qv2, qv1));
+                            }
+                        }
+                        for (qf, qg, qv5) in self.sub_.iter_since(since, self.latest_timestamp) {
+                            #[doc = "( rewrite ( Sub f g ) g )"]
+                            const _: () = ();
+                            if !__budget.consume_match() {
+                                break 'oatlog_apply;
+                            }
+                            if let Some(__s) = __stats.as_deref_mut() {
+                                __s.record_match("( rewrite ( Sub f g ) g )");
+                            }
+                            self.uf
+                                .union_math_rule(qg, qv5, "( rewrite ( Sub f g ) g )");
+                        }
+                    }
+                }
+                pub fn iter_sub(&self) -> impl '_ + Iterator<Item = <SubRelation as Relation>::Row> {
+                    self.sub_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_sub(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.sub_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_sub(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.sub_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_sub((x0, x1, out));
+                    out
+                }
+                pub fn iter_const(&self) -> impl '_ + Iterator<Item = <ConstRelation as Relation>::Row> {
+                    self.const_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_const(&mut self, x0: std::primitive::i64) -> Option<Math> {
+                    self.const_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_const(&mut self, x0: std::primitive::i64) -> Math {
+                    if let Some((out, _ts)) = self.const_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_const((x0, out));
+                    out
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -4459,7 +6019,7 @@ fn regression_tir1() {
                     self.sub_.serialize(out);
                     self.const_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -4468,6 +6028,68 @@ fn regression_tir1() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -4496,15 +6118,17 @@ fn regression_tir1() {
                         progress |=
                             self.const_
                                 .update(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.sub_
                         .update_finalize(&mut self.delta.sub_, &mut self.uf, self.latest_timestamp);
                     self.const_
                         .update_finalize(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.global_i64.update_finalize(self.latest_timestamp);
                     changed |= self.sub_.has_new();
                     changed |= self.const_.has_new();
@@ -4524,7 +6148,7 @@ fn regression_tir1() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -5521,7 +7145,7 @@ fn codegen_constant_propagation() {
                 a.checked_mul(b).map(|x| (x,)).into_iter()
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -5588,14 +7212,31 @@ fn codegen_constant_propagation() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Add",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -5603,6 +7244,17 @@ fn codegen_constant_propagation() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Add",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -5622,12 +7274,22 @@ fn codegen_constant_propagation() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Add", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -5635,6 +7297,9 @@ fn codegen_constant_propagation() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Add");
+                        }
                         true
                     } else {
                         false
@@ -5806,7 +7471,7 @@ fn codegen_constant_propagation() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -5873,14 +7538,31 @@ fn codegen_constant_propagation() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Mul",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -5888,6 +7570,17 @@ fn codegen_constant_propagation() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Mul",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -5907,12 +7600,22 @@ fn codegen_constant_propagation() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Mul", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -5920,6 +7623,9 @@ fn codegen_constant_propagation() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Mul");
+                        }
                         true
                     } else {
                         false
@@ -6091,7 +7797,7 @@ fn codegen_constant_propagation() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
@@ -6156,11 +7862,28 @@ fn codegen_constant_propagation() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((x0,)) {
+                        let __canon_key = (x0,);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Const",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -6168,6 +7891,14 @@ fn codegen_constant_propagation() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Const",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -6187,9 +7918,19 @@ fn codegen_constant_propagation() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Const", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -6197,6 +7938,9 @@ fn codegen_constant_propagation() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Const");
+                        }
                         true
                     } else {
                         false
@@ -6341,7 +8085,7 @@ fn codegen_constant_propagation() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 add_: Vec<<AddRelation as Relation>::Row>,
                 mul_: Vec<<MulRelation as Relation>::Row>,
@@ -6389,9 +8133,9 @@ fn codegen_constant_propagation() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -6414,6 +8158,15 @@ fn codegen_constant_propagation() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Add(..) => Some(1u64),
+                        Enode::Mul(..) => Some(1u64),
+                        Enode::Const(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -6431,10 +8184,16 @@ fn codegen_constant_propagation() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -6444,17 +8203,60 @@ fn codegen_constant_propagation() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 pub add_: AddRelation,
                 pub mul_: MulRelation,
                 pub const_: ConstRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -6464,12 +8266,124 @@ fn codegen_constant_propagation() {
                     let mut theory = Self::default();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
                     self.deferred_update();
                     self.apply_rules(since);
                     self.canonicalize()
+                }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
                 }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
@@ -6479,6 +8393,7 @@ fn codegen_constant_propagation() {
                             for (qb,) in self.const_.iter_all_1_to_0((qv4,)) {
                                 for (qa,) in self.const_.iter_all_1_to_0((qv2,)) {
                                     #[doc = "( rule ( ( = e ( Add ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( + a b ) ) ) ) )"]
+                                    const _: () = ();
                                     let (qv5,) = i64_add012(qa, qb).next().unwrap();
                                     self.delta.insert_const((qv5, qe));
                                 }
@@ -6490,6 +8405,7 @@ fn codegen_constant_propagation() {
                             for (qb_4,) in self.const_.iter_all_1_to_0((qv22,)) {
                                 for (qa_4,) in self.const_.iter_all_1_to_0((qv20,)) {
                                     #[doc = "( rule ( ( = e ( Mul ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( * a b ) ) ) ) )"]
+                                    const _: () = ();
                                     let (qv23,) = i64_mul012(qa_4, qb_4).next().unwrap();
                                     self.delta.insert_const((qv23, qe_4));
                                 }
@@ -6500,6 +8416,7 @@ fn codegen_constant_propagation() {
                         for (qv10, qe_2) in self.add_.iter_old_0_to_1_2((qv8,), since) {
                             for (qb_2,) in self.const_.iter_all_1_to_0((qv10,)) {
                                 #[doc = "( rule ( ( = e ( Add ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( + a b ) ) ) ) )"]
+                                const _: () = ();
                                 let (qv11,) = i64_add012(qa_2, qb_2).next().unwrap();
                                 self.delta.insert_const((qv11, qe_2));
                             }
@@ -6507,6 +8424,7 @@ fn codegen_constant_propagation() {
                         for (qv14, qe_3) in self.add_.iter_old_1_to_0_2((qv8,), since) {
                             for (qa_3,) in self.const_.iter_old_1_to_0((qv14,), since) {
                                 #[doc = "( rule ( ( = e ( Add ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( + a b ) ) ) ) )"]
+                                const _: () = ();
                                 let (qv17,) = i64_add012(qa_3, qa_2).next().unwrap();
                                 self.delta.insert_const((qv17, qe_3));
                             }
@@ -6514,6 +8432,7 @@ fn codegen_constant_propagation() {
                         for (qv28, qe_5) in self.mul_.iter_old_0_to_1_2((qv8,), since) {
                             for (qb_5,) in self.const_.iter_all_1_to_0((qv28,)) {
                                 #[doc = "( rule ( ( = e ( Mul ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( * a b ) ) ) ) )"]
+                                const _: () = ();
                                 let (qv29,) = i64_mul012(qa_2, qb_5).next().unwrap();
                                 self.delta.insert_const((qv29, qe_5));
                             }
@@ -6521,11 +8440,182 @@ fn codegen_constant_propagation() {
                         for (qv32, qe_6) in self.mul_.iter_old_1_to_0_2((qv8,), since) {
                             for (qa_6,) in self.const_.iter_old_1_to_0((qv32,), since) {
                                 #[doc = "( rule ( ( = e ( Mul ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( * a b ) ) ) ) )"]
+                                const _: () = ();
                                 let (qv35,) = i64_mul012(qa_6, qa_2).next().unwrap();
                                 self.delta.insert_const((qv35, qe_6));
                             }
                         }
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qv2, qv4, qe) in self.add_.iter_since(since, self.latest_timestamp) {
+                            if self.const_.check_1((qv2,)) {
+                                for (qb,) in self.const_.iter_all_1_to_0((qv4,)) {
+                                    for (qa,) in self.const_.iter_all_1_to_0((qv2,)) {
+                                        #[doc = "( rule ( ( = e ( Add ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( + a b ) ) ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rule ( ( = e ( Add ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( + a b ) ) ) ) )") ;
+                                        }
+                                        let (qv5,) = i64_add012(qa, qb).next().unwrap();
+                                        self.delta.insert_const((qv5, qe));
+                                    }
+                                }
+                            }
+                        }
+                        for (qv20, qv22, qe_4) in self.mul_.iter_since(since, self.latest_timestamp) {
+                            if self.const_.check_1((qv20,)) {
+                                for (qb_4,) in self.const_.iter_all_1_to_0((qv22,)) {
+                                    for (qa_4,) in self.const_.iter_all_1_to_0((qv20,)) {
+                                        #[doc = "( rule ( ( = e ( Mul ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( * a b ) ) ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rule ( ( = e ( Mul ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( * a b ) ) ) ) )") ;
+                                        }
+                                        let (qv23,) = i64_mul012(qa_4, qb_4).next().unwrap();
+                                        self.delta.insert_const((qv23, qe_4));
+                                    }
+                                }
+                            }
+                        }
+                        for (qa_2, qv8) in self.const_.iter_since(since, self.latest_timestamp) {
+                            for (qv10, qe_2) in self.add_.iter_old_0_to_1_2((qv8,), since) {
+                                for (qb_2,) in self.const_.iter_all_1_to_0((qv10,)) {
+                                    #[doc = "( rule ( ( = e ( Add ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( + a b ) ) ) ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s . record_match ("( rule ( ( = e ( Add ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( + a b ) ) ) ) )") ;
+                                    }
+                                    let (qv11,) = i64_add012(qa_2, qb_2).next().unwrap();
+                                    self.delta.insert_const((qv11, qe_2));
+                                }
+                            }
+                            for (qv14, qe_3) in self.add_.iter_old_1_to_0_2((qv8,), since) {
+                                for (qa_3,) in self.const_.iter_old_1_to_0((qv14,), since) {
+                                    #[doc = "( rule ( ( = e ( Add ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( + a b ) ) ) ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s . record_match ("( rule ( ( = e ( Add ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( + a b ) ) ) ) )") ;
+                                    }
+                                    let (qv17,) = i64_add012(qa_3, qa_2).next().unwrap();
+                                    self.delta.insert_const((qv17, qe_3));
+                                }
+                            }
+                            for (qv28, qe_5) in self.mul_.iter_old_0_to_1_2((qv8,), since) {
+                                for (qb_5,) in self.const_.iter_all_1_to_0((qv28,)) {
+                                    #[doc = "( rule ( ( = e ( Mul ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( * a b ) ) ) ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s . record_match ("( rule ( ( = e ( Mul ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( * a b ) ) ) ) )") ;
+                                    }
+                                    let (qv29,) = i64_mul012(qa_2, qb_5).next().unwrap();
+                                    self.delta.insert_const((qv29, qe_5));
+                                }
+                            }
+                            for (qv32, qe_6) in self.mul_.iter_old_1_to_0_2((qv8,), since) {
+                                for (qa_6,) in self.const_.iter_old_1_to_0((qv32,), since) {
+                                    #[doc = "( rule ( ( = e ( Mul ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( * a b ) ) ) ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s . record_match ("( rule ( ( = e ( Mul ( Const a ) ( Const b ) ) ) ) ( ( union e ( Const ( * a b ) ) ) ) )") ;
+                                    }
+                                    let (qv35,) = i64_mul012(qa_6, qa_2).next().unwrap();
+                                    self.delta.insert_const((qv35, qe_6));
+                                }
+                            }
+                        }
+                    }
+                }
+                pub fn iter_add(&self) -> impl '_ + Iterator<Item = <AddRelation as Relation>::Row> {
+                    self.add_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_add(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.add_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_add(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.add_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_add((x0, x1, out));
+                    out
+                }
+                pub fn iter_mul(&self) -> impl '_ + Iterator<Item = <MulRelation as Relation>::Row> {
+                    self.mul_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_mul(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.mul_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_mul(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.mul_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_mul((x0, x1, out));
+                    out
+                }
+                pub fn iter_const(&self) -> impl '_ + Iterator<Item = <ConstRelation as Relation>::Row> {
+                    self.const_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_const(&mut self, x0: std::primitive::i64) -> Option<Math> {
+                    self.const_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_const(&mut self, x0: std::primitive::i64) -> Math {
+                    if let Some((out, _ts)) = self.const_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_const((x0, out));
+                    out
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -6556,7 +8646,7 @@ fn codegen_constant_propagation() {
                     self.mul_.serialize(out);
                     self.const_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -6565,6 +8655,68 @@ fn codegen_constant_propagation() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -6599,17 +8751,19 @@ fn codegen_constant_propagation() {
                         progress |=
                             self.const_
                                 .update(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.add_
                         .update_finalize(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
                     self.mul_
                         .update_finalize(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.const_
                         .update_finalize(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.add_.has_new();
                     changed |= self.mul_.has_new();
                     changed |= self.const_.has_new();
@@ -6630,7 +8784,7 @@ fn codegen_constant_propagation() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -6689,7 +8843,7 @@ fn codegen_commutative() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -6754,14 +8908,31 @@ fn codegen_commutative() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Add",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -6769,6 +8940,17 @@ fn codegen_commutative() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Add",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -6788,12 +8970,22 @@ fn codegen_commutative() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Add", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -6801,6 +8993,9 @@ fn codegen_commutative() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Add");
+                        }
                         true
                     } else {
                         false
@@ -6926,7 +9121,7 @@ fn codegen_commutative() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 add_: Vec<<AddRelation as Relation>::Row>,
             }
@@ -6962,9 +9157,9 @@ fn codegen_commutative() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -6983,6 +9178,13 @@ fn codegen_commutative() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Add(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -6995,10 +9197,16 @@ fn codegen_commutative() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -7008,15 +9216,58 @@ fn codegen_commutative() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 pub add_: AddRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -7026,6 +9277,51 @@ fn codegen_commutative() {
                     let mut theory = Self::default();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
@@ -7033,13 +9329,128 @@ fn codegen_commutative() {
                     self.apply_rules(since);
                     self.canonicalize()
                 }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
+                }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
                 pub fn apply_rules(&mut self, since: TimeStamp) {
                     for (qa, qb, qe) in self.add_.iter_since(since, self.latest_timestamp) {
                         #[doc = "( rule ( ( = e ( Add a b ) ) ) ( ( union e ( Add b a ) ) ) )"]
+                        const _: () = ();
                         self.delta.insert_add((qb, qa, qe));
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qa, qb, qe) in self.add_.iter_since(since, self.latest_timestamp) {
+                            #[doc = "( rule ( ( = e ( Add a b ) ) ) ( ( union e ( Add b a ) ) ) )"]
+                            const _: () = ();
+                            if !__budget.consume_match() {
+                                break 'oatlog_apply;
+                            }
+                            if let Some(__s) = __stats.as_deref_mut() {
+                                __s.record_match(
+                                    "( rule ( ( = e ( Add a b ) ) ) ( ( union e ( Add b a ) ) ) )",
+                                );
+                            }
+                            self.delta.insert_add((qb, qa, qe));
+                        }
+                    }
+                }
+                pub fn iter_add(&self) -> impl '_ + Iterator<Item = <AddRelation as Relation>::Row> {
+                    self.add_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_add(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.add_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_add(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.add_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_add((x0, x1, out));
+                    out
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -7062,7 +9473,7 @@ fn codegen_commutative() {
                 pub fn serialize(&self, out: &mut Vec<(Enode, Eclass)>) {
                     self.add_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -7071,6 +9482,68 @@ fn codegen_commutative() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -7093,13 +9566,15 @@ fn codegen_commutative() {
                         progress |= self
                             .add_
                             .update(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.add_
                         .update_finalize(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.add_.has_new();
                     self.uf.reset_num_uprooted();
                     changed
@@ -7116,7 +9591,7 @@ fn codegen_commutative() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -7229,7 +9704,7 @@ fn regression_entry2() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct SubRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -7294,14 +9769,31 @@ fn regression_entry2() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Sub",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -7309,6 +9801,17 @@ fn regression_entry2() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Sub",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -7328,12 +9831,22 @@ fn regression_entry2() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Sub", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -7341,6 +9854,9 @@ fn regression_entry2() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Sub");
+                        }
                         true
                     } else {
                         false
@@ -7466,7 +9982,7 @@ fn regression_entry2() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
@@ -7530,11 +10046,28 @@ fn regression_entry2() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((x0,)) {
+                        let __canon_key = (x0,);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Const",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -7542,6 +10075,14 @@ fn regression_entry2() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Const",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -7561,9 +10102,19 @@ fn regression_entry2() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Const", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -7571,6 +10122,9 @@ fn regression_entry2() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Const");
+                        }
                         true
                     } else {
                         false
@@ -7691,7 +10245,7 @@ fn regression_entry2() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 sub_: Vec<<SubRelation as Relation>::Row>,
                 const_: Vec<<ConstRelation as Relation>::Row>,
@@ -7733,9 +10287,9 @@ fn regression_entry2() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -7756,6 +10310,14 @@ fn regression_entry2() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Sub(..) => Some(1u64),
+                        Enode::Const(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -7769,10 +10331,16 @@ fn regression_entry2() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -7782,17 +10350,60 @@ fn regression_entry2() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 global_i64: GlobalVars<std::primitive::i64>,
                 pub sub_: SubRelation,
                 pub const_: ConstRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -7804,6 +10415,53 @@ fn regression_entry2() {
                     theory.canonicalize();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory.global_i64.define(0usize, -1i64);
+                    theory.canonicalize();
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
@@ -7811,14 +10469,147 @@ fn regression_entry2() {
                     self.apply_rules(since);
                     self.canonicalize()
                 }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
+                }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
                 pub fn apply_rules(&mut self, since: TimeStamp) {
                     for (qa, qb, qv2) in self.sub_.iter_since(since, self.latest_timestamp) {
                         #[doc = "( rewrite ( Sub a b ) ( Const -1 ) )"]
+                        const _: () = ();
                         let qv3 = self.global_i64.get(0usize);
                         self.delta.insert_const((qv3, qv2));
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qa, qb, qv2) in self.sub_.iter_since(since, self.latest_timestamp) {
+                            #[doc = "( rewrite ( Sub a b ) ( Const -1 ) )"]
+                            const _: () = ();
+                            if !__budget.consume_match() {
+                                break 'oatlog_apply;
+                            }
+                            if let Some(__s) = __stats.as_deref_mut() {
+                                __s.record_match("( rewrite ( Sub a b ) ( Const -1 ) )");
+                            }
+                            let qv3 = self.global_i64.get(0usize);
+                            self.delta.insert_const((qv3, qv2));
+                        }
+                    }
+                }
+                pub fn iter_sub(&self) -> impl '_ + Iterator<Item = <SubRelation as Relation>::Row> {
+                    self.sub_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_sub(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.sub_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_sub(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.sub_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_sub((x0, x1, out));
+                    out
+                }
+                pub fn iter_const(&self) -> impl '_ + Iterator<Item = <ConstRelation as Relation>::Row> {
+                    self.const_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_const(&mut self, x0: std::primitive::i64) -> Option<Math> {
+                    self.const_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_const(&mut self, x0: std::primitive::i64) -> Math {
+                    if let Some((out, _ts)) = self.const_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_const((x0, out));
+                    out
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -7844,7 +10635,7 @@ fn regression_entry2() {
                     self.sub_.serialize(out);
                     self.const_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -7853,6 +10644,68 @@ fn regression_entry2() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -7881,15 +10734,17 @@ fn regression_entry2() {
                         progress |=
                             self.const_
                                 .update(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.sub_
                         .update_finalize(&mut self.delta.sub_, &mut self.uf, self.latest_timestamp);
                     self.const_
                         .update_finalize(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.global_i64.update_finalize(self.latest_timestamp);
                     changed |= self.sub_.has_new();
                     changed |= self.const_.has_new();
@@ -7909,7 +10764,7 @@ fn regression_entry2() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -8007,7 +10862,7 @@ fn regression_entry() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct IntegralRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -8072,14 +10927,31 @@ fn regression_entry() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Integral",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -8087,6 +10959,17 @@ fn regression_entry() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Integral",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -8106,12 +10989,22 @@ fn regression_entry() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Integral", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -8119,6 +11012,9 @@ fn regression_entry() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Integral");
+                        }
                         true
                     } else {
                         false
@@ -8244,7 +11140,7 @@ fn regression_entry() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -8309,14 +11205,31 @@ fn regression_entry() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Add",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -8324,6 +11237,17 @@ fn regression_entry() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Add",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -8343,12 +11267,22 @@ fn regression_entry() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Add", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -8356,6 +11290,9 @@ fn regression_entry() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Add");
+                        }
                         true
                     } else {
                         false
@@ -8481,7 +11418,7 @@ fn regression_entry() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 integral_: Vec<<IntegralRelation as Relation>::Row>,
                 add_: Vec<<AddRelation as Relation>::Row>,
@@ -8523,9 +11460,9 @@ fn regression_entry() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -8546,6 +11483,14 @@ fn regression_entry() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Integral(..) => Some(1u64),
+                        Enode::Add(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -8562,10 +11507,16 @@ fn regression_entry() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -8575,16 +11526,59 @@ fn regression_entry() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 pub integral_: IntegralRelation,
                 pub add_: AddRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -8594,6 +11588,51 @@ fn regression_entry() {
                     let mut theory = Self::default();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
@@ -8601,16 +11640,155 @@ fn regression_entry() {
                     self.apply_rules(since);
                     self.canonicalize()
                 }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
+                }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
                 pub fn apply_rules(&mut self, since: TimeStamp) {
                     for (qf, qg, qv2) in self.add_.iter_since(since, self.latest_timestamp) {
                         #[doc = "( rewrite ( Add f g ) ( Add ( Integral f f ) g ) )"]
+                        const _: () = ();
                         let (qv3,) = self
                             .integral_
                             .entry_0_1_to_2((qf, qf), &mut self.delta, &mut self.uf);
                         self.delta.insert_add((qv3, qg, qv2));
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qf, qg, qv2) in self.add_.iter_since(since, self.latest_timestamp) {
+                            #[doc = "( rewrite ( Add f g ) ( Add ( Integral f f ) g ) )"]
+                            const _: () = ();
+                            if !__budget.consume_match() {
+                                break 'oatlog_apply;
+                            }
+                            if let Some(__s) = __stats.as_deref_mut() {
+                                __s.record_match("( rewrite ( Add f g ) ( Add ( Integral f f ) g ) )");
+                            }
+                            let (qv3,) = self
+                                .integral_
+                                .entry_0_1_to_2((qf, qf), &mut self.delta, &mut self.uf);
+                            self.delta.insert_add((qv3, qg, qv2));
+                        }
+                    }
+                }
+                pub fn iter_integral(&self) -> impl '_ + Iterator<Item = <IntegralRelation as Relation>::Row> {
+                    self.integral_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_integral(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.integral_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_integral(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.integral_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_integral((x0, x1, out));
+                    out
+                }
+                pub fn iter_add(&self) -> impl '_ + Iterator<Item = <AddRelation as Relation>::Row> {
+                    self.add_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_add(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.add_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_add(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.add_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_add((x0, x1, out));
+                    out
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -8636,7 +11814,7 @@ fn regression_entry() {
                     self.integral_.serialize(out);
                     self.add_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -8645,6 +11823,68 @@ fn regression_entry() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -8678,10 +11918,12 @@ fn regression_entry() {
                         progress |= self
                             .add_
                             .update(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.integral_.update_finalize(
                         &mut self.delta.integral_,
                         &mut self.uf,
@@ -8689,7 +11931,7 @@ fn regression_entry() {
                     );
                     self.add_
                         .update_finalize(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.integral_.has_new();
                     changed |= self.add_.has_new();
                     self.uf.reset_num_uprooted();
@@ -8708,7 +11950,7 @@ fn regression_entry() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -8799,7 +12041,7 @@ fn test_bind_variable_multiple_times() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Foo);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct SameRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Foo, Foo, Foo, TimeStamp)>,
@@ -8864,14 +12106,31 @@ fn test_bind_variable_multiple_times() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.foo_.find(x0), uf.foo_.find(x1)))
-                        {
+                        let __canon_key = (uf.foo_.find(x0), uf.foo_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.foo_.find(x2);
+                                    let __ry = uf.foo_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Same",
+                                                "Foo",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Foo", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Foo", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.foo_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -8879,6 +12138,17 @@ fn test_bind_variable_multiple_times() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Same",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Foo", x0.inner()),
+                                            runtime::explain::TaggedId::new("Foo", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.foo_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -8898,12 +12168,22 @@ fn test_bind_variable_multiple_times() {
                     self.foo_num_uprooted_at_latest_retain = uf.foo_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.foo_.is_root_mut(&mut x0)
                                 & uf.foo_.is_root_mut(&mut x1)
                                 & uf.foo_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Same", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -8911,6 +12191,9 @@ fn test_bind_variable_multiple_times() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Same");
+                        }
                         true
                     } else {
                         false
@@ -9036,7 +12319,7 @@ fn test_bind_variable_multiple_times() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 same_: Vec<<SameRelation as Relation>::Row>,
             }
@@ -9072,9 +12355,9 @@ fn test_bind_variable_multiple_times() {
             pub enum Eclass {
                 Foo(Foo),
             }
-            impl Into<Eclass> for Foo {
-                fn into(self) -> Eclass {
-                    Eclass::Foo(self)
+            impl From<Foo> for Eclass {
+                fn from(val: Foo) -> Self {
+                    Eclass::Foo(val)
                 }
             }
             #[allow(
@@ -9093,6 +12376,13 @@ fn test_bind_variable_multiple_times() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Same(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -9105,10 +12395,16 @@ fn test_bind_variable_multiple_times() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub foo_: UnionFind<Foo>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -9118,15 +12414,58 @@ fn test_bind_variable_multiple_times() {
                 fn reset_num_uprooted(&mut self) {
                     self.foo_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_foo_rule(&mut self, a: Foo, b: Foo, label: &'static str) -> Foo {
+                    let ra = self.foo_.find(a);
+                    let rb = self.foo_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Foo",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.foo_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_foo_explicit(&mut self, a: Foo, b: Foo, label: &'static str) -> Foo {
+                    let ra = self.foo_.find(a);
+                    let rb = self.foo_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Foo",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.foo_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 pub same_: SameRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -9136,6 +12475,51 @@ fn test_bind_variable_multiple_times() {
                     let mut theory = Self::default();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
@@ -9143,15 +12527,132 @@ fn test_bind_variable_multiple_times() {
                     self.apply_rules(since);
                     self.canonicalize()
                 }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
+                }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
                 pub fn apply_rules(&mut self, since: TimeStamp) {
                     for (qx, qx_2, qv1) in self.same_.iter_since(since, self.latest_timestamp) {
                         if qx == qx_2 {
                             #[doc = "( rewrite ( Same x x ) x )"]
-                            self.uf.foo_.union(qx, qv1);
+                            const _: () = ();
+                            self.uf
+                                .union_foo_rule(qx, qv1, "( rewrite ( Same x x ) x )");
                         }
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qx, qx_2, qv1) in self.same_.iter_since(since, self.latest_timestamp) {
+                            if qx == qx_2 {
+                                #[doc = "( rewrite ( Same x x ) x )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match("( rewrite ( Same x x ) x )");
+                                }
+                                self.uf
+                                    .union_foo_rule(qx, qv1, "( rewrite ( Same x x ) x )");
+                            }
+                        }
+                    }
+                }
+                pub fn iter_same(&self) -> impl '_ + Iterator<Item = <SameRelation as Relation>::Row> {
+                    self.same_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_same(&mut self, x0: Foo, x1: Foo) -> Option<Foo> {
+                    let x0 = self.uf.foo_.find(x0);
+                    let x1 = self.uf.foo_.find(x1);
+                    self.same_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.foo_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_same(&mut self, x0: Foo, x1: Foo) -> Foo {
+                    let x0 = self.uf.foo_.find(x0);
+                    let x1 = self.uf.foo_.find(x1);
+                    if let Some((out, _ts)) = self.same_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.foo_.find(out);
+                    }
+                    let out = self.uf.foo_.add_eclass();
+                    self.delta.insert_same((x0, x1, out));
+                    out
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -9174,7 +12675,7 @@ fn test_bind_variable_multiple_times() {
                 pub fn serialize(&self, out: &mut Vec<(Enode, Eclass)>) {
                     self.same_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -9183,6 +12684,68 @@ fn test_bind_variable_multiple_times() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Foo(a), Eclass::Foo(b)) => ex.explain("Foo", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -9205,13 +12768,15 @@ fn test_bind_variable_multiple_times() {
                         progress |=
                             self.same_
                                 .update(&mut self.delta.same_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.same_
                         .update_finalize(&mut self.delta.same_, &mut self.uf, self.latest_timestamp);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.same_.has_new();
                     self.uf.reset_num_uprooted();
                     changed
@@ -9228,7 +12793,7 @@ fn test_bind_variable_multiple_times() {
                     self.uf.foo_.find(t)
                 }
                 fn union(&mut self, a: Foo, b: Foo) {
-                    self.uf.foo_.union(a, b);
+                    let _ = self.uf.union_foo_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -9404,7 +12969,7 @@ fn codegen_variable_reuse_bug() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -9470,14 +13035,31 @@ fn codegen_variable_reuse_bug() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Add",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -9485,6 +13067,17 @@ fn codegen_variable_reuse_bug() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Add",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -9504,12 +13097,22 @@ fn codegen_variable_reuse_bug() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Add", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -9517,6 +13120,9 @@ fn codegen_variable_reuse_bug() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Add");
+                        }
                         true
                     } else {
                         false
@@ -9665,7 +13271,7 @@ fn codegen_variable_reuse_bug() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct ZeroRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, TimeStamp)>,
@@ -9725,11 +13331,28 @@ fn codegen_variable_reuse_bug() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0,) in insertions {
-                        match self.fd_index_.entry(()) {
+                        let __canon_key = ();
+                        match self.fd_index_.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y0, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y0;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x0);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Zero",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x0.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x0, y0));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -9737,6 +13360,14 @@ fn codegen_variable_reuse_bug() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Zero",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x0.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x0), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -9755,9 +13386,19 @@ fn codegen_variable_reuse_bug() {
                     let offset = insertions.len();
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_.retain(|&(), &mut (mut x0, _timestamp)| {
+                        let __orig_key_hash = if uf.explain.is_some() {
+                            Some(runtime::explain::hash_key(&()))
+                        } else {
+                            None
+                        };
                         if uf.math_.is_root_mut(&mut x0) {
                             true
                         } else {
+                            if let Some(__h) = __orig_key_hash {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.stage_uprooted("Zero", __h, x0.inner());
+                                }
+                            }
                             insertions.push((x0,));
                             false
                         }
@@ -9765,6 +13406,9 @@ fn codegen_variable_reuse_bug() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Zero");
+                        }
                         true
                     } else {
                         false
@@ -9866,7 +13510,7 @@ fn codegen_variable_reuse_bug() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 add_: Vec<<AddRelation as Relation>::Row>,
                 zero_: Vec<<ZeroRelation as Relation>::Row>,
@@ -9908,9 +13552,9 @@ fn codegen_variable_reuse_bug() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -9931,6 +13575,14 @@ fn codegen_variable_reuse_bug() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Add(..) => Some(1u64),
+                        Enode::Zero(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -9944,10 +13596,16 @@ fn codegen_variable_reuse_bug() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -9957,17 +13615,60 @@ fn codegen_variable_reuse_bug() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 global_math: GlobalVars<Math>,
                 pub add_: AddRelation,
                 pub zero_: ZeroRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -9983,12 +13684,130 @@ fn codegen_variable_reuse_bug() {
                     theory.canonicalize();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory.global_math.define(0usize, {
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_zero((tmp_res,));
+                        tmp_res
+                    });
+                    theory.canonicalize();
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
                     self.deferred_update();
                     self.apply_rules(since);
                     self.canonicalize()
+                }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
                 }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
@@ -9997,6 +13816,7 @@ fn codegen_variable_reuse_bug() {
                         if qzerozero == qzerozero_3 {
                             if qzerozero == self.global_math.get(0usize) {
                                 #[doc = "( rule ( ( = zero ( Add zero x ) ) ) ( ( union x ( Zero ) ) ) )"]
+                                const _: () = ();
                                 self.delta.insert_zero((qx,));
                             }
                         }
@@ -10007,9 +13827,98 @@ fn codegen_variable_reuse_bug() {
                             .iter_old_0_2_to_1((qzerozero_2, qzerozero_2), since)
                         {
                             #[doc = "( rule ( ( = zero ( Add zero x ) ) ) ( ( union x ( Zero ) ) ) )"]
+                            const _: () = ();
                             self.delta.insert_zero((qx_2,));
                         }
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qzerozero, qx, qzerozero_3) in self.add_.iter_since(since, self.latest_timestamp) {
+                            if qzerozero == qzerozero_3 {
+                                if qzerozero == self.global_math.get(0usize) {
+                                    #[doc = "( rule ( ( = zero ( Add zero x ) ) ) ( ( union x ( Zero ) ) ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match(
+                                            "( rule ( ( = zero ( Add zero x ) ) ) ( ( union x ( Zero ) ) ) )",
+                                        );
+                                    }
+                                    self.delta.insert_zero((qx,));
+                                }
+                            }
+                        }
+                        if let Some(qzerozero_2) = self.global_math.get_since(0usize, since) {
+                            for (qx_2,) in self
+                                .add_
+                                .iter_old_0_2_to_1((qzerozero_2, qzerozero_2), since)
+                            {
+                                #[doc = "( rule ( ( = zero ( Add zero x ) ) ) ( ( union x ( Zero ) ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match(
+                                        "( rule ( ( = zero ( Add zero x ) ) ) ( ( union x ( Zero ) ) ) )",
+                                    );
+                                }
+                                self.delta.insert_zero((qx_2,));
+                            }
+                        }
+                    }
+                }
+                pub fn iter_add(&self) -> impl '_ + Iterator<Item = <AddRelation as Relation>::Row> {
+                    self.add_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_add(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.add_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_add(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.add_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_add((x0, x1, out));
+                    out
+                }
+                pub fn iter_zero(&self) -> impl '_ + Iterator<Item = <ZeroRelation as Relation>::Row> {
+                    self.zero_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_zero(&mut self) -> Option<Math> {
+                    self.zero_
+                        .iter_all__to_0(())
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_zero(&mut self) -> Math {
+                    if let Some((out, _ts)) = self.zero_.fd_index_.get(&()).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_zero((out,));
+                    out
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -10035,7 +13944,7 @@ fn codegen_variable_reuse_bug() {
                     self.add_.serialize(out);
                     self.zero_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -10044,6 +13953,68 @@ fn codegen_variable_reuse_bug() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -10072,16 +14043,18 @@ fn codegen_variable_reuse_bug() {
                         progress |=
                             self.zero_
                                 .update(&mut self.delta.zero_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.add_
                         .update_finalize(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
                     self.zero_
                         .update_finalize(&mut self.delta.zero_, &mut self.uf, self.latest_timestamp);
                     self.global_math.update(&mut self.uf.math_);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.global_math.update_finalize(self.latest_timestamp);
                     changed |= self.add_.has_new();
                     changed |= self.zero_.has_new();
@@ -10101,7 +14074,7 @@ fn codegen_variable_reuse_bug() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -10162,7 +14135,7 @@ fn initial_exprs() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -10227,14 +14200,31 @@ fn initial_exprs() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Add",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -10242,6 +14232,17 @@ fn initial_exprs() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Add",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -10261,12 +14262,22 @@ fn initial_exprs() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Add", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -10274,6 +14285,9 @@ fn initial_exprs() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Add");
+                        }
                         true
                     } else {
                         false
@@ -10399,7 +14413,7 @@ fn initial_exprs() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -10464,14 +14478,31 @@ fn initial_exprs() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Mul",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -10479,6 +14510,17 @@ fn initial_exprs() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Mul",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -10498,12 +14540,22 @@ fn initial_exprs() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Mul", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -10511,6 +14563,9 @@ fn initial_exprs() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Mul");
+                        }
                         true
                     } else {
                         false
@@ -10636,7 +14691,7 @@ fn initial_exprs() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
@@ -10700,11 +14755,28 @@ fn initial_exprs() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((x0,)) {
+                        let __canon_key = (x0,);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Const",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -10712,6 +14784,14 @@ fn initial_exprs() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Const",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -10731,9 +14811,19 @@ fn initial_exprs() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Const", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -10741,6 +14831,9 @@ fn initial_exprs() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Const");
+                        }
                         true
                     } else {
                         false
@@ -10861,7 +14954,7 @@ fn initial_exprs() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct VarRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(runtime::IString, Math, TimeStamp)>,
@@ -10925,11 +15018,28 @@ fn initial_exprs() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((x0,)) {
+                        let __canon_key = (x0,);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Var",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -10937,6 +15047,14 @@ fn initial_exprs() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Var",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -10956,9 +15074,19 @@ fn initial_exprs() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Var", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -10966,6 +15094,9 @@ fn initial_exprs() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Var");
+                        }
                         true
                     } else {
                         false
@@ -11086,7 +15217,7 @@ fn initial_exprs() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 add_: Vec<<AddRelation as Relation>::Row>,
                 mul_: Vec<<MulRelation as Relation>::Row>,
@@ -11140,9 +15271,9 @@ fn initial_exprs() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -11167,6 +15298,16 @@ fn initial_exprs() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Add(..) => Some(1u64),
+                        Enode::Mul(..) => Some(1u64),
+                        Enode::Const(..) => Some(1u64),
+                        Enode::Var(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -11185,10 +15326,16 @@ fn initial_exprs() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -11198,14 +15345,56 @@ fn initial_exprs() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 global_i64: GlobalVars<std::primitive::i64>,
                 global_string: GlobalVars<runtime::IString>,
                 global_math: GlobalVars<Math>,
@@ -11213,6 +15402,7 @@ fn initial_exprs() {
                 pub mul_: MulRelation,
                 pub const_: ConstRelation,
                 pub var_: VarRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -11220,6 +15410,8 @@ fn initial_exprs() {
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
+                    let _ = theory.strings.intern_str("x");
+                    let _ = theory.strings.intern_str("y");
                     theory.global_i64.define(0usize, 2i64);
                     theory.global_math.define(0usize, {
                         let tmp0 = theory.global_i64.get(0usize);
@@ -11265,6 +15457,96 @@ fn initial_exprs() {
                     theory.canonicalize();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    let _ = theory.strings.intern_str("x");
+                    let _ = theory.strings.intern_str("y");
+                    theory.global_i64.define(0usize, 2i64);
+                    theory.global_math.define(0usize, {
+                        let tmp0 = theory.global_i64.get(0usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_const((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_i64.define(1usize, 3i64);
+                    theory.global_math.define(1usize, {
+                        let tmp0 = theory.global_i64.get(1usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_const((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(2usize, {
+                        let tmp0 = theory.global_math.get(0usize);
+                        let tmp1 = theory.global_math.get(1usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_add((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_string.define(0usize, IString(0u32));
+                    theory.global_math.define(3usize, {
+                        let tmp0 = theory.global_string.get(0usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_var((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_string.define(1usize, IString(1u32));
+                    theory.global_math.define(4usize, {
+                        let tmp0 = theory.global_string.get(1usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_var((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(5usize, {
+                        let tmp0 = theory.global_math.get(3usize);
+                        let tmp1 = theory.global_math.get(4usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_mul((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.canonicalize();
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
@@ -11272,9 +15554,170 @@ fn initial_exprs() {
                     self.apply_rules(since);
                     self.canonicalize()
                 }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
+                }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
                 pub fn apply_rules(&mut self, since: TimeStamp) {}
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {}
+                }
+                pub fn iter_add(&self) -> impl '_ + Iterator<Item = <AddRelation as Relation>::Row> {
+                    self.add_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_add(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.add_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_add(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.add_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_add((x0, x1, out));
+                    out
+                }
+                pub fn iter_mul(&self) -> impl '_ + Iterator<Item = <MulRelation as Relation>::Row> {
+                    self.mul_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_mul(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.mul_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_mul(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.mul_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_mul((x0, x1, out));
+                    out
+                }
+                pub fn iter_const(&self) -> impl '_ + Iterator<Item = <ConstRelation as Relation>::Row> {
+                    self.const_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_const(&mut self, x0: std::primitive::i64) -> Option<Math> {
+                    self.const_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_const(&mut self, x0: std::primitive::i64) -> Math {
+                    if let Some((out, _ts)) = self.const_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_const((x0, out));
+                    out
+                }
+                pub fn iter_var(&self) -> impl '_ + Iterator<Item = <VarRelation as Relation>::Row> {
+                    self.var_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_var(&mut self, x0: runtime::IString) -> Option<Math> {
+                    self.var_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_var(&mut self, x0: runtime::IString) -> Math {
+                    if let Some((out, _ts)) = self.var_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_var((x0, out));
+                    out
+                }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
                 }
@@ -11306,7 +15749,7 @@ fn initial_exprs() {
                     self.const_.serialize(out);
                     self.var_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -11315,6 +15758,68 @@ fn initial_exprs() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -11358,10 +15863,12 @@ fn initial_exprs() {
                         progress |= self
                             .var_
                             .update(&mut self.delta.var_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.add_
                         .update_finalize(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
                     self.mul_
@@ -11371,7 +15878,7 @@ fn initial_exprs() {
                     self.var_
                         .update_finalize(&mut self.delta.var_, &mut self.uf, self.latest_timestamp);
                     self.global_math.update(&mut self.uf.math_);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.global_i64.update_finalize(self.latest_timestamp);
                     changed |= self.global_string.update_finalize(self.latest_timestamp);
                     changed |= self.global_math.update_finalize(self.latest_timestamp);
@@ -11397,7 +15904,7 @@ fn initial_exprs() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -11647,7 +16154,7 @@ fn codegen_bug1() {
             eclass_wrapper_ty!(T1);
             eclass_wrapper_ty!(T2);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct FooRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(T0, T1, T2, TimeStamp)>,
@@ -11772,7 +16279,8 @@ fn codegen_bug1() {
                     );
                     RadixSortable::wrap(&mut self.new).voracious_sort();
                     self.new.dedup();
-                    if !any_uprooted && self.new.is_empty() {
+                    let any_deleted = false;
+                    if !any_uprooted && !any_deleted && self.new.is_empty() {
                         insertions.clear();
                         self.t0_num_uprooted_at_latest_retain = 0;
                         self.t1_num_uprooted_at_latest_retain = 0;
@@ -11860,7 +16368,7 @@ fn codegen_bug1() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 foo_: Vec<<FooRelation as Relation>::Row>,
             }
@@ -11896,19 +16404,19 @@ fn codegen_bug1() {
                 T1(T1),
                 T2(T2),
             }
-            impl Into<Eclass> for T0 {
-                fn into(self) -> Eclass {
-                    Eclass::T0(self)
+            impl From<T0> for Eclass {
+                fn from(val: T0) -> Self {
+                    Eclass::T0(val)
                 }
             }
-            impl Into<Eclass> for T1 {
-                fn into(self) -> Eclass {
-                    Eclass::T1(self)
+            impl From<T1> for Eclass {
+                fn from(val: T1) -> Self {
+                    Eclass::T1(val)
                 }
             }
-            impl Into<Eclass> for T2 {
-                fn into(self) -> Eclass {
-                    Eclass::T2(self)
+            impl From<T2> for Eclass {
+                fn from(val: T2) -> Self {
+                    Eclass::T2(val)
                 }
             }
             #[allow(
@@ -11923,6 +16431,11 @@ fn codegen_bug1() {
                     match self {}
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {}
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -11930,12 +16443,18 @@ fn codegen_bug1() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub t0_: UnionFind<T0>,
                 pub t1_: UnionFind<T1>,
                 pub t2_: UnionFind<T2>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -11949,15 +16468,130 @@ fn codegen_bug1() {
                     self.t1_.reset_num_uprooted();
                     self.t2_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_t0_rule(&mut self, a: T0, b: T0, label: &'static str) -> T0 {
+                    let ra = self.t0_.find(a);
+                    let rb = self.t0_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "T0",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.t0_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_t0_explicit(&mut self, a: T0, b: T0, label: &'static str) -> T0 {
+                    let ra = self.t0_.find(a);
+                    let rb = self.t0_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "T0",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.t0_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_t1_rule(&mut self, a: T1, b: T1, label: &'static str) -> T1 {
+                    let ra = self.t1_.find(a);
+                    let rb = self.t1_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "T1",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.t1_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_t1_explicit(&mut self, a: T1, b: T1, label: &'static str) -> T1 {
+                    let ra = self.t1_.find(a);
+                    let rb = self.t1_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "T1",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.t1_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_t2_rule(&mut self, a: T2, b: T2, label: &'static str) -> T2 {
+                    let ra = self.t2_.find(a);
+                    let rb = self.t2_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "T2",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.t2_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_t2_explicit(&mut self, a: T2, b: T2, label: &'static str) -> T2 {
+                    let ra = self.t2_.find(a);
+                    let rb = self.t2_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "T2",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.t2_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 pub foo_: FooRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -11967,6 +16601,51 @@ fn codegen_bug1() {
                     let mut theory = Self::default();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
@@ -11974,9 +16653,89 @@ fn codegen_bug1() {
                     self.apply_rules(since);
                     self.canonicalize()
                 }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
+                }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
                 pub fn apply_rules(&mut self, since: TimeStamp) {}
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {}
+                }
+                pub fn iter_foo(&self) -> impl '_ + Iterator<Item = <FooRelation as Relation>::Row> {
+                    self.foo_.iter_all()
+                }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
                 }
@@ -12002,7 +16761,7 @@ fn codegen_bug1() {
                 pub fn serialize(&self, out: &mut Vec<(Enode, Eclass)>) {
                     self.foo_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -12011,6 +16770,70 @@ fn codegen_bug1() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::T0(a), Eclass::T0(b)) => ex.explain("T0", a.inner(), b.inner()),
+                        (Eclass::T1(a), Eclass::T1(b)) => ex.explain("T1", a.inner(), b.inner()),
+                        (Eclass::T2(a), Eclass::T2(b)) => ex.explain("T2", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -12033,13 +16856,15 @@ fn codegen_bug1() {
                         progress |= self
                             .foo_
                             .update(&mut self.delta.foo_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.foo_
                         .update_finalize(&mut self.delta.foo_, &mut self.uf, self.latest_timestamp);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.foo_.has_new();
                     self.uf.reset_num_uprooted();
                     changed
@@ -12056,7 +16881,7 @@ fn codegen_bug1() {
                     self.uf.t0_.find(t)
                 }
                 fn union(&mut self, a: T0, b: T0) {
-                    self.uf.t0_.union(a, b);
+                    let _ = self.uf.union_t0_explicit(a, b, "union");
                 }
             }
             impl EclassProvider<T1> for Theory {
@@ -12067,7 +16892,7 @@ fn codegen_bug1() {
                     self.uf.t1_.find(t)
                 }
                 fn union(&mut self, a: T1, b: T1) {
-                    self.uf.t1_.union(a, b);
+                    let _ = self.uf.union_t1_explicit(a, b, "union");
                 }
             }
             impl EclassProvider<T2> for Theory {
@@ -12078,7 +16903,7 @@ fn codegen_bug1() {
                     self.uf.t2_.find(t)
                 }
                 fn union(&mut self, a: T2, b: T2) {
-                    self.uf.t2_.union(a, b);
+                    let _ = self.uf.union_t2_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -12124,7 +16949,7 @@ fn initial() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
@@ -12188,11 +17013,28 @@ fn initial() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((x0,)) {
+                        let __canon_key = (x0,);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Const",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -12200,6 +17042,14 @@ fn initial() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Const",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -12219,9 +17069,19 @@ fn initial() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Const", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -12229,6 +17089,9 @@ fn initial() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Const");
+                        }
                         true
                     } else {
                         false
@@ -12349,7 +17212,7 @@ fn initial() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 const_: Vec<<ConstRelation as Relation>::Row>,
             }
@@ -12385,9 +17248,9 @@ fn initial() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -12406,6 +17269,13 @@ fn initial() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Const(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -12415,10 +17285,16 @@ fn initial() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -12428,15 +17304,58 @@ fn initial() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 pub const_: ConstRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -12449,6 +17368,54 @@ fn initial() {
                     }
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    for _ in 0..42u64 {
+                        theory.step();
+                    }
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
@@ -12456,9 +17423,105 @@ fn initial() {
                     self.apply_rules(since);
                     self.canonicalize()
                 }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
+                }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
                 pub fn apply_rules(&mut self, since: TimeStamp) {}
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {}
+                }
+                pub fn iter_const(&self) -> impl '_ + Iterator<Item = <ConstRelation as Relation>::Row> {
+                    self.const_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_const(&mut self, x0: std::primitive::i64) -> Option<Math> {
+                    self.const_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_const(&mut self, x0: std::primitive::i64) -> Math {
+                    if let Some((out, _ts)) = self.const_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_const((x0, out));
+                    out
+                }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
                 }
@@ -12480,7 +17543,7 @@ fn initial() {
                 pub fn serialize(&self, out: &mut Vec<(Enode, Eclass)>) {
                     self.const_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -12489,6 +17552,68 @@ fn initial() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -12511,13 +17636,15 @@ fn initial() {
                         progress |=
                             self.const_
                                 .update(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.const_
                         .update_finalize(&mut self.delta.const_, &mut self.uf, self.latest_timestamp);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.const_.has_new();
                     self.uf.reset_num_uprooted();
                     changed
@@ -12534,7 +17661,7 @@ fn initial() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -12669,7 +17796,7 @@ fn test_primitives_simple() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -12735,14 +17862,31 @@ fn test_primitives_simple() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Mul",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -12750,6 +17894,17 @@ fn test_primitives_simple() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Mul",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -12769,12 +17924,22 @@ fn test_primitives_simple() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Mul", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -12782,6 +17947,9 @@ fn test_primitives_simple() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Mul");
+                        }
                         true
                     } else {
                         false
@@ -12930,7 +18098,7 @@ fn test_primitives_simple() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -12995,14 +18163,31 @@ fn test_primitives_simple() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Add",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -13010,6 +18195,17 @@ fn test_primitives_simple() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Add",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -13029,12 +18225,22 @@ fn test_primitives_simple() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Add", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -13042,6 +18248,9 @@ fn test_primitives_simple() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Add");
+                        }
                         true
                     } else {
                         false
@@ -13167,7 +18376,7 @@ fn test_primitives_simple() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
@@ -13231,11 +18440,28 @@ fn test_primitives_simple() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((x0,)) {
+                        let __canon_key = (x0,);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Const",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -13243,6 +18469,14 @@ fn test_primitives_simple() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Const",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -13262,9 +18496,19 @@ fn test_primitives_simple() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Const", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -13272,6 +18516,9 @@ fn test_primitives_simple() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Const");
+                        }
                         true
                     } else {
                         false
@@ -13397,7 +18644,7 @@ fn test_primitives_simple() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct VarRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(runtime::IString, Math, TimeStamp)>,
@@ -13461,11 +18708,28 @@ fn test_primitives_simple() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((x0,)) {
+                        let __canon_key = (x0,);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Var",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -13473,6 +18737,14 @@ fn test_primitives_simple() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Var",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -13492,9 +18764,19 @@ fn test_primitives_simple() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Var", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -13502,6 +18784,9 @@ fn test_primitives_simple() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Var");
+                        }
                         true
                     } else {
                         false
@@ -13622,7 +18907,7 @@ fn test_primitives_simple() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 mul_: Vec<<MulRelation as Relation>::Row>,
                 add_: Vec<<AddRelation as Relation>::Row>,
@@ -13676,9 +18961,9 @@ fn test_primitives_simple() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -13703,6 +18988,16 @@ fn test_primitives_simple() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Mul(..) => Some(1u64),
+                        Enode::Add(..) => Some(1u64),
+                        Enode::Const(..) => Some(1u64),
+                        Enode::Var(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -13721,10 +19016,16 @@ fn test_primitives_simple() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -13734,14 +19035,56 @@ fn test_primitives_simple() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 global_i64: GlobalVars<std::primitive::i64>,
                 global_string: GlobalVars<runtime::IString>,
                 global_math: GlobalVars<Math>,
@@ -13749,6 +19092,7 @@ fn test_primitives_simple() {
                 pub add_: AddRelation,
                 pub const_: ConstRelation,
                 pub var_: VarRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -13756,6 +19100,10 @@ fn test_primitives_simple() {
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
+                    let _ = theory.strings.intern_str("q");
+                    let _ = theory.strings.intern_str("z");
+                    let _ = theory.strings.intern_str("x");
+                    let _ = theory.strings.intern_str("y");
                     theory.global_i64.define(0usize, 2i64);
                     theory.global_math.define(0usize, {
                         let tmp0 = theory.global_i64.get(0usize);
@@ -13772,12 +19120,142 @@ fn test_primitives_simple() {
                     theory.canonicalize();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    let _ = theory.strings.intern_str("q");
+                    let _ = theory.strings.intern_str("z");
+                    let _ = theory.strings.intern_str("x");
+                    let _ = theory.strings.intern_str("y");
+                    theory.global_i64.define(0usize, 2i64);
+                    theory.global_math.define(0usize, {
+                        let tmp0 = theory.global_i64.get(0usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_const((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_i64.define(1usize, 1i64);
+                    theory.global_string.define(0usize, IString(0u32));
+                    theory.global_string.define(1usize, IString(1u32));
+                    theory.global_string.define(2usize, IString(2u32));
+                    theory.global_string.define(3usize, IString(3u32));
+                    theory.global_i64.define(2usize, 0i64);
+                    theory.canonicalize();
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
                     self.deferred_update();
                     self.apply_rules(since);
                     self.canonicalize()
+                }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
                 }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
@@ -13786,13 +19264,19 @@ fn test_primitives_simple() {
                         if let qv12 = self.global_i64.get(2usize) {
                             if self.const_.check_0_1((qv12, qv13)) {
                                 #[doc = "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"]
-                                self.uf.math_.union(qv13, qv14);
+                                const _: () = ();
+                                self.uf.union_math_rule(
+                                    qv13,
+                                    qv14,
+                                    "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )",
+                                );
                             }
                         }
                     }
                     for (qone, qv1) in self.const_.iter_since(since, self.latest_timestamp) {
                         if qone == self.global_i64.get(0usize) {
                             #[doc = "( rewrite ( Const 2 ) ( Add ( Var \"z\" ) ( Var \"z\" ) ) )"]
+                            const _: () = ();
                             let qv6 = self.global_string.get(1usize);
                             let (qv7,) = self
                                 .var_
@@ -13801,6 +19285,7 @@ fn test_primitives_simple() {
                         }
                         if qone == self.global_i64.get(1usize) {
                             #[doc = "( rewrite ( Const one ) ( Add ( Var \"q\" ) ( Var \"q\" ) ) )"]
+                            const _: () = ();
                             let qv2 = self.global_string.get(0usize);
                             let (qv3,) = self
                                 .var_
@@ -13810,17 +19295,204 @@ fn test_primitives_simple() {
                         if qone == self.global_i64.get(2usize) {
                             for (qa_2, qv18) in self.mul_.iter_old_1_to_0_2((qv1,), since) {
                                 #[doc = "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"]
-                                self.uf.math_.union(qv1, qv18);
+                                const _: () = ();
+                                self.uf.union_math_rule(
+                                    qv1,
+                                    qv18,
+                                    "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )",
+                                );
                             }
                         }
                     }
                     for (qv8, qv9) in self.var_.iter_since(since, self.latest_timestamp) {
                         if qv8 == self.global_string.get(2usize) {
                             #[doc = "( rewrite ( Var \"x\" ) ( Var \"y\" ) )"]
+                            const _: () = ();
                             let qv10 = self.global_string.get(3usize);
                             self.delta.insert_var((qv10, qv9));
                         }
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qa, qv13, qv14) in self.mul_.iter_since(since, self.latest_timestamp) {
+                            if let qv12 = self.global_i64.get(2usize) {
+                                if self.const_.check_0_1((qv12, qv13)) {
+                                    #[doc = "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match("( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )");
+                                    }
+                                    self.uf.union_math_rule(
+                                        qv13,
+                                        qv14,
+                                        "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )",
+                                    );
+                                }
+                            }
+                        }
+                        for (qone, qv1) in self.const_.iter_since(since, self.latest_timestamp) {
+                            if qone == self.global_i64.get(0usize) {
+                                #[doc = "( rewrite ( Const 2 ) ( Add ( Var \"z\" ) ( Var \"z\" ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match(
+                                        "( rewrite ( Const 2 ) ( Add ( Var \"z\" ) ( Var \"z\" ) ) )",
+                                    );
+                                }
+                                let qv6 = self.global_string.get(1usize);
+                                let (qv7,) = self
+                                    .var_
+                                    .entry_0_to_1((qv6,), &mut self.delta, &mut self.uf);
+                                self.delta.insert_add((qv7, qv7, qv1));
+                            }
+                            if qone == self.global_i64.get(1usize) {
+                                #[doc = "( rewrite ( Const one ) ( Add ( Var \"q\" ) ( Var \"q\" ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match(
+                                        "( rewrite ( Const one ) ( Add ( Var \"q\" ) ( Var \"q\" ) ) )",
+                                    );
+                                }
+                                let qv2 = self.global_string.get(0usize);
+                                let (qv3,) = self
+                                    .var_
+                                    .entry_0_to_1((qv2,), &mut self.delta, &mut self.uf);
+                                self.delta.insert_add((qv3, qv3, qv1));
+                            }
+                            if qone == self.global_i64.get(2usize) {
+                                for (qa_2, qv18) in self.mul_.iter_old_1_to_0_2((qv1,), since) {
+                                    #[doc = "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match("( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )");
+                                    }
+                                    self.uf.union_math_rule(
+                                        qv1,
+                                        qv18,
+                                        "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )",
+                                    );
+                                }
+                            }
+                        }
+                        for (qv8, qv9) in self.var_.iter_since(since, self.latest_timestamp) {
+                            if qv8 == self.global_string.get(2usize) {
+                                #[doc = "( rewrite ( Var \"x\" ) ( Var \"y\" ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match("( rewrite ( Var \"x\" ) ( Var \"y\" ) )");
+                                }
+                                let qv10 = self.global_string.get(3usize);
+                                self.delta.insert_var((qv10, qv9));
+                            }
+                        }
+                    }
+                }
+                pub fn iter_mul(&self) -> impl '_ + Iterator<Item = <MulRelation as Relation>::Row> {
+                    self.mul_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_mul(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.mul_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_mul(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.mul_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_mul((x0, x1, out));
+                    out
+                }
+                pub fn iter_add(&self) -> impl '_ + Iterator<Item = <AddRelation as Relation>::Row> {
+                    self.add_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_add(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.add_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_add(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.add_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_add((x0, x1, out));
+                    out
+                }
+                pub fn iter_const(&self) -> impl '_ + Iterator<Item = <ConstRelation as Relation>::Row> {
+                    self.const_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_const(&mut self, x0: std::primitive::i64) -> Option<Math> {
+                    self.const_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_const(&mut self, x0: std::primitive::i64) -> Math {
+                    if let Some((out, _ts)) = self.const_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_const((x0, out));
+                    out
+                }
+                pub fn iter_var(&self) -> impl '_ + Iterator<Item = <VarRelation as Relation>::Row> {
+                    self.var_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_var(&mut self, x0: runtime::IString) -> Option<Math> {
+                    self.var_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_var(&mut self, x0: runtime::IString) -> Math {
+                    if let Some((out, _ts)) = self.var_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_var((x0, out));
+                    out
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -13853,7 +19525,7 @@ fn test_primitives_simple() {
                     self.const_.serialize(out);
                     self.var_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -13862,6 +19534,68 @@ fn test_primitives_simple() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -13905,10 +19639,12 @@ fn test_primitives_simple() {
                         progress |= self
                             .var_
                             .update(&mut self.delta.var_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.mul_
                         .update_finalize(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.add_
@@ -13918,7 +19654,7 @@ fn test_primitives_simple() {
                     self.var_
                         .update_finalize(&mut self.delta.var_, &mut self.uf, self.latest_timestamp);
                     self.global_math.update(&mut self.uf.math_);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.global_i64.update_finalize(self.latest_timestamp);
                     changed |= self.global_string.update_finalize(self.latest_timestamp);
                     changed |= self.global_math.update_finalize(self.latest_timestamp);
@@ -13944,7 +19680,7 @@ fn test_primitives_simple() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -14154,7 +19890,7 @@ fn triangle_join() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct FooRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, TimeStamp)>,
@@ -14272,7 +20008,8 @@ fn triangle_join() {
                     );
                     RadixSortable::wrap(&mut self.new).voracious_sort();
                     self.new.dedup();
-                    if !any_uprooted && self.new.is_empty() {
+                    let any_deleted = false;
+                    if !any_uprooted && !any_deleted && self.new.is_empty() {
                         insertions.clear();
                         self.math_num_uprooted_at_latest_retain = 0;
                         return;
@@ -14396,7 +20133,7 @@ fn triangle_join() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct BarRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, TimeStamp)>,
@@ -14514,7 +20251,8 @@ fn triangle_join() {
                     );
                     RadixSortable::wrap(&mut self.new).voracious_sort();
                     self.new.dedup();
-                    if !any_uprooted && self.new.is_empty() {
+                    let any_deleted = false;
+                    if !any_uprooted && !any_deleted && self.new.is_empty() {
                         insertions.clear();
                         self.math_num_uprooted_at_latest_retain = 0;
                         return;
@@ -14638,7 +20376,7 @@ fn triangle_join() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct BazRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, TimeStamp)>,
@@ -14756,7 +20494,8 @@ fn triangle_join() {
                     );
                     RadixSortable::wrap(&mut self.new).voracious_sort();
                     self.new.dedup();
-                    if !any_uprooted && self.new.is_empty() {
+                    let any_deleted = false;
+                    if !any_uprooted && !any_deleted && self.new.is_empty() {
                         insertions.clear();
                         self.math_num_uprooted_at_latest_retain = 0;
                         return;
@@ -14880,7 +20619,7 @@ fn triangle_join() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct TriangleRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -14998,7 +20737,8 @@ fn triangle_join() {
                     );
                     RadixSortable::wrap(&mut self.new).voracious_sort();
                     self.new.dedup();
-                    if !any_uprooted && self.new.is_empty() {
+                    let any_deleted = false;
+                    if !any_uprooted && !any_deleted && self.new.is_empty() {
                         insertions.clear();
                         self.math_num_uprooted_at_latest_retain = 0;
                         return;
@@ -15085,7 +20825,7 @@ fn triangle_join() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 foo_: Vec<<FooRelation as Relation>::Row>,
                 bar_: Vec<<BarRelation as Relation>::Row>,
@@ -15134,9 +20874,9 @@ fn triangle_join() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -15151,6 +20891,11 @@ fn triangle_join() {
                     match self {}
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {}
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -15158,10 +20903,16 @@ fn triangle_join() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -15171,18 +20922,61 @@ fn triangle_join() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 pub foo_: FooRelation,
                 pub bar_: BarRelation,
                 pub baz_: BazRelation,
                 pub triangle_: TriangleRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -15192,12 +20986,124 @@ fn triangle_join() {
                     let mut theory = Self::default();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
                     self.deferred_update();
                     self.apply_rules(since);
                     self.canonicalize()
+                }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
                 }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
@@ -15207,6 +21113,7 @@ fn triangle_join() {
                             for (qc,) in self.baz_.iter_all_1_to_0((qa,)) {
                                 if self.bar_.check_0_1((qb, qc)) {
                                     #[doc = "( rule ( ( Foo a b ) ( Bar b c ) ( Baz c a ) ) ( ( Triangle a b c ) ) )"]
+                                    const _: () = ();
                                     self.delta.insert_triangle((qa, qb, qc));
                                 }
                             }
@@ -15217,6 +21124,7 @@ fn triangle_join() {
                             for (qa_2,) in self.foo_.iter_old_1_to_0((qb_2,), since) {
                                 if self.baz_.check_0_1((qc_2, qa_2)) {
                                     #[doc = "( rule ( ( Foo a b ) ( Bar b c ) ( Baz c a ) ) ( ( Triangle a b c ) ) )"]
+                                    const _: () = ();
                                     self.delta.insert_triangle((qa_2, qb_2, qc_2));
                                 }
                             }
@@ -15227,11 +21135,86 @@ fn triangle_join() {
                             for (qb_3,) in self.bar_.iter_old_1_to_0((qc_3,), since) {
                                 if self.foo_.check_0_1((qa_3, qb_3)) {
                                     #[doc = "( rule ( ( Foo a b ) ( Bar b c ) ( Baz c a ) ) ( ( Triangle a b c ) ) )"]
+                                    const _: () = ();
                                     self.delta.insert_triangle((qa_3, qb_3, qc_3));
                                 }
                             }
                         }
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qa, qb) in self.foo_.iter_since(since, self.latest_timestamp) {
+                            if self.bar_.check_0((qb,)) {
+                                for (qc,) in self.baz_.iter_all_1_to_0((qa,)) {
+                                    if self.bar_.check_0_1((qb, qc)) {
+                                        #[doc = "( rule ( ( Foo a b ) ( Bar b c ) ( Baz c a ) ) ( ( Triangle a b c ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rule ( ( Foo a b ) ( Bar b c ) ( Baz c a ) ) ( ( Triangle a b c ) ) )") ;
+                                        }
+                                        self.delta.insert_triangle((qa, qb, qc));
+                                    }
+                                }
+                            }
+                        }
+                        for (qb_2, qc_2) in self.bar_.iter_since(since, self.latest_timestamp) {
+                            if self.baz_.check_0((qc_2,)) {
+                                for (qa_2,) in self.foo_.iter_old_1_to_0((qb_2,), since) {
+                                    if self.baz_.check_0_1((qc_2, qa_2)) {
+                                        #[doc = "( rule ( ( Foo a b ) ( Bar b c ) ( Baz c a ) ) ( ( Triangle a b c ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rule ( ( Foo a b ) ( Bar b c ) ( Baz c a ) ) ( ( Triangle a b c ) ) )") ;
+                                        }
+                                        self.delta.insert_triangle((qa_2, qb_2, qc_2));
+                                    }
+                                }
+                            }
+                        }
+                        for (qc_3, qa_3) in self.baz_.iter_since(since, self.latest_timestamp) {
+                            if self.foo_.check_0((qa_3,)) {
+                                for (qb_3,) in self.bar_.iter_old_1_to_0((qc_3,), since) {
+                                    if self.foo_.check_0_1((qa_3, qb_3)) {
+                                        #[doc = "( rule ( ( Foo a b ) ( Bar b c ) ( Baz c a ) ) ( ( Triangle a b c ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rule ( ( Foo a b ) ( Bar b c ) ( Baz c a ) ) ( ( Triangle a b c ) ) )") ;
+                                        }
+                                        self.delta.insert_triangle((qa_3, qb_3, qc_3));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pub fn iter_foo(&self) -> impl '_ + Iterator<Item = <FooRelation as Relation>::Row> {
+                    self.foo_.iter_all()
+                }
+                pub fn iter_bar(&self) -> impl '_ + Iterator<Item = <BarRelation as Relation>::Row> {
+                    self.bar_.iter_all()
+                }
+                pub fn iter_baz(&self) -> impl '_ + Iterator<Item = <BazRelation as Relation>::Row> {
+                    self.baz_.iter_all()
+                }
+                pub fn iter_triangle(&self) -> impl '_ + Iterator<Item = <TriangleRelation as Relation>::Row> {
+                    self.triangle_.iter_all()
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -15264,7 +21247,7 @@ fn triangle_join() {
                     self.baz_.serialize(out);
                     self.triangle_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -15273,6 +21256,68 @@ fn triangle_join() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -15318,10 +21363,12 @@ fn triangle_join() {
                             &mut self.uf,
                             self.latest_timestamp,
                         );
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.foo_
                         .update_finalize(&mut self.delta.foo_, &mut self.uf, self.latest_timestamp);
                     self.bar_
@@ -15333,7 +21380,7 @@ fn triangle_join() {
                         &mut self.uf,
                         self.latest_timestamp,
                     );
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.foo_.has_new();
                     changed |= self.bar_.has_new();
                     changed |= self.baz_.has_new();
@@ -15356,7 +21403,7 @@ fn triangle_join() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -15573,7 +21620,7 @@ fn edgecase0() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -15641,14 +21688,31 @@ fn edgecase0() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Mul",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -15656,6 +21720,17 @@ fn edgecase0() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Mul",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -15675,12 +21750,22 @@ fn edgecase0() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Mul", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -15688,6 +21773,9 @@ fn edgecase0() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Mul");
+                        }
                         true
                     } else {
                         false
@@ -15882,7 +21970,7 @@ fn edgecase0() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -15949,14 +22037,31 @@ fn edgecase0() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Add",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -15964,6 +22069,17 @@ fn edgecase0() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Add",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -15983,12 +22099,22 @@ fn edgecase0() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Add", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -15996,6 +22122,9 @@ fn edgecase0() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Add");
+                        }
                         true
                     } else {
                         false
@@ -16167,7 +22296,7 @@ fn edgecase0() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 mul_: Vec<<MulRelation as Relation>::Row>,
                 add_: Vec<<AddRelation as Relation>::Row>,
@@ -16209,9 +22338,9 @@ fn edgecase0() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -16232,6 +22361,14 @@ fn edgecase0() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Mul(..) => Some(1u64),
+                        Enode::Add(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -16248,10 +22385,16 @@ fn edgecase0() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -16261,16 +22404,59 @@ fn edgecase0() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 pub mul_: MulRelation,
                 pub add_: AddRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -16280,12 +22466,124 @@ fn edgecase0() {
                     let mut theory = Self::default();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
                     self.deferred_update();
                     self.apply_rules(since);
                     self.canonicalize()
+                }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
                 }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
@@ -16295,6 +22593,7 @@ fn edgecase0() {
                             for (qv4, qv5) in self.add_.iter_all_0_to_1_2((qv2,)) {
                                 for (qc,) in self.mul_.iter_all_0_2_to_1((qa, qv4)) {
                                     #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
+                                    const _: () = ();
                                     let (qv6,) =
                                         self.add_
                                             .entry_0_1_to_2((qb, qc), &mut self.delta, &mut self.uf);
@@ -16306,6 +22605,7 @@ fn edgecase0() {
                             for (qb_2, qv9) in self.mul_.iter_old_0_to_1_2((qa,), since) {
                                 for (qv12,) in self.add_.iter_all_0_1_to_2((qv9, qv2)) {
                                     #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
+                                    const _: () = ();
                                     let (qv13,) =
                                         self.add_
                                             .entry_0_1_to_2((qb_2, qb), &mut self.delta, &mut self.uf);
@@ -16319,6 +22619,7 @@ fn edgecase0() {
                             for (qa_3, qc_3) in self.mul_.iter_old_2_to_0_1((qv18,), since) {
                                 for (qb_3,) in self.mul_.iter_old_0_2_to_1((qa_3, qv16), since) {
                                     #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
+                                    const _: () = ();
                                     let (qv20,) =
                                         self.add_
                                             .entry_0_1_to_2((qb_3, qc_3), &mut self.delta, &mut self.uf);
@@ -16327,6 +22628,123 @@ fn edgecase0() {
                             }
                         }
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qa, qb, qv2) in self.mul_.iter_since(since, self.latest_timestamp) {
+                            if self.mul_.check_0((qa,)) {
+                                for (qv4, qv5) in self.add_.iter_all_0_to_1_2((qv2,)) {
+                                    for (qc,) in self.mul_.iter_all_0_2_to_1((qa, qv4)) {
+                                        #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )") ;
+                                        }
+                                        let (qv6,) =
+                                            self.add_
+                                                .entry_0_1_to_2((qb, qc), &mut self.delta, &mut self.uf);
+                                        self.delta.insert_mul((qa, qv6, qv5));
+                                    }
+                                }
+                            }
+                            if self.add_.check_1((qv2,)) {
+                                for (qb_2, qv9) in self.mul_.iter_old_0_to_1_2((qa,), since) {
+                                    for (qv12,) in self.add_.iter_all_0_1_to_2((qv9, qv2)) {
+                                        #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )") ;
+                                        }
+                                        let (qv13,) =
+                                            self.add_
+                                                .entry_0_1_to_2((qb_2, qb), &mut self.delta, &mut self.uf);
+                                        self.delta.insert_mul((qa, qv13, qv12));
+                                    }
+                                }
+                            }
+                        }
+                        for (qv16, qv18, qv19) in self.add_.iter_since(since, self.latest_timestamp) {
+                            if self.mul_.check_2((qv16,)) {
+                                for (qa_3, qc_3) in self.mul_.iter_old_2_to_0_1((qv18,), since) {
+                                    for (qb_3,) in self.mul_.iter_old_0_2_to_1((qa_3, qv16), since) {
+                                        #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )") ;
+                                        }
+                                        let (qv20,) = self.add_.entry_0_1_to_2(
+                                            (qb_3, qc_3),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        self.delta.insert_mul((qa_3, qv20, qv19));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pub fn iter_mul(&self) -> impl '_ + Iterator<Item = <MulRelation as Relation>::Row> {
+                    self.mul_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_mul(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.mul_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_mul(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.mul_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_mul((x0, x1, out));
+                    out
+                }
+                pub fn iter_add(&self) -> impl '_ + Iterator<Item = <AddRelation as Relation>::Row> {
+                    self.add_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_add(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.add_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_add(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.add_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_add((x0, x1, out));
+                    out
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -16352,7 +22770,7 @@ fn edgecase0() {
                     self.mul_.serialize(out);
                     self.add_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -16361,6 +22779,68 @@ fn edgecase0() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -16389,15 +22869,17 @@ fn edgecase0() {
                         progress |= self
                             .add_
                             .update(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.mul_
                         .update_finalize(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.add_
                         .update_finalize(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.mul_.has_new();
                     changed |= self.add_.has_new();
                     self.uf.reset_num_uprooted();
@@ -16416,7 +22898,7 @@ fn edgecase0() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -16591,6 +23073,7 @@ fn edgecase0_no_egglog_compat() {
                 global_variable_types: {},
                 rule_tries: [
                     premise: [IterNew, r0(v3, v4, v5)]
+                    meta: "( rewrite ( Mul a b ) ( Mul b a ) )"
                     actions: [
                         [Action::Insert, r0(v3, v4, v5)],
                         [Action::Insert, r0(v4, v3, v5)],
@@ -16612,6 +23095,7 @@ fn edgecase0_no_egglog_compat() {
                         ],
                     ],
                     premise: [IterNew, r1(v0, v1, v2)]
+                    meta: "( rewrite ( Add a b ) ( Add b a ) )"
                     actions: [
                         [Action::Insert, r1(v0, v1, v2)],
                         [Action::Insert, r1(v1, v0, v2)],
@@ -16639,7 +23123,7 @@ fn edgecase0_no_egglog_compat() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -16707,14 +23191,31 @@ fn edgecase0_no_egglog_compat() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Mul",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -16722,6 +23223,17 @@ fn edgecase0_no_egglog_compat() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Mul",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -16741,12 +23253,22 @@ fn edgecase0_no_egglog_compat() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Mul", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -16754,6 +23276,9 @@ fn edgecase0_no_egglog_compat() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Mul");
+                        }
                         true
                     } else {
                         false
@@ -16948,7 +23473,7 @@ fn edgecase0_no_egglog_compat() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -17014,14 +23539,31 @@ fn edgecase0_no_egglog_compat() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Add",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -17029,6 +23571,17 @@ fn edgecase0_no_egglog_compat() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Add",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -17048,12 +23601,22 @@ fn edgecase0_no_egglog_compat() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Add", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -17061,6 +23624,9 @@ fn edgecase0_no_egglog_compat() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Add");
+                        }
                         true
                     } else {
                         false
@@ -17209,7 +23775,7 @@ fn edgecase0_no_egglog_compat() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 mul_: Vec<<MulRelation as Relation>::Row>,
                 add_: Vec<<AddRelation as Relation>::Row>,
@@ -17251,9 +23817,9 @@ fn edgecase0_no_egglog_compat() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -17274,6 +23840,14 @@ fn edgecase0_no_egglog_compat() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Mul(..) => Some(1u64),
+                        Enode::Add(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -17290,10 +23864,16 @@ fn edgecase0_no_egglog_compat() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -17303,16 +23883,59 @@ fn edgecase0_no_egglog_compat() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 pub mul_: MulRelation,
                 pub add_: AddRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -17322,6 +23945,51 @@ fn edgecase0_no_egglog_compat() {
                     let mut theory = Self::default();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
@@ -17329,10 +23997,79 @@ fn edgecase0_no_egglog_compat() {
                     self.apply_rules(since);
                     self.canonicalize()
                 }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
+                }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
                 pub fn apply_rules(&mut self, since: TimeStamp) {
                     for (qa_2, qb_2, qv5) in self.mul_.iter_since(since, self.latest_timestamp) {
+                        #[doc = "( rewrite ( Mul a b ) ( Mul b a ) )"]
+                        const _: () = ();
                         {
                             self.delta.insert_mul((qa_2, qb_2, qv5));
                             self.delta.insert_mul((qb_2, qa_2, qv5));
@@ -17341,6 +24078,7 @@ fn edgecase0_no_egglog_compat() {
                             for (qv10, qv11) in self.add_.iter_all_0_to_1_2((qv5,)) {
                                 for (qc,) in self.mul_.iter_all_0_2_to_1((qa_2, qv10)) {
                                     #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
+                                    const _: () = ();
                                     let (qv12,) =
                                         self.add_
                                             .entry_0_1_to_2((qb_2, qc), &mut self.delta, &mut self.uf);
@@ -17352,6 +24090,8 @@ fn edgecase0_no_egglog_compat() {
                         }
                     }
                     for (qa, qb, qv2) in self.add_.iter_since(since, self.latest_timestamp) {
+                        #[doc = "( rewrite ( Add a b ) ( Add b a ) )"]
+                        const _: () = ();
                         {
                             self.delta.insert_add((qa, qb, qv2));
                             self.delta.insert_add((qb, qa, qv2));
@@ -17360,6 +24100,7 @@ fn edgecase0_no_egglog_compat() {
                             for (qa_4, qc_2) in self.mul_.iter_old_2_to_0_1((qb,), since) {
                                 for (qb_4,) in self.mul_.iter_old_0_2_to_1((qa_4, qa), since) {
                                     #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
+                                    const _: () = ();
                                     let (qv19,) =
                                         self.add_
                                             .entry_0_1_to_2((qb_4, qc_2), &mut self.delta, &mut self.uf);
@@ -17370,6 +24111,133 @@ fn edgecase0_no_egglog_compat() {
                             }
                         }
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qa_2, qb_2, qv5) in self.mul_.iter_since(since, self.latest_timestamp) {
+                            #[doc = "( rewrite ( Mul a b ) ( Mul b a ) )"]
+                            const _: () = ();
+                            {
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match("( rewrite ( Mul a b ) ( Mul b a ) )");
+                                }
+                                self.delta.insert_mul((qa_2, qb_2, qv5));
+                                self.delta.insert_mul((qb_2, qa_2, qv5));
+                            }
+                            if self.mul_.check_0((qa_2,)) {
+                                for (qv10, qv11) in self.add_.iter_all_0_to_1_2((qv5,)) {
+                                    for (qc,) in self.mul_.iter_all_0_2_to_1((qa_2, qv10)) {
+                                        #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )") ;
+                                        }
+                                        let (qv12,) =
+                                            self.add_
+                                                .entry_0_1_to_2((qb_2, qc), &mut self.delta, &mut self.uf);
+                                        self.delta.insert_mul((qa_2, qv12, qv11));
+                                        self.delta.insert_mul((qv12, qa_2, qv11));
+                                        self.delta.insert_add((qc, qb_2, qv12));
+                                    }
+                                }
+                            }
+                        }
+                        for (qa, qb, qv2) in self.add_.iter_since(since, self.latest_timestamp) {
+                            #[doc = "( rewrite ( Add a b ) ( Add b a ) )"]
+                            const _: () = ();
+                            {
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match("( rewrite ( Add a b ) ( Add b a ) )");
+                                }
+                                self.delta.insert_add((qa, qb, qv2));
+                                self.delta.insert_add((qb, qa, qv2));
+                            }
+                            if self.mul_.check_2((qa,)) {
+                                for (qa_4, qc_2) in self.mul_.iter_old_2_to_0_1((qb,), since) {
+                                    for (qb_4,) in self.mul_.iter_old_0_2_to_1((qa_4, qa), since) {
+                                        #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )") ;
+                                        }
+                                        let (qv19,) = self.add_.entry_0_1_to_2(
+                                            (qb_4, qc_2),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        self.delta.insert_mul((qa_4, qv19, qv2));
+                                        self.delta.insert_mul((qv19, qa_4, qv2));
+                                        self.delta.insert_add((qc_2, qb_4, qv19));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pub fn iter_mul(&self) -> impl '_ + Iterator<Item = <MulRelation as Relation>::Row> {
+                    self.mul_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_mul(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.mul_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_mul(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.mul_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_mul((x0, x1, out));
+                    out
+                }
+                pub fn iter_add(&self) -> impl '_ + Iterator<Item = <AddRelation as Relation>::Row> {
+                    self.add_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_add(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.add_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_add(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.add_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_add((x0, x1, out));
+                    out
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -17395,7 +24263,7 @@ fn edgecase0_no_egglog_compat() {
                     self.mul_.serialize(out);
                     self.add_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -17404,6 +24272,68 @@ fn edgecase0_no_egglog_compat() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -17432,15 +24362,17 @@ fn edgecase0_no_egglog_compat() {
                         progress |= self
                             .add_
                             .update(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.mul_
                         .update_finalize(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.add_
                         .update_finalize(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.mul_.has_new();
                     changed |= self.add_.has_new();
                     self.uf.reset_num_uprooted();
@@ -17459,7 +24391,7 @@ fn edgecase0_no_egglog_compat() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -17524,7 +24456,7 @@ fn test_into_codegen() {
             use oatlog::runtime::{self, *};
             eclass_wrapper_ty!(Math);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -17590,14 +24522,31 @@ fn test_into_codegen() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Mul",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -17605,6 +24554,17 @@ fn test_into_codegen() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Mul",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -17624,12 +24584,22 @@ fn test_into_codegen() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Mul", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -17637,6 +24607,9 @@ fn test_into_codegen() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Mul");
+                        }
                         true
                     } else {
                         false
@@ -17785,7 +24758,7 @@ fn test_into_codegen() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -17851,14 +24824,31 @@ fn test_into_codegen() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Add",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -17866,6 +24856,17 @@ fn test_into_codegen() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Add",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -17885,12 +24886,22 @@ fn test_into_codegen() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Add", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -17898,6 +24909,9 @@ fn test_into_codegen() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Add");
+                        }
                         true
                     } else {
                         false
@@ -18046,7 +25060,7 @@ fn test_into_codegen() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 mul_: Vec<<MulRelation as Relation>::Row>,
                 add_: Vec<<AddRelation as Relation>::Row>,
@@ -18088,9 +25102,9 @@ fn test_into_codegen() {
             pub enum Eclass {
                 Math(Math),
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -18111,6 +25125,14 @@ fn test_into_codegen() {
                     }
                 }
             }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Mul(..) => Some(1u64),
+                        Enode::Add(..) => Some(1u64),
+                    }
+                }
+            }
             impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
                 #[allow(unreachable_code)]
                 fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
@@ -18127,10 +25149,16 @@ fn test_into_codegen() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -18140,16 +25168,59 @@ fn test_into_codegen() {
                 fn reset_num_uprooted(&mut self) {
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 pub mul_: MulRelation,
                 pub add_: AddRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -18159,6 +25230,51 @@ fn test_into_codegen() {
                     let mut theory = Self::default();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
@@ -18166,12 +25282,80 @@ fn test_into_codegen() {
                     self.apply_rules(since);
                     self.canonicalize()
                 }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
+                }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
                 pub fn apply_rules(&mut self, since: TimeStamp) {
                     for (qv2, qc, qv4) in self.mul_.iter_since(since, self.latest_timestamp) {
                         for (qa, qb) in self.add_.iter_all_2_to_0_1((qv2,)) {
                             #[doc = "( rewrite ( Mul ( Add a b ) c ) ( Add ( Mul a c ) ( Mul b c ) ) )"]
+                            const _: () = ();
                             let (qv6,) = self
                                 .mul_
                                 .entry_0_1_to_2((qb, qc), &mut self.delta, &mut self.uf);
@@ -18184,6 +25368,7 @@ fn test_into_codegen() {
                     for (qa_2, qb_2, qv9) in self.add_.iter_since(since, self.latest_timestamp) {
                         for (qc_2, qv11) in self.mul_.iter_old_0_to_1_2((qv9,), since) {
                             #[doc = "( rewrite ( Mul ( Add a b ) c ) ( Add ( Mul a c ) ( Mul b c ) ) )"]
+                            const _: () = ();
                             let (qv13,) = self
                                 .mul_
                                 .entry_0_1_to_2((qb_2, qc_2), &mut self.delta, &mut self.uf);
@@ -18193,6 +25378,105 @@ fn test_into_codegen() {
                             self.delta.insert_add((qv12, qv13, qv11));
                         }
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qv2, qc, qv4) in self.mul_.iter_since(since, self.latest_timestamp) {
+                            for (qa, qb) in self.add_.iter_all_2_to_0_1((qv2,)) {
+                                #[doc = "( rewrite ( Mul ( Add a b ) c ) ( Add ( Mul a c ) ( Mul b c ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match(
+                                        "( rewrite ( Mul ( Add a b ) c ) ( Add ( Mul a c ) ( Mul b c ) ) )",
+                                    );
+                                }
+                                let (qv6,) = self
+                                    .mul_
+                                    .entry_0_1_to_2((qb, qc), &mut self.delta, &mut self.uf);
+                                let (qv5,) = self
+                                    .mul_
+                                    .entry_0_1_to_2((qa, qc), &mut self.delta, &mut self.uf);
+                                self.delta.insert_add((qv5, qv6, qv4));
+                            }
+                        }
+                        for (qa_2, qb_2, qv9) in self.add_.iter_since(since, self.latest_timestamp) {
+                            for (qc_2, qv11) in self.mul_.iter_old_0_to_1_2((qv9,), since) {
+                                #[doc = "( rewrite ( Mul ( Add a b ) c ) ( Add ( Mul a c ) ( Mul b c ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match(
+                                        "( rewrite ( Mul ( Add a b ) c ) ( Add ( Mul a c ) ( Mul b c ) ) )",
+                                    );
+                                }
+                                let (qv13,) =
+                                    self.mul_
+                                        .entry_0_1_to_2((qb_2, qc_2), &mut self.delta, &mut self.uf);
+                                let (qv12,) =
+                                    self.mul_
+                                        .entry_0_1_to_2((qa_2, qc_2), &mut self.delta, &mut self.uf);
+                                self.delta.insert_add((qv12, qv13, qv11));
+                            }
+                        }
+                    }
+                }
+                pub fn iter_mul(&self) -> impl '_ + Iterator<Item = <MulRelation as Relation>::Row> {
+                    self.mul_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_mul(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.mul_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_mul(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.mul_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_mul((x0, x1, out));
+                    out
+                }
+                pub fn iter_add(&self) -> impl '_ + Iterator<Item = <AddRelation as Relation>::Row> {
+                    self.add_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_add(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.add_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_add(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.add_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_add((x0, x1, out));
+                    out
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -18218,7 +25502,7 @@ fn test_into_codegen() {
                     self.mul_.serialize(out);
                     self.add_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -18227,6 +25511,68 @@ fn test_into_codegen() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -18255,15 +25601,17 @@ fn test_into_codegen() {
                         progress |= self
                             .add_
                             .update(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.mul_
                         .update_finalize(&mut self.delta.mul_, &mut self.uf, self.latest_timestamp);
                     self.add_
                         .update_finalize(&mut self.delta.add_, &mut self.uf, self.latest_timestamp);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.mul_.has_new();
                     changed |= self.add_.has_new();
                     self.uf.reset_num_uprooted();
@@ -18282,7 +25630,7 @@ fn test_into_codegen() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {
@@ -20047,6 +27395,7 @@ fn lir_math() {
                         ],
                     ],
                     premise: [IterNew, r4(v32, v33, v34)]
+                    meta: "( rewrite ( Add a b ) ( Add b a ) )"
                     actions: [
                         [Action::Insert, r4(v32, v33, v34)],
                         [Action::Insert, r4(v33, v32, v34)],
@@ -20121,6 +27470,7 @@ fn lir_math() {
                         ],
                     ],
                     premise: [IterNew, r5(v14, v15, v16)]
+                    meta: "( rewrite ( Sub a b ) ( Add a ( Mul ( Const -1 ) b ) ) )"
                     actions: [
                         [Action::Entry, r15(v17) on ir_bogus],
                         [Action::Entry, r13(v17, v18) on ir0],
@@ -20142,6 +27492,7 @@ fn lir_math() {
                         ],
                     ],
                     premise: [IterNew, r6(v35, v36, v37)]
+                    meta: "( rewrite ( Mul a b ) ( Mul b a ) )"
                     actions: [
                         [Action::Insert, r6(v35, v36, v37)],
                         [Action::Insert, r6(v36, v35, v37)],
@@ -20559,7 +27910,7 @@ fn lir_math() {
             eclass_wrapper_ty!(FuelUnit);
             eclass_wrapper_ty!(Math);
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct FuelRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(FuelUnit, FuelUnit, TimeStamp)>,
@@ -20623,11 +27974,28 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((uf.fuel_unit_.find(x0),)) {
+                        let __canon_key = (uf.fuel_unit_.find(x0),);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.fuel_unit_.find(x1);
+                                    let __ry = uf.fuel_unit_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Fuel",
+                                                "FuelUnit",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![runtime::explain::TaggedId::new("FuelUnit", x0.inner())],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.fuel_unit_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -20635,6 +28003,14 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Fuel",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![runtime::explain::TaggedId::new("FuelUnit", x0.inner())],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.fuel_unit_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -20654,9 +28030,19 @@ fn lir_math() {
                     self.fuel_unit_num_uprooted_at_latest_retain = uf.fuel_unit_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.fuel_unit_.is_root_mut(&mut x0) & uf.fuel_unit_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Fuel", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -20664,6 +28050,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Fuel");
+                        }
                         true
                     } else {
                         false
@@ -20810,7 +28199,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct ZeroFuelRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(FuelUnit, TimeStamp)>,
@@ -20870,11 +28259,28 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0,) in insertions {
-                        match self.fd_index_.entry(()) {
+                        let __canon_key = ();
+                        match self.fd_index_.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y0, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y0;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.fuel_unit_.find(x0);
+                                    let __ry = uf.fuel_unit_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "ZeroFuel",
+                                                "FuelUnit",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x0.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.fuel_unit_.union_mut(&mut x0, y0));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -20882,6 +28288,14 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "ZeroFuel",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x0.inner(),
+                                    );
+                                }
                                 entry.insert((uf.fuel_unit_.find(x0), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -20900,9 +28314,19 @@ fn lir_math() {
                     let offset = insertions.len();
                     self.fuel_unit_num_uprooted_at_latest_retain = uf.fuel_unit_.num_uprooted();
                     self.fd_index_.retain(|&(), &mut (mut x0, _timestamp)| {
+                        let __orig_key_hash = if uf.explain.is_some() {
+                            Some(runtime::explain::hash_key(&()))
+                        } else {
+                            None
+                        };
                         if uf.fuel_unit_.is_root_mut(&mut x0) {
                             true
                         } else {
+                            if let Some(__h) = __orig_key_hash {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.stage_uprooted("ZeroFuel", __h, x0.inner());
+                                }
+                            }
                             insertions.push((x0,));
                             false
                         }
@@ -20910,6 +28334,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("ZeroFuel");
+                        }
                         true
                     } else {
                         false
@@ -21015,7 +28442,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct DiffRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -21081,14 +28508,31 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Diff",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -21096,6 +28540,17 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Diff",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -21115,12 +28570,22 @@ fn lir_math() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Diff", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -21128,6 +28593,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Diff");
+                        }
                         true
                     } else {
                         false
@@ -21276,7 +28744,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct IntegralRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(FuelUnit, Math, Math, Math, TimeStamp)>,
@@ -21346,15 +28814,32 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2, mut x3) in insertions {
-                        match self.fd_index_0_1_2.entry((
-                            uf.fuel_unit_.find(x0),
-                            uf.math_.find(x1),
-                            uf.math_.find(x2),
-                        )) {
+                        let __canon_key = (uf.fuel_unit_.find(x0), uf.math_.find(x1), uf.math_.find(x2));
+                        match self.fd_index_0_1_2.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y3, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y3;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x3);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Integral",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("FuelUnit", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x2.inner()),
+                                                ],
+                                                x3.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x3, y3));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -21362,6 +28847,18 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Integral",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("FuelUnit", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                            runtime::explain::TaggedId::new("Math", x2.inner()),
+                                        ],
+                                        x3.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x3), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -21384,6 +28881,11 @@ fn lir_math() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1_2
                         .retain(|&(mut x0, mut x1, mut x2), &mut (mut x3, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1, x2)))
+                            } else {
+                                None
+                            };
                             if uf.fuel_unit_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
@@ -21391,6 +28893,11 @@ fn lir_math() {
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Integral", __h, x3.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2, x3));
                                 false
                             }
@@ -21398,6 +28905,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Integral");
+                        }
                         true
                     } else {
                         false
@@ -21647,7 +29157,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct AddRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -21714,14 +29224,31 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Add",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -21729,6 +29256,17 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Add",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -21748,12 +29286,22 @@ fn lir_math() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Add", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -21761,6 +29309,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Add");
+                        }
                         true
                     } else {
                         false
@@ -21932,7 +29483,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct SubRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -21998,14 +29549,31 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Sub",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -22013,6 +29581,17 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Sub",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -22032,12 +29611,22 @@ fn lir_math() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Sub", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -22045,6 +29634,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Sub");
+                        }
                         true
                     } else {
                         false
@@ -22193,7 +29785,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct MulRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -22261,14 +29853,31 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Mul",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -22276,6 +29885,17 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Mul",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -22295,12 +29915,22 @@ fn lir_math() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Mul", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -22308,6 +29938,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Mul");
+                        }
                         true
                     } else {
                         false
@@ -22502,7 +30135,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct DivRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -22567,14 +30200,31 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Div",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -22582,6 +30232,17 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Div",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -22601,12 +30262,22 @@ fn lir_math() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Div", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -22614,6 +30285,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Div");
+                        }
                         true
                     } else {
                         false
@@ -22739,7 +30413,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct PowRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, Math, TimeStamp)>,
@@ -22808,14 +30482,31 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1, mut x2) in insertions {
-                        match self
-                            .fd_index_0_1
-                            .entry((uf.math_.find(x0), uf.math_.find(x1)))
-                        {
+                        let __canon_key = (uf.math_.find(x0), uf.math_.find(x1));
+                        match self.fd_index_0_1.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y2, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y2;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x2);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Pow",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![
+                                                    runtime::explain::TaggedId::new("Math", x0.inner()),
+                                                    runtime::explain::TaggedId::new("Math", x1.inner()),
+                                                ],
+                                                x2.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x2, y2));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -22823,6 +30514,17 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Pow",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![
+                                            runtime::explain::TaggedId::new("Math", x0.inner()),
+                                            runtime::explain::TaggedId::new("Math", x1.inner()),
+                                        ],
+                                        x2.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x2), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -22842,12 +30544,22 @@ fn lir_math() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0_1
                         .retain(|&(mut x0, mut x1), &mut (mut x2, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0, x1)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0)
                                 & uf.math_.is_root_mut(&mut x1)
                                 & uf.math_.is_root_mut(&mut x2)
                             {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Pow", __h, x2.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1, x2));
                                 false
                             }
@@ -22855,6 +30567,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Pow");
+                        }
                         true
                     } else {
                         false
@@ -23072,7 +30787,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct LnRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, TimeStamp)>,
@@ -23135,11 +30850,28 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((uf.math_.find(x0),)) {
+                        let __canon_key = (uf.math_.find(x0),);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Ln",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![runtime::explain::TaggedId::new("Math", x0.inner())],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -23147,6 +30879,14 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Ln",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![runtime::explain::TaggedId::new("Math", x0.inner())],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -23166,9 +30906,19 @@ fn lir_math() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0) & uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Ln", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -23176,6 +30926,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Ln");
+                        }
                         true
                     } else {
                         false
@@ -23296,7 +31049,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct SqrtRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, TimeStamp)>,
@@ -23359,11 +31112,28 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((uf.math_.find(x0),)) {
+                        let __canon_key = (uf.math_.find(x0),);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Sqrt",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![runtime::explain::TaggedId::new("Math", x0.inner())],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -23371,6 +31141,14 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Sqrt",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![runtime::explain::TaggedId::new("Math", x0.inner())],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -23390,9 +31168,19 @@ fn lir_math() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0) & uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Sqrt", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -23400,6 +31188,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Sqrt");
+                        }
                         true
                     } else {
                         false
@@ -23520,7 +31311,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct SinRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, TimeStamp)>,
@@ -23583,11 +31374,28 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((uf.math_.find(x0),)) {
+                        let __canon_key = (uf.math_.find(x0),);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Sin",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![runtime::explain::TaggedId::new("Math", x0.inner())],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -23595,6 +31403,14 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Sin",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![runtime::explain::TaggedId::new("Math", x0.inner())],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -23614,9 +31430,19 @@ fn lir_math() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0) & uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Sin", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -23624,6 +31450,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Sin");
+                        }
                         true
                     } else {
                         false
@@ -23749,7 +31578,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct CosRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(Math, Math, TimeStamp)>,
@@ -23812,11 +31641,28 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((uf.math_.find(x0),)) {
+                        let __canon_key = (uf.math_.find(x0),);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Cos",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![runtime::explain::TaggedId::new("Math", x0.inner())],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -23824,6 +31670,14 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Cos",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![runtime::explain::TaggedId::new("Math", x0.inner())],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -23843,9 +31697,19 @@ fn lir_math() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x0) & uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Cos", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -23853,6 +31717,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Cos");
+                        }
                         true
                     } else {
                         false
@@ -23978,7 +31845,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct ConstRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(std::primitive::i64, Math, TimeStamp)>,
@@ -24042,11 +31909,28 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((x0,)) {
+                        let __canon_key = (x0,);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Const",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -24054,6 +31938,14 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Const",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -24073,9 +31965,19 @@ fn lir_math() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Const", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -24083,6 +31985,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Const");
+                        }
                         true
                     } else {
                         false
@@ -24208,7 +32113,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct VarRelation {
                 new: Vec<<Self as Relation>::Row>,
                 all: Vec<(runtime::IString, Math, TimeStamp)>,
@@ -24272,11 +32177,28 @@ fn lir_math() {
                     latest_timestamp: TimeStamp,
                 ) {
                     for &(mut x0, mut x1) in insertions {
-                        match self.fd_index_0.entry((x0,)) {
+                        let __canon_key = (x0,);
+                        match self.fd_index_0.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
                                 let (y1, timestamp) = entry.get_mut();
                                 let changed = false;
                                 let old_val = *y1;
+                                if uf.explain.is_some() {
+                                    let __rx = uf.math_.find(x1);
+                                    let __ry = uf.math_.find(old_val);
+                                    if __rx != __ry {
+                                        if let Some(__ex) = &mut uf.explain {
+                                            __ex.record_congruence(
+                                                "Var",
+                                                "Math",
+                                                runtime::explain::hash_key(&__canon_key),
+                                                vec![],
+                                                x1.inner(),
+                                                old_val.inner(),
+                                            );
+                                        }
+                                    }
+                                }
                                 let changed = changed | (old_val != uf.math_.union_mut(&mut x1, y1));
                                 if changed {
                                     *timestamp = latest_timestamp;
@@ -24284,6 +32206,14 @@ fn lir_math() {
                                 }
                             }
                             runtime::HashMapEntry::Vacant(entry) => {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.register_row(
+                                        "Var",
+                                        runtime::explain::hash_key(&__canon_key),
+                                        vec![],
+                                        x1.inner(),
+                                    );
+                                }
                                 entry.insert((uf.math_.find(x1), latest_timestamp));
                                 self.dirty = true;
                             }
@@ -24303,9 +32233,19 @@ fn lir_math() {
                     self.math_num_uprooted_at_latest_retain = uf.math_.num_uprooted();
                     self.fd_index_0
                         .retain(|&(mut x0,), &mut (mut x1, _timestamp)| {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
                             if uf.math_.is_root_mut(&mut x1) {
                                 true
                             } else {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted("Var", __h, x1.inner());
+                                    }
+                                }
                                 insertions.push((x0, x1));
                                 false
                             }
@@ -24313,6 +32253,9 @@ fn lir_math() {
                     if insertions.len() > offset {
                         self.dirty = true;
                         self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.clear_staged("Var");
+                        }
                         true
                     } else {
                         false
@@ -24433,7 +32376,7 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Delta {
                 fuel_: Vec<<FuelRelation as Relation>::Row>,
                 zero_fuel_: Vec<<ZeroFuelRelation as Relation>::Row>,
@@ -24554,14 +32497,14 @@ fn lir_math() {
                 FuelUnit(FuelUnit),
                 Math(Math),
             }
-            impl Into<Eclass> for FuelUnit {
-                fn into(self) -> Eclass {
-                    Eclass::FuelUnit(self)
+            impl From<FuelUnit> for Eclass {
+                fn from(val: FuelUnit) -> Self {
+                    Eclass::FuelUnit(val)
                 }
             }
-            impl Into<Eclass> for Math {
-                fn into(self) -> Eclass {
-                    Eclass::Math(self)
+            impl From<Math> for Eclass {
+                fn from(val: Math) -> Self {
+                    Eclass::Math(val)
                 }
             }
             #[allow(
@@ -24605,6 +32548,27 @@ fn lir_math() {
                         Enode::Cos(x0) => vec![x0],
                         Enode::Const(x0) => vec![],
                         Enode::Var(x0) => vec![],
+                    }
+                }
+            }
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        Enode::Fuel(..) => Some(1u64),
+                        Enode::ZeroFuel(..) => Some(1u64),
+                        Enode::Diff(..) => Some(1u64),
+                        Enode::Integral(..) => Some(1u64),
+                        Enode::Add(..) => Some(1u64),
+                        Enode::Sub(..) => Some(1u64),
+                        Enode::Mul(..) => Some(1u64),
+                        Enode::Div(..) => Some(1u64),
+                        Enode::Pow(..) => Some(1u64),
+                        Enode::Ln(..) => Some(1u64),
+                        Enode::Sqrt(..) => Some(1u64),
+                        Enode::Sin(..) => Some(1u64),
+                        Enode::Cos(..) => Some(1u64),
+                        Enode::Const(..) => Some(1u64),
+                        Enode::Var(..) => Some(1u64),
                     }
                 }
             }
@@ -24653,11 +32617,17 @@ fn lir_math() {
                 }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
+            pub struct Containers {}
+            #[allow(unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug, Default)]
             pub struct Unification {
                 pub fuel_unit_: UnionFind<FuelUnit>,
                 pub math_: UnionFind<Math>,
+                pub containers: Containers,
+                pub explain: Option<ExplainForest>,
             }
+            #[allow(unreachable_pub, dead_code)]
             impl Unification {
                 fn num_uprooted(&mut self) -> usize {
                     let mut ret = 0;
@@ -24669,14 +32639,102 @@ fn lir_math() {
                     self.fuel_unit_.reset_num_uprooted();
                     self.math_.reset_num_uprooted();
                 }
+                #[allow(unused_mut)]
+                fn canonicalize_containers(&mut self) -> bool {
+                    let mut progress = false;
+                    progress
+                }
+                #[inline]
+                pub fn union_fuel_unit_rule(
+                    &mut self,
+                    a: FuelUnit,
+                    b: FuelUnit,
+                    label: &'static str,
+                ) -> FuelUnit {
+                    let ra = self.fuel_unit_.find(a);
+                    let rb = self.fuel_unit_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "FuelUnit",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.fuel_unit_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_fuel_unit_explicit(
+                    &mut self,
+                    a: FuelUnit,
+                    b: FuelUnit,
+                    label: &'static str,
+                ) -> FuelUnit {
+                    let ra = self.fuel_unit_.find(a);
+                    let rb = self.fuel_unit_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "FuelUnit",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.fuel_unit_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_rule(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Rule(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
+                #[inline]
+                pub fn union_math_explicit(&mut self, a: Math, b: Math, label: &'static str) -> Math {
+                    let ra = self.math_.find(a);
+                    let rb = self.math_.find(b);
+                    if ra != rb {
+                        if let Some(ex) = &mut self.explain {
+                            ex.record_union(
+                                "Math",
+                                a.inner(),
+                                b.inner(),
+                                RawReason::Explicit(label.to_owned()),
+                            );
+                        }
+                        self.math_.union(ra, rb)
+                    } else {
+                        ra
+                    }
+                }
             }
             #[allow(unreachable_pub, unnameable_types)]
-            #[derive(Debug, Default)]
+            #[derive(Clone, Debug, Default)]
             pub struct Theory {
                 pub latest_timestamp: TimeStamp,
                 last_run: TimeStamp,
                 pub delta: Delta,
                 pub uf: Unification,
+                pub strings: StringIntern,
                 global_i64: GlobalVars<std::primitive::i64>,
                 global_string: GlobalVars<runtime::IString>,
                 global_fuel_unit: GlobalVars<FuelUnit>,
@@ -24696,6 +32754,7 @@ fn lir_math() {
                 pub cos_: CosRelation,
                 pub const_: ConstRelation,
                 pub var_: VarRelation,
+                snapshots: Vec<Self>,
             }
             #[allow(unreachable_pub)]
             impl Theory {
@@ -24703,6 +32762,9 @@ fn lir_math() {
                 #[allow(unused_mut)]
                 pub fn new() -> Self {
                     let mut theory = Self::default();
+                    let _ = theory.strings.intern_str("x");
+                    let _ = theory.strings.intern_str("y");
+                    let _ = theory.strings.intern_str("z");
                     theory.global_i64.define(0usize, -1i64);
                     theory.global_i64.define(1usize, 0i64);
                     theory.global_i64.define(2usize, 1i64);
@@ -24976,12 +33038,398 @@ fn lir_math() {
                     theory.canonicalize();
                     theory
                 }
+                #[allow(clippy::let_and_return, clippy::unwrap_used)]
+                #[allow(unused_mut)]
+                pub fn new_with_explanations() -> Self {
+                    let mut theory = Self::default();
+                    theory.uf.explain = Some(ExplainForest::new());
+                    let _ = theory.strings.intern_str("x");
+                    let _ = theory.strings.intern_str("y");
+                    let _ = theory.strings.intern_str("z");
+                    theory.global_i64.define(0usize, -1i64);
+                    theory.global_i64.define(1usize, 0i64);
+                    theory.global_i64.define(2usize, 1i64);
+                    theory.global_i64.define(3usize, 2i64);
+                    theory.global_fuel_unit.define(0usize, {
+                        let tmp_res = theory.uf.fuel_unit_.add_eclass();
+                        theory.delta.insert_zero_fuel((tmp_res,));
+                        tmp_res
+                    });
+                    theory.global_fuel_unit.define(1usize, {
+                        let tmp0 = theory.global_fuel_unit.get(0usize);
+                        let tmp_res = theory.uf.fuel_unit_.add_eclass();
+                        theory.delta.insert_fuel((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_fuel_unit.define(2usize, {
+                        let tmp0 = theory.global_fuel_unit.get(1usize);
+                        let tmp_res = theory.uf.fuel_unit_.add_eclass();
+                        theory.delta.insert_fuel((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_fuel_unit.define(3usize, {
+                        let tmp0 = theory.global_fuel_unit.get(2usize);
+                        let tmp_res = theory.uf.fuel_unit_.add_eclass();
+                        theory.delta.insert_fuel((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_string.define(0usize, IString(0u32));
+                    theory.global_math.define(0usize, {
+                        let tmp0 = theory.global_string.get(0usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_var((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(1usize, {
+                        let tmp0 = theory.global_math.get(0usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_ln((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(2usize, {
+                        let tmp0 = theory.global_fuel_unit.get(3usize);
+                        let tmp1 = theory.global_math.get(1usize);
+                        let tmp2 = theory.global_math.get(0usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_integral((tmp0, tmp1, tmp2, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(3usize, {
+                        let tmp0 = theory.global_math.get(0usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_cos((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(4usize, {
+                        let tmp0 = theory.global_math.get(0usize);
+                        let tmp1 = theory.global_math.get(3usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_add((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(5usize, {
+                        let tmp0 = theory.global_fuel_unit.get(3usize);
+                        let tmp1 = theory.global_math.get(4usize);
+                        let tmp2 = theory.global_math.get(0usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_integral((tmp0, tmp1, tmp2, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(6usize, {
+                        let tmp0 = theory.global_math.get(3usize);
+                        let tmp1 = theory.global_math.get(0usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_mul((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(7usize, {
+                        let tmp0 = theory.global_fuel_unit.get(3usize);
+                        let tmp1 = theory.global_math.get(6usize);
+                        let tmp2 = theory.global_math.get(0usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_integral((tmp0, tmp1, tmp2, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(8usize, {
+                        let tmp0 = theory.global_i64.get(2usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_const((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(9usize, {
+                        let tmp0 = theory.global_i64.get(3usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_const((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(10usize, {
+                        let tmp0 = theory.global_math.get(9usize);
+                        let tmp1 = theory.global_math.get(0usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_mul((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(11usize, {
+                        let tmp0 = theory.global_math.get(8usize);
+                        let tmp1 = theory.global_math.get(10usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_add((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(12usize, {
+                        let tmp0 = theory.global_math.get(0usize);
+                        let tmp1 = theory.global_math.get(11usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_diff((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_i64.define(4usize, 3i64);
+                    theory.global_math.define(13usize, {
+                        let tmp0 = theory.global_i64.get(4usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_const((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(14usize, {
+                        let tmp0 = theory.global_math.get(0usize);
+                        let tmp1 = theory.global_math.get(13usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_pow((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_i64.define(5usize, 7i64);
+                    theory.global_math.define(15usize, {
+                        let tmp0 = theory.global_i64.get(5usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_const((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(16usize, {
+                        let tmp0 = theory.global_math.get(0usize);
+                        let tmp1 = theory.global_math.get(9usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_pow((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(17usize, {
+                        let tmp0 = theory.global_math.get(15usize);
+                        let tmp1 = theory.global_math.get(16usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_mul((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(18usize, {
+                        let tmp0 = theory.global_math.get(14usize);
+                        let tmp1 = theory.global_math.get(17usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_sub((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(19usize, {
+                        let tmp0 = theory.global_math.get(0usize);
+                        let tmp1 = theory.global_math.get(18usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_diff((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_string.define(1usize, IString(1u32));
+                    theory.global_math.define(20usize, {
+                        let tmp0 = theory.global_string.get(1usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_var((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(21usize, {
+                        let tmp0 = theory.global_math.get(0usize);
+                        let tmp1 = theory.global_math.get(20usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_add((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(22usize, {
+                        let tmp0 = theory.global_math.get(20usize);
+                        let tmp1 = theory.global_math.get(21usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_mul((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(23usize, {
+                        let tmp0 = theory.global_math.get(0usize);
+                        let tmp1 = theory.global_math.get(9usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_add((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(24usize, {
+                        let tmp0 = theory.global_math.get(0usize);
+                        let tmp1 = theory.global_math.get(0usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_add((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(25usize, {
+                        let tmp0 = theory.global_math.get(23usize);
+                        let tmp1 = theory.global_math.get(24usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_sub((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(26usize, {
+                        let tmp0 = theory.global_math.get(22usize);
+                        let tmp1 = theory.global_math.get(25usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_add((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_string.define(2usize, IString(2u32));
+                    theory.global_math.define(27usize, {
+                        let tmp0 = theory.global_string.get(2usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_var((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(28usize, {
+                        let tmp0 = theory.global_math.get(27usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_sqrt((tmp0, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(29usize, {
+                        let tmp0 = theory.global_math.get(8usize);
+                        let tmp1 = theory.global_math.get(28usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_add((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(30usize, {
+                        let tmp0 = theory.global_math.get(29usize);
+                        let tmp1 = theory.global_math.get(9usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_div((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(31usize, {
+                        let tmp0 = theory.global_math.get(8usize);
+                        let tmp1 = theory.global_math.get(28usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_sub((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(32usize, {
+                        let tmp0 = theory.global_math.get(31usize);
+                        let tmp1 = theory.global_math.get(9usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_div((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(33usize, {
+                        let tmp0 = theory.global_math.get(30usize);
+                        let tmp1 = theory.global_math.get(32usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_sub((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.global_math.define(34usize, {
+                        let tmp0 = theory.global_math.get(8usize);
+                        let tmp1 = theory.global_math.get(33usize);
+                        let tmp_res = theory.uf.math_.add_eclass();
+                        theory.delta.insert_div((tmp0, tmp1, tmp_res));
+                        tmp_res
+                    });
+                    theory.canonicalize();
+                    theory
+                }
+                pub fn intern_str(&mut self, s: &str) -> IString {
+                    self.strings.intern_str(s)
+                }
+                #[must_use]
+                pub fn resolve_str(&self, id: IString) -> &str {
+                    self.strings.lookup(id)
+                }
+                #[must_use]
+                pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
+                    self.strings.try_lookup(id)
+                }
+                pub fn push(&mut self) {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    let snap = self.clone();
+                    stack.push(snap);
+                    self.snapshots = stack;
+                }
+                pub fn pop(&mut self) -> bool {
+                    let mut stack = std::mem::take(&mut self.snapshots);
+                    if let Some(prev) = stack.pop() {
+                        *self = prev;
+                        self.snapshots = stack;
+                        true
+                    } else {
+                        self.snapshots = stack;
+                        false
+                    }
+                }
+                #[must_use]
+                pub fn snapshot(&self) -> Self {
+                    let mut snap = self.clone();
+                    snap.snapshots.clear();
+                    snap
+                }
+                pub fn restore(&mut self, mut snapshot: Self) {
+                    snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                    *self = snapshot;
+                }
                 pub fn step(&mut self) -> bool {
                     let since = self.last_run;
                     self.last_run = self.latest_timestamp;
                     self.deferred_update();
                     self.apply_rules(since);
                     self.canonicalize()
+                }
+                pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize();
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport {
+                                    stop_reason: StopReason::StepLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport {
+                                    stop_reason: StopReason::NodeLimit,
+                                    stats,
+                                };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport {
+                                    stop_reason: StopReason::Timeout,
+                                    stats,
+                                };
+                            }
+                        }
+                        let since = self.last_run;
+                        self.last_run = self.latest_timestamp;
+                        self.deferred_update();
+                        let t0 = std::time::Instant::now();
+                        self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize();
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport {
+                                stop_reason: reason,
+                                stats,
+                            };
+                        }
+                        if !changed {
+                            return RunReport {
+                                stop_reason: StopReason::Saturated,
+                                stats,
+                            };
+                        }
+                    }
                 }
                 #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
@@ -24990,6 +33438,7 @@ fn lir_math() {
                         for (qv203, qx_18, qv204) in self.integral_.iter_all_0_to_1_2_3((qv183,)) {
                             for (qf, qg) in self.add_.iter_all_2_to_0_1((qv203,)) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
+                                const _: () = ();
                                 let (qv223,) = self.integral_.entry_0_1_2_to_3(
                                     (qfuel_3, qg, qx_18),
                                     &mut self.delta,
@@ -25005,6 +33454,7 @@ fn lir_math() {
                             }
                             for (qf_4, qg_4) in self.sub_.iter_all_2_to_0_1((qv203,)) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
+                                const _: () = ();
                                 let (qv250,) = self.integral_.entry_0_1_2_to_3(
                                     (qfuel_3, qg_4, qx_18),
                                     &mut self.delta,
@@ -25019,6 +33469,7 @@ fn lir_math() {
                             }
                             for (qa_24, qb_18) in self.mul_.iter_all_2_to_0_1((qv203,)) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )"]
+                                const _: () = ();
                                 let (qv276,) = self.integral_.entry_0_1_2_to_3(
                                     (qfuel_3, qb_18, qx_18),
                                     &mut self.delta,
@@ -25044,6 +33495,7 @@ fn lir_math() {
                             }
                             if self.cos_.check_0_1((qx_18, qv203)) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )"]
+                                const _: () = ();
                                 self.delta.insert_sin((qx_18, qv204));
                             }
                         }
@@ -25051,7 +33503,12 @@ fn lir_math() {
                             for (qv185,) in self.const_.iter_all_0_to_1((qv184,)) {
                                 for (qx_15, qv187) in self.integral_.iter_all_0_1_to_2_3((qv183, qv185)) {
                                     #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )"]
-                                    self.uf.math_.union(qx_15, qv187);
+                                    const _: () = ();
+                                    self.uf.union_math_rule(
+                                        qx_15,
+                                        qv187,
+                                        "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )",
+                                    );
                                 }
                             }
                         }
@@ -25059,6 +33516,7 @@ fn lir_math() {
                     for (qx_3, qv21, qv22) in self.diff_.iter_since(since, self.latest_timestamp) {
                         for (qa_20, qb_14) in self.add_.iter_all_2_to_0_1((qv21,)) {
                             #[doc = "( rewrite ( Diff x ( Add a b ) ) ( Add ( Diff x a ) ( Diff x b ) ) )"]
+                            const _: () = ();
                             let (qv150,) =
                                 self.diff_
                                     .entry_0_1_to_2((qx_3, qb_14), &mut self.delta, &mut self.uf);
@@ -25070,6 +33528,7 @@ fn lir_math() {
                         }
                         for (qa_22, qb_16) in self.mul_.iter_all_2_to_0_1((qv21,)) {
                             #[doc = "( rewrite ( Diff x ( Mul a b ) ) ( Add ( Mul a ( Diff x b ) ) ( Mul b ( Diff x a ) ) ) )"]
+                            const _: () = ();
                             let (qv163,) =
                                 self.diff_
                                     .entry_0_1_to_2((qx_3, qb_16), &mut self.delta, &mut self.uf);
@@ -25089,10 +33548,12 @@ fn lir_math() {
                         }
                         if self.sin_.check_0_1((qx_3, qv21)) {
                             #[doc = "( rewrite ( Diff x ( Sin x ) ) ( Cos x ) )"]
+                            const _: () = ();
                             self.delta.insert_cos((qx_3, qv22));
                         }
                         if self.cos_.check_0_1((qx_3, qv21)) {
                             #[doc = "( rewrite ( Diff x ( Cos x ) ) ( Mul ( Const -1 ) ( Sin x ) ) )"]
+                            const _: () = ();
                             let qv23 = self.global_i64.get(0usize);
                             let (qv24,) = self
                                 .const_
@@ -25107,6 +33568,7 @@ fn lir_math() {
                     for (qfuel, qv2, qx, qv3) in self.integral_.iter_since(since, self.latest_timestamp) {
                         if self.sin_.check_0_1((qx, qv2)) {
                             #[doc = "( rewrite ( Integral fuel ( Sin x ) x ) ( Mul ( Const -1 ) ( Cos x ) ) )"]
+                            const _: () = ();
                             let qv4 = self.global_i64.get(0usize);
                             let (qv5,) = self
                                 .const_
@@ -25118,6 +33580,7 @@ fn lir_math() {
                         if self.cos_.check_0_1((qx, qv2)) {
                             for (qfuel_7,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )"]
+                                const _: () = ();
                                 self.delta.insert_sin((qx, qv3));
                             }
                         }
@@ -25125,7 +33588,12 @@ fn lir_math() {
                             if self.const_.check_0_1((qv190, qv2)) {
                                 for (qfuel_4,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
                                     #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )"]
-                                    self.uf.math_.union(qx, qv3);
+                                    const _: () = ();
+                                    self.uf.union_math_rule(
+                                        qx,
+                                        qv3,
+                                        "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )",
+                                    );
                                 }
                             }
                         }
@@ -25133,6 +33601,7 @@ fn lir_math() {
                             for (qfuel_10,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
                                 for (qf_2, qg_2) in self.add_.iter_all_2_to_0_1((qv2,)) {
                                     #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
+                                    const _: () = ();
                                     let (qv232,) = self.integral_.entry_0_1_2_to_3(
                                         (qfuel_10, qg_2, qx),
                                         &mut self.delta,
@@ -25152,6 +33621,7 @@ fn lir_math() {
                             for (qfuel_13,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
                                 for (qf_5, qg_5) in self.sub_.iter_all_2_to_0_1((qv2,)) {
                                     #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
+                                    const _: () = ();
                                     let (qv259,) = self.integral_.entry_0_1_2_to_3(
                                         (qfuel_13, qg_5, qx),
                                         &mut self.delta,
@@ -25170,6 +33640,7 @@ fn lir_math() {
                             for (qfuel_16,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
                                 for (qa_25, qb_19) in self.mul_.iter_all_2_to_0_1((qv2,)) {
                                     #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )"]
+                                    const _: () = ();
                                     let (qv288,) = self.integral_.entry_0_1_2_to_3(
                                         (qfuel_16, qb_19, qx),
                                         &mut self.delta,
@@ -25197,12 +33668,15 @@ fn lir_math() {
                         }
                     }
                     for (qa_2, qb_2, qv34) in self.add_.iter_since(since, self.latest_timestamp) {
+                        #[doc = "( rewrite ( Add a b ) ( Add b a ) )"]
+                        const _: () = ();
                         {
                             self.delta.insert_add((qa_2, qb_2, qv34));
                             self.delta.insert_add((qb_2, qa_2, qv34));
                         }
                         for (qx_10, qv155) in self.diff_.iter_old_1_to_0_2((qv34,), since) {
                             #[doc = "( rewrite ( Diff x ( Add a b ) ) ( Add ( Diff x a ) ( Diff x b ) ) )"]
+                            const _: () = ();
                             let (qv157,) =
                                 self.diff_
                                     .entry_0_1_to_2((qx_10, qb_2), &mut self.delta, &mut self.uf);
@@ -25215,6 +33689,7 @@ fn lir_math() {
                         for (qv234, qx_23, qv239) in self.integral_.iter_old_1_to_0_2_3((qv34,), since) {
                             for (qfuel_11,) in self.fuel_.iter_old_1_to_0((qv234,), since) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
+                                const _: () = ();
                                 let (qv241,) = self.integral_.entry_0_1_2_to_3(
                                     (qfuel_11, qb_2, qx_23),
                                     &mut self.delta,
@@ -25231,6 +33706,7 @@ fn lir_math() {
                         }
                         for (qb_4, qc) in self.add_.iter_all_2_to_0_1((qb_2,)) {
                             #[doc = "( rewrite ( Add a ( Add b c ) ) ( Add ( Add a b ) c ) )"]
+                            const _: () = ();
                             let (qv43,) = self
                                 .add_
                                 .entry_0_1_to_2((qa_2, qb_4), &mut self.delta, &mut self.uf);
@@ -25240,6 +33716,7 @@ fn lir_math() {
                         }
                         for (qa_5, qv48) in self.add_.iter_old_0_to_1_2((qv34,), since) {
                             #[doc = "( rewrite ( Add a ( Add b c ) ) ( Add ( Add a b ) c ) )"]
+                            const _: () = ();
                             let (qv49,) = self
                                 .add_
                                 .entry_0_1_to_2((qa_5, qa_2), &mut self.delta, &mut self.uf);
@@ -25249,6 +33726,7 @@ fn lir_math() {
                         }
                         for (qa_14, qv90) in self.mul_.iter_all_0_to_1_2((qv34,)) {
                             #[doc = "( rewrite ( Mul a ( Add b c ) ) ( Add ( Mul a b ) ( Mul a c ) ) )"]
+                            const _: () = ();
                             let (qv92,) =
                                 self.mul_
                                     .entry_0_1_to_2((qa_14, qb_2), &mut self.delta, &mut self.uf);
@@ -25263,13 +33741,16 @@ fn lir_math() {
                         if let qv63 = self.global_i64.get(1usize) {
                             if self.const_.check_0_1((qv63, qb_2)) {
                                 #[doc = "( rewrite ( Add a ( Const 0 ) ) a )"]
-                                self.uf.math_.union(qa_2, qv34);
+                                const _: () = ();
+                                self.uf
+                                    .union_math_rule(qa_2, qv34, "( rewrite ( Add a ( Const 0 ) ) a )");
                             }
                         }
                         if self.mul_.check_2((qa_2,)) {
                             for (qa_16, qc_7) in self.mul_.iter_all_2_to_0_1((qb_2,)) {
                                 for (qb_10,) in self.mul_.iter_all_0_2_to_1((qa_16, qa_2)) {
                                     #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
+                                    const _: () = ();
                                     let (qv106,) =
                                         self.add_
                                             .entry_0_1_to_2((qb_10, qc_7), &mut self.delta, &mut self.uf);
@@ -25281,6 +33762,8 @@ fn lir_math() {
                         }
                     }
                     for (qa, qb, qv16) in self.sub_.iter_since(since, self.latest_timestamp) {
+                        #[doc = "( rewrite ( Sub a b ) ( Add a ( Mul ( Const -1 ) b ) ) )"]
+                        const _: () = ();
                         {
                             let qv17 = self.global_i64.get(0usize);
                             let (qv18,) = self
@@ -25296,6 +33779,7 @@ fn lir_math() {
                         for (qv261, qx_26, qv266) in self.integral_.iter_old_1_to_0_2_3((qv16,), since) {
                             for (qfuel_14,) in self.fuel_.iter_old_1_to_0((qv261,), since) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
+                                const _: () = ();
                                 let (qv268,) = self.integral_.entry_0_1_2_to_3(
                                     (qfuel_14, qb, qx_26),
                                     &mut self.delta,
@@ -25311,12 +33795,15 @@ fn lir_math() {
                         }
                     }
                     for (qa_3, qb_3, qv37) in self.mul_.iter_since(since, self.latest_timestamp) {
+                        #[doc = "( rewrite ( Mul a b ) ( Mul b a ) )"]
+                        const _: () = ();
                         {
                             self.delta.insert_mul((qa_3, qb_3, qv37));
                             self.delta.insert_mul((qb_3, qa_3, qv37));
                         }
                         for (qx_12, qv171) in self.diff_.iter_old_1_to_0_2((qv37,), since) {
                             #[doc = "( rewrite ( Diff x ( Mul a b ) ) ( Add ( Mul a ( Diff x b ) ) ( Mul b ( Diff x a ) ) ) )"]
+                            const _: () = ();
                             let (qv172,) =
                                 self.diff_
                                     .entry_0_1_to_2((qx_12, qb_3), &mut self.delta, &mut self.uf);
@@ -25337,6 +33824,7 @@ fn lir_math() {
                         for (qv294, qx_29, qv299) in self.integral_.iter_old_1_to_0_2_3((qv37,), since) {
                             for (qfuel_17,) in self.fuel_.iter_old_1_to_0((qv294,), since) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )"]
+                                const _: () = ();
                                 let (qv300,) = self.integral_.entry_0_1_2_to_3(
                                     (qfuel_17, qb_3, qx_29),
                                     &mut self.delta,
@@ -25363,6 +33851,7 @@ fn lir_math() {
                         }
                         for (qb_9, qc_6) in self.add_.iter_old_2_to_0_1((qb_3,), since) {
                             #[doc = "( rewrite ( Mul a ( Add b c ) ) ( Add ( Mul a b ) ( Mul a c ) ) )"]
+                            const _: () = ();
                             let (qv99,) = self
                                 .mul_
                                 .entry_0_1_to_2((qa_3, qc_6), &mut self.delta, &mut self.uf);
@@ -25376,6 +33865,7 @@ fn lir_math() {
                         }
                         for (qb_6, qc_3) in self.mul_.iter_all_2_to_0_1((qb_3,)) {
                             #[doc = "( rewrite ( Mul a ( Mul b c ) ) ( Mul ( Mul a b ) c ) )"]
+                            const _: () = ();
                             let (qv55,) = self
                                 .mul_
                                 .entry_0_1_to_2((qa_3, qb_6), &mut self.delta, &mut self.uf);
@@ -25385,6 +33875,7 @@ fn lir_math() {
                         }
                         for (qa_7, qv60) in self.mul_.iter_old_0_to_1_2((qv37,), since) {
                             #[doc = "( rewrite ( Mul a ( Mul b c ) ) ( Mul ( Mul a b ) c ) )"]
+                            const _: () = ();
                             let (qv61,) = self
                                 .mul_
                                 .entry_0_1_to_2((qa_7, qa_3), &mut self.delta, &mut self.uf);
@@ -25395,19 +33886,27 @@ fn lir_math() {
                         if let qv71 = self.global_i64.get(1usize) {
                             if self.const_.check_0_1((qv71, qb_3)) {
                                 #[doc = "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"]
-                                self.uf.math_.union(qb_3, qv37);
+                                const _: () = ();
+                                self.uf.union_math_rule(
+                                    qb_3,
+                                    qv37,
+                                    "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )",
+                                );
                             }
                         }
                         if let qv79 = self.global_i64.get(2usize) {
                             if self.const_.check_0_1((qv79, qb_3)) {
                                 #[doc = "( rewrite ( Mul a ( Const 1 ) ) a )"]
-                                self.uf.math_.union(qa_3, qv37);
+                                const _: () = ();
+                                self.uf
+                                    .union_math_rule(qa_3, qv37, "( rewrite ( Mul a ( Const 1 ) ) a )");
                             }
                         }
                         if self.mul_.check_0((qa_3,)) {
                             for (qv111, qv112) in self.add_.iter_old_0_to_1_2((qv37,), since) {
                                 for (qc_8,) in self.mul_.iter_all_0_2_to_1((qa_3, qv111)) {
                                     #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
+                                    const _: () = ();
                                     let (qv113,) =
                                         self.add_
                                             .entry_0_1_to_2((qb_3, qc_8), &mut self.delta, &mut self.uf);
@@ -25421,6 +33920,7 @@ fn lir_math() {
                             for (qa_18, qc_9) in self.pow_.iter_all_2_to_0_1((qb_3,)) {
                                 for (qb_12,) in self.pow_.iter_all_0_2_to_1((qa_18, qa_3)) {
                                     #[doc = "( rewrite ( Mul ( Pow a b ) ( Pow a c ) ) ( Pow a ( Add b c ) ) )"]
+                                    const _: () = ();
                                     let (qv120,) =
                                         self.add_
                                             .entry_0_1_to_2((qb_12, qc_9), &mut self.delta, &mut self.uf);
@@ -25434,12 +33934,15 @@ fn lir_math() {
                         if let qv129 = self.global_i64.get(2usize) {
                             if self.const_.check_0_1((qv129, qb_13)) {
                                 #[doc = "( rewrite ( Pow x ( Const 1 ) ) x )"]
-                                self.uf.math_.union(qa_19, qv123);
+                                const _: () = ();
+                                self.uf
+                                    .union_math_rule(qa_19, qv123, "( rewrite ( Pow x ( Const 1 ) ) x )");
                             }
                         }
                         if let qv137 = self.global_i64.get(3usize) {
                             if self.const_.check_0_1((qv137, qb_13)) {
                                 #[doc = "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"]
+                                const _: () = ();
                                 self.delta.insert_mul((qa_19, qa_19, qv123));
                             }
                         }
@@ -25447,6 +33950,7 @@ fn lir_math() {
                             for (qv125, qv126) in self.mul_.iter_old_0_to_1_2((qv123,), since) {
                                 for (qc_10,) in self.pow_.iter_all_0_2_to_1((qa_19, qv125)) {
                                     #[doc = "( rewrite ( Mul ( Pow a b ) ( Pow a c ) ) ( Pow a ( Add b c ) ) )"]
+                                    const _: () = ();
                                     let (qv127,) =
                                         self.add_
                                             .entry_0_1_to_2((qb_13, qc_10), &mut self.delta, &mut self.uf);
@@ -25459,10 +33963,12 @@ fn lir_math() {
                     for (qx_2, qv9) in self.sin_.iter_since(since, self.latest_timestamp) {
                         for (qv181,) in self.diff_.iter_old_0_1_to_2((qx_2, qv9), since) {
                             #[doc = "( rewrite ( Diff x ( Sin x ) ) ( Cos x ) )"]
+                            const _: () = ();
                             self.delta.insert_cos((qx_2, qv181));
                         }
                         for (qfuel_2, qv10) in self.integral_.iter_old_1_2_to_0_3((qv9, qx_2), since) {
                             #[doc = "( rewrite ( Integral fuel ( Sin x ) x ) ( Mul ( Const -1 ) ( Cos x ) ) )"]
+                            const _: () = ();
                             let qv11 = self.global_i64.get(0usize);
                             let (qv12,) = self
                                 .const_
@@ -25477,6 +33983,7 @@ fn lir_math() {
                     for (qx_4, qv27) in self.cos_.iter_since(since, self.latest_timestamp) {
                         for (qv28,) in self.diff_.iter_old_0_1_to_2((qx_4, qv27), since) {
                             #[doc = "( rewrite ( Diff x ( Cos x ) ) ( Mul ( Const -1 ) ( Sin x ) ) )"]
+                            const _: () = ();
                             let qv29 = self.global_i64.get(0usize);
                             let (qv30,) = self
                                 .const_
@@ -25490,6 +33997,7 @@ fn lir_math() {
                         for (qv211, qv214) in self.integral_.iter_old_1_2_to_0_3((qv27, qx_4), since) {
                             for (qfuel_8,) in self.fuel_.iter_old_1_to_0((qv211,), since) {
                                 #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )"]
+                                const _: () = ();
                                 self.delta.insert_sin((qx_4, qv214));
                             }
                         }
@@ -25498,36 +34006,1342 @@ fn lir_math() {
                         if qv67 == self.global_i64.get(1usize) {
                             for (qa_9, qv69) in self.add_.iter_old_0_to_1_2((qv68,), since) {
                                 #[doc = "( rewrite ( Add a ( Const 0 ) ) a )"]
-                                self.uf.math_.union(qa_9, qv69);
+                                const _: () = ();
+                                self.uf
+                                    .union_math_rule(qa_9, qv69, "( rewrite ( Add a ( Const 0 ) ) a )");
                             }
                             for (qa_11, qv77) in self.mul_.iter_old_0_to_1_2((qv68,), since) {
                                 #[doc = "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"]
-                                self.uf.math_.union(qv68, qv77);
+                                const _: () = ();
+                                self.uf.union_math_rule(
+                                    qv68,
+                                    qv77,
+                                    "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )",
+                                );
                             }
                         }
                         if qv67 == self.global_i64.get(2usize) {
                             for (qv195, qx_17, qv199) in self.integral_.iter_old_1_to_0_2_3((qv68,), since) {
                                 for (qfuel_5,) in self.fuel_.iter_old_1_to_0((qv195,), since) {
                                     #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )"]
-                                    self.uf.math_.union(qx_17, qv199);
+                                    const _: () = ();
+                                    self.uf.union_math_rule(
+                                        qx_17,
+                                        qv199,
+                                        "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )",
+                                    );
                                 }
                             }
                             for (qa_13, qv85) in self.mul_.iter_old_0_to_1_2((qv68,), since) {
                                 #[doc = "( rewrite ( Mul a ( Const 1 ) ) a )"]
-                                self.uf.math_.union(qa_13, qv85);
+                                const _: () = ();
+                                self.uf
+                                    .union_math_rule(qa_13, qv85, "( rewrite ( Mul a ( Const 1 ) ) a )");
                             }
                             for (qx_6, qv135) in self.pow_.iter_old_1_to_0_2((qv68,), since) {
                                 #[doc = "( rewrite ( Pow x ( Const 1 ) ) x )"]
-                                self.uf.math_.union(qx_6, qv135);
+                                const _: () = ();
+                                self.uf
+                                    .union_math_rule(qx_6, qv135, "( rewrite ( Pow x ( Const 1 ) ) x )");
                             }
                         }
                         if qv67 == self.global_i64.get(3usize) {
                             for (qx_8, qv143) in self.pow_.iter_old_1_to_0_2((qv68,), since) {
                                 #[doc = "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"]
+                                const _: () = ();
                                 self.delta.insert_mul((qx_8, qx_8, qv143));
                             }
                         }
                     }
+                }
+                #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn apply_rules_budgeted(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>,
+                ) {
+                    'oatlog_apply: {
+                        for (qfuel_3, qv183) in self.fuel_.iter_since(since, self.latest_timestamp) {
+                            for (qv203, qx_18, qv204) in self.integral_.iter_all_0_to_1_2_3((qv183,)) {
+                                for (qf, qg) in self.add_.iter_all_2_to_0_1((qv203,)) {
+                                    #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s . record_match ("( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )") ;
+                                    }
+                                    let (qv223,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_3, qg, qx_18),
+                                        &mut self.delta,
+                                        &mut self.uf,
+                                    );
+                                    let (qv222,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_3, qf, qx_18),
+                                        &mut self.delta,
+                                        &mut self.uf,
+                                    );
+                                    self.delta.insert_add((qv222, qv223, qv204));
+                                    self.delta.insert_add((qv223, qv222, qv204));
+                                }
+                                for (qf_4, qg_4) in self.sub_.iter_all_2_to_0_1((qv203,)) {
+                                    #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s . record_match ("( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )") ;
+                                    }
+                                    let (qv250,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_3, qg_4, qx_18),
+                                        &mut self.delta,
+                                        &mut self.uf,
+                                    );
+                                    let (qv249,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_3, qf_4, qx_18),
+                                        &mut self.delta,
+                                        &mut self.uf,
+                                    );
+                                    self.delta.insert_sub((qv249, qv250, qv204));
+                                }
+                                for (qa_24, qb_18) in self.mul_.iter_all_2_to_0_1((qv203,)) {
+                                    #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s . record_match ("( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )") ;
+                                    }
+                                    let (qv276,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_3, qb_18, qx_18),
+                                        &mut self.delta,
+                                        &mut self.uf,
+                                    );
+                                    let (qv277,) =
+                                        self.mul_
+                                            .entry_0_1_to_2((qa_24, qv276), &mut self.delta, &mut self.uf);
+                                    self.delta.insert_mul((qv276, qa_24, qv277));
+                                    let (qv278,) = self.diff_.entry_0_1_to_2(
+                                        (qx_18, qa_24),
+                                        &mut self.delta,
+                                        &mut self.uf,
+                                    );
+                                    let (qv279,) =
+                                        self.mul_
+                                            .entry_0_1_to_2((qv276, qv278), &mut self.delta, &mut self.uf);
+                                    self.delta.insert_mul((qv278, qv276, qv279));
+                                    let (qv280,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_3, qv279, qx_18),
+                                        &mut self.delta,
+                                        &mut self.uf,
+                                    );
+                                    self.delta.insert_sub((qv277, qv280, qv204));
+                                }
+                                if self.cos_.check_0_1((qx_18, qv203)) {
+                                    #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match(
+                                            "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )",
+                                        );
+                                    }
+                                    self.delta.insert_sin((qx_18, qv204));
+                                }
+                            }
+                            if let qv184 = self.global_i64.get(2usize) {
+                                for (qv185,) in self.const_.iter_all_0_to_1((qv184,)) {
+                                    for (qx_15, qv187) in self.integral_.iter_all_0_1_to_2_3((qv183, qv185)) {
+                                        #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s.record_match(
+                                                "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )",
+                                            );
+                                        }
+                                        self.uf.union_math_rule(
+                                            qx_15,
+                                            qv187,
+                                            "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )",
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        for (qx_3, qv21, qv22) in self.diff_.iter_since(since, self.latest_timestamp) {
+                            for (qa_20, qb_14) in self.add_.iter_all_2_to_0_1((qv21,)) {
+                                #[doc = "( rewrite ( Diff x ( Add a b ) ) ( Add ( Diff x a ) ( Diff x b ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match(
+                                        "( rewrite ( Diff x ( Add a b ) ) ( Add ( Diff x a ) ( Diff x b ) ) )",
+                                    );
+                                }
+                                let (qv150,) =
+                                    self.diff_
+                                        .entry_0_1_to_2((qx_3, qb_14), &mut self.delta, &mut self.uf);
+                                let (qv149,) =
+                                    self.diff_
+                                        .entry_0_1_to_2((qx_3, qa_20), &mut self.delta, &mut self.uf);
+                                self.delta.insert_add((qv149, qv150, qv22));
+                                self.delta.insert_add((qv150, qv149, qv22));
+                            }
+                            for (qa_22, qb_16) in self.mul_.iter_all_2_to_0_1((qv21,)) {
+                                #[doc = "( rewrite ( Diff x ( Mul a b ) ) ( Add ( Mul a ( Diff x b ) ) ( Mul b ( Diff x a ) ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s . record_match ("( rewrite ( Diff x ( Mul a b ) ) ( Add ( Mul a ( Diff x b ) ) ( Mul b ( Diff x a ) ) ) )") ;
+                                }
+                                let (qv163,) =
+                                    self.diff_
+                                        .entry_0_1_to_2((qx_3, qb_16), &mut self.delta, &mut self.uf);
+                                let (qv164,) =
+                                    self.mul_
+                                        .entry_0_1_to_2((qa_22, qv163), &mut self.delta, &mut self.uf);
+                                self.delta.insert_mul((qv163, qa_22, qv164));
+                                let (qv165,) =
+                                    self.diff_
+                                        .entry_0_1_to_2((qx_3, qa_22), &mut self.delta, &mut self.uf);
+                                let (qv166,) =
+                                    self.mul_
+                                        .entry_0_1_to_2((qb_16, qv165), &mut self.delta, &mut self.uf);
+                                self.delta.insert_add((qv164, qv166, qv22));
+                                self.delta.insert_add((qv166, qv164, qv22));
+                                self.delta.insert_mul((qv165, qb_16, qv166));
+                            }
+                            if self.sin_.check_0_1((qx_3, qv21)) {
+                                #[doc = "( rewrite ( Diff x ( Sin x ) ) ( Cos x ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match("( rewrite ( Diff x ( Sin x ) ) ( Cos x ) )");
+                                }
+                                self.delta.insert_cos((qx_3, qv22));
+                            }
+                            if self.cos_.check_0_1((qx_3, qv21)) {
+                                #[doc = "( rewrite ( Diff x ( Cos x ) ) ( Mul ( Const -1 ) ( Sin x ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match(
+                                        "( rewrite ( Diff x ( Cos x ) ) ( Mul ( Const -1 ) ( Sin x ) ) )",
+                                    );
+                                }
+                                let qv23 = self.global_i64.get(0usize);
+                                let (qv24,) = self
+                                    .const_
+                                    .entry_0_to_1((qv23,), &mut self.delta, &mut self.uf);
+                                let (qv25,) = self
+                                    .sin_
+                                    .entry_0_to_1((qx_3,), &mut self.delta, &mut self.uf);
+                                self.delta.insert_mul((qv24, qv25, qv22));
+                                self.delta.insert_mul((qv25, qv24, qv22));
+                            }
+                        }
+                        for (qfuel, qv2, qx, qv3) in self.integral_.iter_since(since, self.latest_timestamp) {
+                            if self.sin_.check_0_1((qx, qv2)) {
+                                #[doc = "( rewrite ( Integral fuel ( Sin x ) x ) ( Mul ( Const -1 ) ( Cos x ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s . record_match ("( rewrite ( Integral fuel ( Sin x ) x ) ( Mul ( Const -1 ) ( Cos x ) ) )") ;
+                                }
+                                let qv4 = self.global_i64.get(0usize);
+                                let (qv5,) = self
+                                    .const_
+                                    .entry_0_to_1((qv4,), &mut self.delta, &mut self.uf);
+                                let (qv6,) = self.cos_.entry_0_to_1((qx,), &mut self.delta, &mut self.uf);
+                                self.delta.insert_mul((qv5, qv6, qv3));
+                                self.delta.insert_mul((qv6, qv5, qv3));
+                            }
+                            if self.cos_.check_0_1((qx, qv2)) {
+                                for (qfuel_7,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
+                                    #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match(
+                                            "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )",
+                                        );
+                                    }
+                                    self.delta.insert_sin((qx, qv3));
+                                }
+                            }
+                            if let qv190 = self.global_i64.get(2usize) {
+                                if self.const_.check_0_1((qv190, qv2)) {
+                                    for (qfuel_4,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
+                                        #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s.record_match(
+                                                "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )",
+                                            );
+                                        }
+                                        self.uf.union_math_rule(
+                                            qx,
+                                            qv3,
+                                            "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )",
+                                        );
+                                    }
+                                }
+                            }
+                            if self.add_.check_2((qv2,)) {
+                                for (qfuel_10,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
+                                    for (qf_2, qg_2) in self.add_.iter_all_2_to_0_1((qv2,)) {
+                                        #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )") ;
+                                        }
+                                        let (qv232,) = self.integral_.entry_0_1_2_to_3(
+                                            (qfuel_10, qg_2, qx),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        let (qv231,) = self.integral_.entry_0_1_2_to_3(
+                                            (qfuel_10, qf_2, qx),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        self.delta.insert_add((qv231, qv232, qv3));
+                                        self.delta.insert_add((qv232, qv231, qv3));
+                                    }
+                                }
+                            }
+                            if self.sub_.check_2((qv2,)) {
+                                for (qfuel_13,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
+                                    for (qf_5, qg_5) in self.sub_.iter_all_2_to_0_1((qv2,)) {
+                                        #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )") ;
+                                        }
+                                        let (qv259,) = self.integral_.entry_0_1_2_to_3(
+                                            (qfuel_13, qg_5, qx),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        let (qv258,) = self.integral_.entry_0_1_2_to_3(
+                                            (qfuel_13, qf_5, qx),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        self.delta.insert_sub((qv258, qv259, qv3));
+                                    }
+                                }
+                            }
+                            if self.mul_.check_2((qv2,)) {
+                                for (qfuel_16,) in self.fuel_.iter_old_1_to_0((qfuel,), since) {
+                                    for (qa_25, qb_19) in self.mul_.iter_all_2_to_0_1((qv2,)) {
+                                        #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )") ;
+                                        }
+                                        let (qv288,) = self.integral_.entry_0_1_2_to_3(
+                                            (qfuel_16, qb_19, qx),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        let (qv289,) = self.mul_.entry_0_1_to_2(
+                                            (qa_25, qv288),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        self.delta.insert_mul((qv288, qa_25, qv289));
+                                        let (qv290,) = self.diff_.entry_0_1_to_2(
+                                            (qx, qa_25),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        let (qv291,) = self.mul_.entry_0_1_to_2(
+                                            (qv288, qv290),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        self.delta.insert_mul((qv290, qv288, qv291));
+                                        let (qv292,) = self.integral_.entry_0_1_2_to_3(
+                                            (qfuel_16, qv291, qx),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        self.delta.insert_sub((qv289, qv292, qv3));
+                                    }
+                                }
+                            }
+                        }
+                        for (qa_2, qb_2, qv34) in self.add_.iter_since(since, self.latest_timestamp) {
+                            #[doc = "( rewrite ( Add a b ) ( Add b a ) )"]
+                            const _: () = ();
+                            {
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match("( rewrite ( Add a b ) ( Add b a ) )");
+                                }
+                                self.delta.insert_add((qa_2, qb_2, qv34));
+                                self.delta.insert_add((qb_2, qa_2, qv34));
+                            }
+                            for (qx_10, qv155) in self.diff_.iter_old_1_to_0_2((qv34,), since) {
+                                #[doc = "( rewrite ( Diff x ( Add a b ) ) ( Add ( Diff x a ) ( Diff x b ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match(
+                                        "( rewrite ( Diff x ( Add a b ) ) ( Add ( Diff x a ) ( Diff x b ) ) )",
+                                    );
+                                }
+                                let (qv157,) =
+                                    self.diff_
+                                        .entry_0_1_to_2((qx_10, qb_2), &mut self.delta, &mut self.uf);
+                                let (qv156,) =
+                                    self.diff_
+                                        .entry_0_1_to_2((qx_10, qa_2), &mut self.delta, &mut self.uf);
+                                self.delta.insert_add((qv156, qv157, qv155));
+                                self.delta.insert_add((qv157, qv156, qv155));
+                            }
+                            for (qv234, qx_23, qv239) in self.integral_.iter_old_1_to_0_2_3((qv34,), since) {
+                                for (qfuel_11,) in self.fuel_.iter_old_1_to_0((qv234,), since) {
+                                    #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s . record_match ("( rewrite ( Integral ( Fuel fuel ) ( Add f g ) x ) ( Add ( Integral fuel f x ) ( Integral fuel g x ) ) )") ;
+                                    }
+                                    let (qv241,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_11, qb_2, qx_23),
+                                        &mut self.delta,
+                                        &mut self.uf,
+                                    );
+                                    let (qv240,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_11, qa_2, qx_23),
+                                        &mut self.delta,
+                                        &mut self.uf,
+                                    );
+                                    self.delta.insert_add((qv240, qv241, qv239));
+                                    self.delta.insert_add((qv241, qv240, qv239));
+                                }
+                            }
+                            for (qb_4, qc) in self.add_.iter_all_2_to_0_1((qb_2,)) {
+                                #[doc = "( rewrite ( Add a ( Add b c ) ) ( Add ( Add a b ) c ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match("( rewrite ( Add a ( Add b c ) ) ( Add ( Add a b ) c ) )");
+                                }
+                                let (qv43,) =
+                                    self.add_
+                                        .entry_0_1_to_2((qa_2, qb_4), &mut self.delta, &mut self.uf);
+                                self.delta.insert_add((qb_4, qa_2, qv43));
+                                self.delta.insert_add((qc, qv43, qv34));
+                                self.delta.insert_add((qv43, qc, qv34));
+                            }
+                            for (qa_5, qv48) in self.add_.iter_old_0_to_1_2((qv34,), since) {
+                                #[doc = "( rewrite ( Add a ( Add b c ) ) ( Add ( Add a b ) c ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match("( rewrite ( Add a ( Add b c ) ) ( Add ( Add a b ) c ) )");
+                                }
+                                let (qv49,) =
+                                    self.add_
+                                        .entry_0_1_to_2((qa_5, qa_2), &mut self.delta, &mut self.uf);
+                                self.delta.insert_add((qa_2, qa_5, qv49));
+                                self.delta.insert_add((qb_2, qv49, qv48));
+                                self.delta.insert_add((qv49, qb_2, qv48));
+                            }
+                            for (qa_14, qv90) in self.mul_.iter_all_0_to_1_2((qv34,)) {
+                                #[doc = "( rewrite ( Mul a ( Add b c ) ) ( Add ( Mul a b ) ( Mul a c ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match(
+                                        "( rewrite ( Mul a ( Add b c ) ) ( Add ( Mul a b ) ( Mul a c ) ) )",
+                                    );
+                                }
+                                let (qv92,) =
+                                    self.mul_
+                                        .entry_0_1_to_2((qa_14, qb_2), &mut self.delta, &mut self.uf);
+                                self.delta.insert_mul((qb_2, qa_14, qv92));
+                                let (qv91,) =
+                                    self.mul_
+                                        .entry_0_1_to_2((qa_14, qa_2), &mut self.delta, &mut self.uf);
+                                self.delta.insert_add((qv91, qv92, qv90));
+                                self.delta.insert_add((qv92, qv91, qv90));
+                                self.delta.insert_mul((qa_2, qa_14, qv91));
+                            }
+                            if let qv63 = self.global_i64.get(1usize) {
+                                if self.const_.check_0_1((qv63, qb_2)) {
+                                    #[doc = "( rewrite ( Add a ( Const 0 ) ) a )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match("( rewrite ( Add a ( Const 0 ) ) a )");
+                                    }
+                                    self.uf
+                                        .union_math_rule(qa_2, qv34, "( rewrite ( Add a ( Const 0 ) ) a )");
+                                }
+                            }
+                            if self.mul_.check_2((qa_2,)) {
+                                for (qa_16, qc_7) in self.mul_.iter_all_2_to_0_1((qb_2,)) {
+                                    for (qb_10,) in self.mul_.iter_all_0_2_to_1((qa_16, qa_2)) {
+                                        #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )") ;
+                                        }
+                                        let (qv106,) = self.add_.entry_0_1_to_2(
+                                            (qb_10, qc_7),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        self.delta.insert_add((qc_7, qb_10, qv106));
+                                        self.delta.insert_mul((qa_16, qv106, qv34));
+                                        self.delta.insert_mul((qv106, qa_16, qv34));
+                                    }
+                                }
+                            }
+                        }
+                        for (qa, qb, qv16) in self.sub_.iter_since(since, self.latest_timestamp) {
+                            #[doc = "( rewrite ( Sub a b ) ( Add a ( Mul ( Const -1 ) b ) ) )"]
+                            const _: () = ();
+                            {
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match(
+                                        "( rewrite ( Sub a b ) ( Add a ( Mul ( Const -1 ) b ) ) )",
+                                    );
+                                }
+                                let qv17 = self.global_i64.get(0usize);
+                                let (qv18,) = self
+                                    .const_
+                                    .entry_0_to_1((qv17,), &mut self.delta, &mut self.uf);
+                                let (qv19,) =
+                                    self.mul_
+                                        .entry_0_1_to_2((qb, qv18), &mut self.delta, &mut self.uf);
+                                self.delta.insert_add((qa, qv19, qv16));
+                                self.delta.insert_add((qv19, qa, qv16));
+                                self.delta.insert_mul((qv18, qb, qv19));
+                            }
+                            for (qv261, qx_26, qv266) in self.integral_.iter_old_1_to_0_2_3((qv16,), since) {
+                                for (qfuel_14,) in self.fuel_.iter_old_1_to_0((qv261,), since) {
+                                    #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s . record_match ("( rewrite ( Integral ( Fuel fuel ) ( Sub f g ) x ) ( Sub ( Integral fuel f x ) ( Integral fuel g x ) ) )") ;
+                                    }
+                                    let (qv268,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_14, qb, qx_26),
+                                        &mut self.delta,
+                                        &mut self.uf,
+                                    );
+                                    let (qv267,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_14, qa, qx_26),
+                                        &mut self.delta,
+                                        &mut self.uf,
+                                    );
+                                    self.delta.insert_sub((qv267, qv268, qv266));
+                                }
+                            }
+                        }
+                        for (qa_3, qb_3, qv37) in self.mul_.iter_since(since, self.latest_timestamp) {
+                            #[doc = "( rewrite ( Mul a b ) ( Mul b a ) )"]
+                            const _: () = ();
+                            {
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match("( rewrite ( Mul a b ) ( Mul b a ) )");
+                                }
+                                self.delta.insert_mul((qa_3, qb_3, qv37));
+                                self.delta.insert_mul((qb_3, qa_3, qv37));
+                            }
+                            for (qx_12, qv171) in self.diff_.iter_old_1_to_0_2((qv37,), since) {
+                                #[doc = "( rewrite ( Diff x ( Mul a b ) ) ( Add ( Mul a ( Diff x b ) ) ( Mul b ( Diff x a ) ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s . record_match ("( rewrite ( Diff x ( Mul a b ) ) ( Add ( Mul a ( Diff x b ) ) ( Mul b ( Diff x a ) ) ) )") ;
+                                }
+                                let (qv172,) =
+                                    self.diff_
+                                        .entry_0_1_to_2((qx_12, qb_3), &mut self.delta, &mut self.uf);
+                                let (qv173,) =
+                                    self.mul_
+                                        .entry_0_1_to_2((qa_3, qv172), &mut self.delta, &mut self.uf);
+                                self.delta.insert_mul((qv172, qa_3, qv173));
+                                let (qv174,) =
+                                    self.diff_
+                                        .entry_0_1_to_2((qx_12, qa_3), &mut self.delta, &mut self.uf);
+                                let (qv175,) =
+                                    self.mul_
+                                        .entry_0_1_to_2((qb_3, qv174), &mut self.delta, &mut self.uf);
+                                self.delta.insert_add((qv173, qv175, qv171));
+                                self.delta.insert_add((qv175, qv173, qv171));
+                                self.delta.insert_mul((qv174, qb_3, qv175));
+                            }
+                            for (qv294, qx_29, qv299) in self.integral_.iter_old_1_to_0_2_3((qv37,), since) {
+                                for (qfuel_17,) in self.fuel_.iter_old_1_to_0((qv294,), since) {
+                                    #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s . record_match ("( rewrite ( Integral ( Fuel fuel ) ( Mul a b ) x ) ( Sub ( Mul a ( Integral fuel b x ) ) ( Integral fuel ( Mul ( Diff x a ) ( Integral fuel b x ) ) x ) ) )") ;
+                                    }
+                                    let (qv300,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_17, qb_3, qx_29),
+                                        &mut self.delta,
+                                        &mut self.uf,
+                                    );
+                                    let (qv301,) =
+                                        self.mul_
+                                            .entry_0_1_to_2((qa_3, qv300), &mut self.delta, &mut self.uf);
+                                    self.delta.insert_mul((qv300, qa_3, qv301));
+                                    let (qv302,) =
+                                        self.diff_
+                                            .entry_0_1_to_2((qx_29, qa_3), &mut self.delta, &mut self.uf);
+                                    let (qv303,) =
+                                        self.mul_
+                                            .entry_0_1_to_2((qv300, qv302), &mut self.delta, &mut self.uf);
+                                    self.delta.insert_mul((qv302, qv300, qv303));
+                                    let (qv304,) = self.integral_.entry_0_1_2_to_3(
+                                        (qfuel_17, qv303, qx_29),
+                                        &mut self.delta,
+                                        &mut self.uf,
+                                    );
+                                    self.delta.insert_sub((qv301, qv304, qv299));
+                                }
+                            }
+                            for (qb_9, qc_6) in self.add_.iter_old_2_to_0_1((qb_3,), since) {
+                                #[doc = "( rewrite ( Mul a ( Add b c ) ) ( Add ( Mul a b ) ( Mul a c ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match(
+                                        "( rewrite ( Mul a ( Add b c ) ) ( Add ( Mul a b ) ( Mul a c ) ) )",
+                                    );
+                                }
+                                let (qv99,) =
+                                    self.mul_
+                                        .entry_0_1_to_2((qa_3, qc_6), &mut self.delta, &mut self.uf);
+                                self.delta.insert_mul((qc_6, qa_3, qv99));
+                                let (qv98,) =
+                                    self.mul_
+                                        .entry_0_1_to_2((qa_3, qb_9), &mut self.delta, &mut self.uf);
+                                self.delta.insert_add((qv98, qv99, qv37));
+                                self.delta.insert_add((qv99, qv98, qv37));
+                                self.delta.insert_mul((qb_9, qa_3, qv98));
+                            }
+                            for (qb_6, qc_3) in self.mul_.iter_all_2_to_0_1((qb_3,)) {
+                                #[doc = "( rewrite ( Mul a ( Mul b c ) ) ( Mul ( Mul a b ) c ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match("( rewrite ( Mul a ( Mul b c ) ) ( Mul ( Mul a b ) c ) )");
+                                }
+                                let (qv55,) =
+                                    self.mul_
+                                        .entry_0_1_to_2((qa_3, qb_6), &mut self.delta, &mut self.uf);
+                                self.delta.insert_mul((qb_6, qa_3, qv55));
+                                self.delta.insert_mul((qc_3, qv55, qv37));
+                                self.delta.insert_mul((qv55, qc_3, qv37));
+                            }
+                            for (qa_7, qv60) in self.mul_.iter_old_0_to_1_2((qv37,), since) {
+                                #[doc = "( rewrite ( Mul a ( Mul b c ) ) ( Mul ( Mul a b ) c ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match("( rewrite ( Mul a ( Mul b c ) ) ( Mul ( Mul a b ) c ) )");
+                                }
+                                let (qv61,) =
+                                    self.mul_
+                                        .entry_0_1_to_2((qa_7, qa_3), &mut self.delta, &mut self.uf);
+                                self.delta.insert_mul((qa_3, qa_7, qv61));
+                                self.delta.insert_mul((qb_3, qv61, qv60));
+                                self.delta.insert_mul((qv61, qb_3, qv60));
+                            }
+                            if let qv71 = self.global_i64.get(1usize) {
+                                if self.const_.check_0_1((qv71, qb_3)) {
+                                    #[doc = "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match("( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )");
+                                    }
+                                    self.uf.union_math_rule(
+                                        qb_3,
+                                        qv37,
+                                        "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )",
+                                    );
+                                }
+                            }
+                            if let qv79 = self.global_i64.get(2usize) {
+                                if self.const_.check_0_1((qv79, qb_3)) {
+                                    #[doc = "( rewrite ( Mul a ( Const 1 ) ) a )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match("( rewrite ( Mul a ( Const 1 ) ) a )");
+                                    }
+                                    self.uf
+                                        .union_math_rule(qa_3, qv37, "( rewrite ( Mul a ( Const 1 ) ) a )");
+                                }
+                            }
+                            if self.mul_.check_0((qa_3,)) {
+                                for (qv111, qv112) in self.add_.iter_old_0_to_1_2((qv37,), since) {
+                                    for (qc_8,) in self.mul_.iter_all_0_2_to_1((qa_3, qv111)) {
+                                        #[doc = "( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rewrite ( Add ( Mul a b ) ( Mul a c ) ) ( Mul a ( Add b c ) ) )") ;
+                                        }
+                                        let (qv113,) = self.add_.entry_0_1_to_2(
+                                            (qb_3, qc_8),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        self.delta.insert_add((qc_8, qb_3, qv113));
+                                        self.delta.insert_mul((qa_3, qv113, qv112));
+                                        self.delta.insert_mul((qv113, qa_3, qv112));
+                                    }
+                                }
+                            }
+                            if self.pow_.check_2((qa_3,)) {
+                                for (qa_18, qc_9) in self.pow_.iter_all_2_to_0_1((qb_3,)) {
+                                    for (qb_12,) in self.pow_.iter_all_0_2_to_1((qa_18, qa_3)) {
+                                        #[doc = "( rewrite ( Mul ( Pow a b ) ( Pow a c ) ) ( Pow a ( Add b c ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rewrite ( Mul ( Pow a b ) ( Pow a c ) ) ( Pow a ( Add b c ) ) )") ;
+                                        }
+                                        let (qv120,) = self.add_.entry_0_1_to_2(
+                                            (qb_12, qc_9),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        self.delta.insert_add((qc_9, qb_12, qv120));
+                                        self.delta.insert_pow((qa_18, qv120, qv37));
+                                    }
+                                }
+                            }
+                        }
+                        for (qa_19, qb_13, qv123) in self.pow_.iter_since(since, self.latest_timestamp) {
+                            if let qv129 = self.global_i64.get(2usize) {
+                                if self.const_.check_0_1((qv129, qb_13)) {
+                                    #[doc = "( rewrite ( Pow x ( Const 1 ) ) x )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match("( rewrite ( Pow x ( Const 1 ) ) x )");
+                                    }
+                                    self.uf.union_math_rule(
+                                        qa_19,
+                                        qv123,
+                                        "( rewrite ( Pow x ( Const 1 ) ) x )",
+                                    );
+                                }
+                            }
+                            if let qv137 = self.global_i64.get(3usize) {
+                                if self.const_.check_0_1((qv137, qb_13)) {
+                                    #[doc = "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match("( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )");
+                                    }
+                                    self.delta.insert_mul((qa_19, qa_19, qv123));
+                                }
+                            }
+                            if self.pow_.check_0((qa_19,)) {
+                                for (qv125, qv126) in self.mul_.iter_old_0_to_1_2((qv123,), since) {
+                                    for (qc_10,) in self.pow_.iter_all_0_2_to_1((qa_19, qv125)) {
+                                        #[doc = "( rewrite ( Mul ( Pow a b ) ( Pow a c ) ) ( Pow a ( Add b c ) ) )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s . record_match ("( rewrite ( Mul ( Pow a b ) ( Pow a c ) ) ( Pow a ( Add b c ) ) )") ;
+                                        }
+                                        let (qv127,) = self.add_.entry_0_1_to_2(
+                                            (qb_13, qc_10),
+                                            &mut self.delta,
+                                            &mut self.uf,
+                                        );
+                                        self.delta.insert_add((qc_10, qb_13, qv127));
+                                        self.delta.insert_pow((qa_19, qv127, qv126));
+                                    }
+                                }
+                            }
+                        }
+                        for (qx_2, qv9) in self.sin_.iter_since(since, self.latest_timestamp) {
+                            for (qv181,) in self.diff_.iter_old_0_1_to_2((qx_2, qv9), since) {
+                                #[doc = "( rewrite ( Diff x ( Sin x ) ) ( Cos x ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match("( rewrite ( Diff x ( Sin x ) ) ( Cos x ) )");
+                                }
+                                self.delta.insert_cos((qx_2, qv181));
+                            }
+                            for (qfuel_2, qv10) in self.integral_.iter_old_1_2_to_0_3((qv9, qx_2), since) {
+                                #[doc = "( rewrite ( Integral fuel ( Sin x ) x ) ( Mul ( Const -1 ) ( Cos x ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s . record_match ("( rewrite ( Integral fuel ( Sin x ) x ) ( Mul ( Const -1 ) ( Cos x ) ) )") ;
+                                }
+                                let qv11 = self.global_i64.get(0usize);
+                                let (qv12,) = self
+                                    .const_
+                                    .entry_0_to_1((qv11,), &mut self.delta, &mut self.uf);
+                                let (qv13,) = self
+                                    .cos_
+                                    .entry_0_to_1((qx_2,), &mut self.delta, &mut self.uf);
+                                self.delta.insert_mul((qv12, qv13, qv10));
+                                self.delta.insert_mul((qv13, qv12, qv10));
+                            }
+                        }
+                        for (qx_4, qv27) in self.cos_.iter_since(since, self.latest_timestamp) {
+                            for (qv28,) in self.diff_.iter_old_0_1_to_2((qx_4, qv27), since) {
+                                #[doc = "( rewrite ( Diff x ( Cos x ) ) ( Mul ( Const -1 ) ( Sin x ) ) )"]
+                                const _: () = ();
+                                if !__budget.consume_match() {
+                                    break 'oatlog_apply;
+                                }
+                                if let Some(__s) = __stats.as_deref_mut() {
+                                    __s.record_match(
+                                        "( rewrite ( Diff x ( Cos x ) ) ( Mul ( Const -1 ) ( Sin x ) ) )",
+                                    );
+                                }
+                                let qv29 = self.global_i64.get(0usize);
+                                let (qv30,) = self
+                                    .const_
+                                    .entry_0_to_1((qv29,), &mut self.delta, &mut self.uf);
+                                let (qv31,) = self
+                                    .sin_
+                                    .entry_0_to_1((qx_4,), &mut self.delta, &mut self.uf);
+                                self.delta.insert_mul((qv30, qv31, qv28));
+                                self.delta.insert_mul((qv31, qv30, qv28));
+                            }
+                            for (qv211, qv214) in self.integral_.iter_old_1_2_to_0_3((qv27, qx_4), since) {
+                                for (qfuel_8,) in self.fuel_.iter_old_1_to_0((qv211,), since) {
+                                    #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match(
+                                            "( rewrite ( Integral ( Fuel fuel ) ( Cos x ) x ) ( Sin x ) )",
+                                        );
+                                    }
+                                    self.delta.insert_sin((qx_4, qv214));
+                                }
+                            }
+                        }
+                        for (qv67, qv68) in self.const_.iter_since(since, self.latest_timestamp) {
+                            if qv67 == self.global_i64.get(1usize) {
+                                for (qa_9, qv69) in self.add_.iter_old_0_to_1_2((qv68,), since) {
+                                    #[doc = "( rewrite ( Add a ( Const 0 ) ) a )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match("( rewrite ( Add a ( Const 0 ) ) a )");
+                                    }
+                                    self.uf
+                                        .union_math_rule(qa_9, qv69, "( rewrite ( Add a ( Const 0 ) ) a )");
+                                }
+                                for (qa_11, qv77) in self.mul_.iter_old_0_to_1_2((qv68,), since) {
+                                    #[doc = "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match("( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )");
+                                    }
+                                    self.uf.union_math_rule(
+                                        qv68,
+                                        qv77,
+                                        "( rewrite ( Mul a ( Const 0 ) ) ( Const 0 ) )",
+                                    );
+                                }
+                            }
+                            if qv67 == self.global_i64.get(2usize) {
+                                for (qv195, qx_17, qv199) in self.integral_.iter_old_1_to_0_2_3((qv68,), since)
+                                {
+                                    for (qfuel_5,) in self.fuel_.iter_old_1_to_0((qv195,), since) {
+                                        #[doc = "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )"]
+                                        const _: () = ();
+                                        if !__budget.consume_match() {
+                                            break 'oatlog_apply;
+                                        }
+                                        if let Some(__s) = __stats.as_deref_mut() {
+                                            __s.record_match(
+                                                "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )",
+                                            );
+                                        }
+                                        self.uf.union_math_rule(
+                                            qx_17,
+                                            qv199,
+                                            "( rewrite ( Integral ( Fuel fuel ) ( Const 1 ) x ) x )",
+                                        );
+                                    }
+                                }
+                                for (qa_13, qv85) in self.mul_.iter_old_0_to_1_2((qv68,), since) {
+                                    #[doc = "( rewrite ( Mul a ( Const 1 ) ) a )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match("( rewrite ( Mul a ( Const 1 ) ) a )");
+                                    }
+                                    self.uf
+                                        .union_math_rule(qa_13, qv85, "( rewrite ( Mul a ( Const 1 ) ) a )");
+                                }
+                                for (qx_6, qv135) in self.pow_.iter_old_1_to_0_2((qv68,), since) {
+                                    #[doc = "( rewrite ( Pow x ( Const 1 ) ) x )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match("( rewrite ( Pow x ( Const 1 ) ) x )");
+                                    }
+                                    self.uf
+                                        .union_math_rule(qx_6, qv135, "( rewrite ( Pow x ( Const 1 ) ) x )");
+                                }
+                            }
+                            if qv67 == self.global_i64.get(3usize) {
+                                for (qx_8, qv143) in self.pow_.iter_old_1_to_0_2((qv68,), since) {
+                                    #[doc = "( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )"]
+                                    const _: () = ();
+                                    if !__budget.consume_match() {
+                                        break 'oatlog_apply;
+                                    }
+                                    if let Some(__s) = __stats.as_deref_mut() {
+                                        __s.record_match("( rewrite ( Pow x ( Const 2 ) ) ( Mul x x ) )");
+                                    }
+                                    self.delta.insert_mul((qx_8, qx_8, qv143));
+                                }
+                            }
+                        }
+                    }
+                }
+                pub fn iter_fuel(&self) -> impl '_ + Iterator<Item = <FuelRelation as Relation>::Row> {
+                    self.fuel_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_fuel(&mut self, x0: FuelUnit) -> Option<FuelUnit> {
+                    let x0 = self.uf.fuel_unit_.find(x0);
+                    self.fuel_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.fuel_unit_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_fuel(&mut self, x0: FuelUnit) -> FuelUnit {
+                    let x0 = self.uf.fuel_unit_.find(x0);
+                    if let Some((out, _ts)) = self.fuel_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.fuel_unit_.find(out);
+                    }
+                    let out = self.uf.fuel_unit_.add_eclass();
+                    self.delta.insert_fuel((x0, out));
+                    out
+                }
+                pub fn iter_zero_fuel(&self) -> impl '_ + Iterator<Item = <ZeroFuelRelation as Relation>::Row> {
+                    self.zero_fuel_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_zero_fuel(&mut self) -> Option<FuelUnit> {
+                    self.zero_fuel_
+                        .iter_all__to_0(())
+                        .next()
+                        .map(|(out,)| self.uf.fuel_unit_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_zero_fuel(&mut self) -> FuelUnit {
+                    if let Some((out, _ts)) = self.zero_fuel_.fd_index_.get(&()).copied() {
+                        return self.uf.fuel_unit_.find(out);
+                    }
+                    let out = self.uf.fuel_unit_.add_eclass();
+                    self.delta.insert_zero_fuel((out,));
+                    out
+                }
+                pub fn iter_diff(&self) -> impl '_ + Iterator<Item = <DiffRelation as Relation>::Row> {
+                    self.diff_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_diff(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.diff_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_diff(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.diff_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_diff((x0, x1, out));
+                    out
+                }
+                pub fn iter_integral(&self) -> impl '_ + Iterator<Item = <IntegralRelation as Relation>::Row> {
+                    self.integral_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_integral(&mut self, x0: FuelUnit, x1: Math, x2: Math) -> Option<Math> {
+                    let x0 = self.uf.fuel_unit_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    let x2 = self.uf.math_.find(x2);
+                    self.integral_
+                        .iter_all_0_1_2_to_3((x0, x1, x2))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_integral(&mut self, x0: FuelUnit, x1: Math, x2: Math) -> Math {
+                    let x0 = self.uf.fuel_unit_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    let x2 = self.uf.math_.find(x2);
+                    if let Some((out, _ts)) = self.integral_.fd_index_0_1_2.get(&(x0, x1, x2)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_integral((x0, x1, x2, out));
+                    out
+                }
+                pub fn iter_add(&self) -> impl '_ + Iterator<Item = <AddRelation as Relation>::Row> {
+                    self.add_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_add(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.add_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_add(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.add_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_add((x0, x1, out));
+                    out
+                }
+                pub fn iter_sub(&self) -> impl '_ + Iterator<Item = <SubRelation as Relation>::Row> {
+                    self.sub_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_sub(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.sub_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_sub(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.sub_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_sub((x0, x1, out));
+                    out
+                }
+                pub fn iter_mul(&self) -> impl '_ + Iterator<Item = <MulRelation as Relation>::Row> {
+                    self.mul_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_mul(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.mul_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_mul(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.mul_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_mul((x0, x1, out));
+                    out
+                }
+                pub fn iter_div(&self) -> impl '_ + Iterator<Item = <DivRelation as Relation>::Row> {
+                    self.div_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_div(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.div_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_div(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.div_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_div((x0, x1, out));
+                    out
+                }
+                pub fn iter_pow(&self) -> impl '_ + Iterator<Item = <PowRelation as Relation>::Row> {
+                    self.pow_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_pow(&mut self, x0: Math, x1: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    self.pow_
+                        .iter_all_0_1_to_2((x0, x1))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_pow(&mut self, x0: Math, x1: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    let x1 = self.uf.math_.find(x1);
+                    if let Some((out, _ts)) = self.pow_.fd_index_0_1.get(&(x0, x1)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_pow((x0, x1, out));
+                    out
+                }
+                pub fn iter_ln(&self) -> impl '_ + Iterator<Item = <LnRelation as Relation>::Row> {
+                    self.ln_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_ln(&mut self, x0: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    self.ln_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_ln(&mut self, x0: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    if let Some((out, _ts)) = self.ln_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_ln((x0, out));
+                    out
+                }
+                pub fn iter_sqrt(&self) -> impl '_ + Iterator<Item = <SqrtRelation as Relation>::Row> {
+                    self.sqrt_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_sqrt(&mut self, x0: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    self.sqrt_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_sqrt(&mut self, x0: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    if let Some((out, _ts)) = self.sqrt_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_sqrt((x0, out));
+                    out
+                }
+                pub fn iter_sin(&self) -> impl '_ + Iterator<Item = <SinRelation as Relation>::Row> {
+                    self.sin_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_sin(&mut self, x0: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    self.sin_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_sin(&mut self, x0: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    if let Some((out, _ts)) = self.sin_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_sin((x0, out));
+                    out
+                }
+                pub fn iter_cos(&self) -> impl '_ + Iterator<Item = <CosRelation as Relation>::Row> {
+                    self.cos_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_cos(&mut self, x0: Math) -> Option<Math> {
+                    let x0 = self.uf.math_.find(x0);
+                    self.cos_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_cos(&mut self, x0: Math) -> Math {
+                    let x0 = self.uf.math_.find(x0);
+                    if let Some((out, _ts)) = self.cos_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_cos((x0, out));
+                    out
+                }
+                pub fn iter_const(&self) -> impl '_ + Iterator<Item = <ConstRelation as Relation>::Row> {
+                    self.const_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_const(&mut self, x0: std::primitive::i64) -> Option<Math> {
+                    self.const_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_const(&mut self, x0: std::primitive::i64) -> Math {
+                    if let Some((out, _ts)) = self.const_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_const((x0, out));
+                    out
+                }
+                pub fn iter_var(&self) -> impl '_ + Iterator<Item = <VarRelation as Relation>::Row> {
+                    self.var_.iter_all()
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn get_var(&mut self, x0: runtime::IString) -> Option<Math> {
+                    self.var_
+                        .iter_all_0_to_1((x0,))
+                        .next()
+                        .map(|(out,)| self.uf.math_.find(out))
+                }
+                #[allow(clippy::too_many_arguments)]
+                pub fn make_var(&mut self, x0: runtime::IString) -> Math {
+                    if let Some((out, _ts)) = self.var_.fd_index_0.get(&(x0,)).copied() {
+                        return self.uf.math_.find(out);
+                    }
+                    let out = self.uf.math_.add_eclass();
+                    self.delta.insert_var((x0, out));
+                    out
                 }
                 pub fn get_total_relation_entry_count(&self) -> usize {
                     self.get_relation_entry_count().values().sum()
@@ -25588,7 +35402,7 @@ fn lir_math() {
                     self.const_.serialize(out);
                     self.var_.serialize(out);
                 }
-                #[doc = r" Perform DAG extraction"]
+                #[doc = r" Perform bottom-up tree extraction honoring `:cost` and `:unextractable`."]
                 pub fn extract(&self, target: impl Into<Eclass>) -> Option<ExtractExpr> {
                     #[allow(unreachable_code)]
                     #[allow(unused_variables)]
@@ -25597,6 +35411,71 @@ fn lir_math() {
                     let mut serialized_egraph = Vec::new();
                     self.serialize(&mut serialized_egraph);
                     runtime::extract(serialized_egraph.into_iter(), target)
+                }
+                #[doc = r" Perform bottom-up tree extraction using a custom [`CostFunction`]."]
+                pub fn extract_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractExpr> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction honoring `:cost` and `:unextractable`."]
+                pub fn extract_dag(&self, target: impl Into<Eclass>) -> Option<ExtractedDag<Enode>> {
+                    self.extract_dag_with_cost(target, &mut DefaultCost)
+                }
+                #[doc = r" Perform deduplicated DAG extraction using a custom [`CostFunction`]."]
+                pub fn extract_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    target: impl Into<Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    #[allow(unused_variables)]
+                    let target: Eclass = target.into();
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_dag_with_cost(serialized_egraph.into_iter(), target, cost_fn)
+                }
+                #[doc = r" Perform deduplicated DAG extraction for multiple roots using a custom [`CostFunction`]."]
+                pub fn extract_many_dag_with_cost<C: CostFunction<Enode, Eclass>>(
+                    &self,
+                    targets: impl IntoIterator<Item = Eclass>,
+                    cost_fn: &mut C,
+                ) -> Option<ExtractedDag<Enode>> {
+                    #[allow(unreachable_code)]
+                    let mut serialized_egraph = Vec::new();
+                    self.serialize(&mut serialized_egraph);
+                    runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
+                }
+                pub fn enable_explanations(&mut self) {
+                    if self.uf.explain.is_none() {
+                        self.uf.explain = Some(ExplainForest::new());
+                    }
+                }
+                #[must_use]
+                pub fn explanations_enabled(&self) -> bool {
+                    self.uf.explain.is_some()
+                }
+                #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+                #[must_use]
+                pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                    let ex = self.uf.explain.as_ref()?;
+                    match (a.into(), b.into()) {
+                        (Eclass::FuelUnit(a), Eclass::FuelUnit(b)) => {
+                            ex.explain("FuelUnit", a.inner(), b.inner())
+                        }
+                        (Eclass::Math(a), Eclass::Math(b)) => ex.explain("Math", a.inner(), b.inner()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }
                 }
                 pub fn emit_graphviz(&self) -> String {
                     let mut serialized_egraph = Vec::new();
@@ -25717,10 +35596,12 @@ fn lir_math() {
                         progress |= self
                             .var_
                             .update(&mut self.delta.var_, &mut self.uf, self.latest_timestamp);
+                        progress |= self.uf.canonicalize_containers();
                         if !progress {
                             break;
                         }
                     }
+                    let mut any_deleted = false;
                     self.fuel_
                         .update_finalize(&mut self.delta.fuel_, &mut self.uf, self.latest_timestamp);
                     self.zero_fuel_.update_finalize(
@@ -25759,7 +35640,7 @@ fn lir_math() {
                         .update_finalize(&mut self.delta.var_, &mut self.uf, self.latest_timestamp);
                     self.global_fuel_unit.update(&mut self.uf.fuel_unit_);
                     self.global_math.update(&mut self.uf.math_);
-                    let mut changed = self.uf.num_uprooted() > 0;
+                    let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
                     changed |= self.global_i64.update_finalize(self.latest_timestamp);
                     changed |= self.global_string.update_finalize(self.latest_timestamp);
                     changed |= self.global_fuel_unit.update_finalize(self.latest_timestamp);
@@ -25808,7 +35689,7 @@ fn lir_math() {
                     self.uf.fuel_unit_.find(t)
                 }
                 fn union(&mut self, a: FuelUnit, b: FuelUnit) {
-                    self.uf.fuel_unit_.union(a, b);
+                    let _ = self.uf.union_fuel_unit_explicit(a, b, "union");
                 }
             }
             impl EclassProvider<Math> for Theory {
@@ -25819,7 +35700,7 @@ fn lir_math() {
                     self.uf.math_.find(t)
                 }
                 fn union(&mut self, a: Math, b: Math) {
-                    self.uf.math_.union(a, b);
+                    let _ = self.uf.union_math_explicit(a, b, "union");
                 }
             }
             impl std::ops::Deref for Theory {

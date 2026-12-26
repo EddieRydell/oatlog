@@ -1,6 +1,8 @@
 //! "runtime" functions and types to be used by generated code.
 #![allow(unsafe_code)]
 
+pub mod containers;
+pub mod explain;
 mod generic;
 mod global_vars;
 mod index;
@@ -10,6 +12,8 @@ mod uf;
 pub use crate::{
     eclass_wrapper_ty, log_duration, relation_element_wrapper_ty,
     runtime::{
+        containers::{MapArena, MapCanonOp, MapCanonOut, SetArena, VecArena},
+        explain::{ExplainForest, Explanation, ProofStep, ProofStepReason, RawReason, TaggedId},
         generic::{EclassProvider, EclassRepr, RelationElement, ReprU32},
         global_vars::GlobalVars,
         index::dedup_suffix,
@@ -24,6 +28,8 @@ pub use crate::{
     },
 };
 pub use hashbrown_14::{HashMap, hash_map::Entry as HashMapEntry};
+#[cfg(feature = "serde")]
+pub use serde;
 pub use std::{
     cmp::Ordering,
     convert::Infallible,
@@ -35,7 +41,37 @@ pub use voracious_radix_sort::{RadixSort, Radixable};
 
 use std::{fmt::Debug, hash::Hasher};
 
+/// Serialize/deserialize a `hashbrown_14::HashMap<K, V>` as a sequence of `(K, V)` pairs
+/// so formats that restrict map keys (such as JSON) work with tuple keys.
+#[cfg(feature = "serde")]
+pub mod serde_map {
+    use hashbrown_14::HashMap;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::hash::Hash;
+
+    pub fn serialize<S, K, V>(map: &HashMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        K: Serialize,
+        V: Serialize,
+    {
+        let entries: Vec<(&K, &V)> = map.iter().collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D, K, V>(deserializer: D) -> Result<HashMap<K, V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        K: Deserialize<'de> + Eq + Hash,
+        V: Deserialize<'de>,
+    {
+        let entries = Vec::<(K, V)>::deserialize(deserializer)?;
+        Ok(entries.into_iter().collect())
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OrdF64(pub f64);
 impl Eq for OrdF64 {}
 impl PartialOrd for OrdF64 {
@@ -84,11 +120,20 @@ pub fn retain_hashmap<Key: Hash + Copy, Val: Copy, Row: Copy>(
 }
 
 /// semantically a `HashMap<Key, Vec<Value>>`
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(bound(
+        serialize = "Key: serde::Serialize, Value: serde::Serialize",
+        deserialize = "Key: serde::Deserialize<'de> + Eq + Hash, Value: serde::Deserialize<'de>"
+    ))
+)]
 pub struct IndexedSortedList<Key, Value> {
     // (start, end), exclusive range
     // TODO erik: we would want to replace this with a hashmap that is "insert only", which in
     // practice means that we don't check for tombstones anymore.
+    #[cfg_attr(feature = "serde", serde(with = "serde_map"))]
     map: HashMap<Key, (u32, u32)>,
     list: Vec<Value>,
 }
@@ -242,14 +287,21 @@ pub trait Relation {
     fn serialize(&self, _out: &mut Vec<(Self::Enode, Self::Eclass)>) {}
 }
 
-relation_element_wrapper_ty!(IString);
-relation_element_wrapper_ty!(TimeStamp);
+relation_element_wrapper_ty!(
+    #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+    IString
+);
+relation_element_wrapper_ty!(
+    #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+    TimeStamp
+);
 
-/// Only to be used for initial inserts, so performance does not really matter.
+/// String interner shared between compile-time literals and runtime string operations.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StringIntern {
     to_id: std::collections::BTreeMap<String, IString>,
-    to_string: std::collections::BTreeMap<IString, String>,
+    to_string: Vec<String>,
 }
 impl StringIntern {
     #[inline]
@@ -259,15 +311,43 @@ impl StringIntern {
     }
     #[inline]
     pub fn intern(&mut self, s: String) -> IString {
-        let next_id = IString(u32::try_from(self.to_id.len()).unwrap());
-        *self.to_id.entry(s.clone()).or_insert_with(|| {
-            self.to_string.insert(next_id, s);
-            next_id
-        })
+        if let Some(&id) = self.to_id.get(&s) {
+            return id;
+        }
+        let next_id = IString(u32::try_from(self.to_string.len()).unwrap());
+        self.to_string.push(s.clone());
+        self.to_id.insert(s, next_id);
+        next_id
+    }
+    #[inline]
+    pub fn intern_str(&mut self, s: &str) -> IString {
+        if let Some(&id) = self.to_id.get(s) {
+            return id;
+        }
+        let next_id = IString(u32::try_from(self.to_string.len()).unwrap());
+        let owned = s.to_owned();
+        self.to_string.push(owned.clone());
+        self.to_id.insert(owned, next_id);
+        next_id
     }
     #[must_use]
     pub fn lookup(&self, i: IString) -> &str {
-        &self.to_string[&i]
+        &self.to_string[i.0 as usize]
+    }
+    #[must_use]
+    pub fn try_lookup(&self, i: IString) -> Option<&str> {
+        self.to_string.get(i.0 as usize).map(String::as_str)
+    }
+    pub fn iter_strings(&self) -> impl Iterator<Item = &str> {
+        self.to_string.iter().map(String::as_str)
+    }
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.to_string.len()
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.to_string.is_empty()
     }
 }
 
@@ -275,120 +355,314 @@ pub trait EnodeInputs<Eclass> {
     fn inputs(self) -> Vec<Eclass>;
 }
 
+pub trait EnodeDefaultCost {
+    fn default_cost(self) -> Option<u64>;
+}
+
 pub trait EclassMapExtract<Enode, ExtractExpr>: Sized {
     fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr>;
 }
 
-#[allow(clippy::iter_over_hash_type, reason = "fix later")]
-/// Perform DAG extraction
-pub fn extract<
+/// Pluggable cost function for bottom-up e-graph extraction.
+pub trait CostFunction<Enode, Eclass> {
+    type Cost: Ord + Clone;
+
+    /// Compute the cost of `enode` given the already-computed costs of its child e-classes.
+    /// Returning `None` marks `enode` as unextractable under this cost model.
+    fn cost(
+        &mut self,
+        enode: Enode,
+        child_cost: impl Fn(Eclass) -> Self::Cost,
+    ) -> Option<Self::Cost>;
+}
+
+/// Default cost model honoring `:cost` and `:unextractable` constructor annotations.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct DefaultCost;
+
+impl<Enode: EnodeInputs<Eclass> + EnodeDefaultCost + Copy, Eclass: Copy>
+    CostFunction<Enode, Eclass> for DefaultCost
+{
+    type Cost = u64;
+
+    fn cost(
+        &mut self,
+        enode: Enode,
+        child_cost: impl Fn(Eclass) -> Self::Cost,
+    ) -> Option<Self::Cost> {
+        let mut total = enode.default_cost()?;
+        for child in enode.inputs() {
+            total = total.saturating_add(child_cost(child));
+        }
+        Some(total)
+    }
+}
+
+/// A single node in an [`ExtractedDag`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DagNode<Enode> {
+    pub enode: Enode,
+    /// Indices into [`ExtractedDag::nodes`] for each symbolic child e-class of `enode` (in order).
+    pub children: Vec<usize>,
+}
+
+/// Deduplicated DAG representation of one or more extracted e-classes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ExtractedDag<Enode> {
+    pub nodes: Vec<DagNode<Enode>>,
+    pub roots: Vec<usize>,
+}
+
+impl<Enode> ExtractedDag<Enode> {
+    #[must_use]
+    pub fn root(&self) -> usize {
+        self.roots[0]
+    }
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+/// Compute optimal bottom-up costs and chosen e-node for every reachable e-class using a
+/// priority-queue (Dijkstra-style) pass in `O((E + N) log V)` time.
+pub fn extract_costs_with<
     Enode: EnodeInputs<Eclass> + Copy + Clone + Hash + Eq + Debug + Ord,
-    Eclass: EclassMapExtract<Enode, ExtractExpr> + Copy + Clone + Hash + Eq + Debug,
+    Eclass: Copy + Clone + Hash + Eq + Debug + Ord,
+    C: CostFunction<Enode, Eclass>,
+>(
+    enode_to_eclass: impl Iterator<Item = (Enode, Eclass)>,
+    cost_fn: &mut C,
+) -> std::collections::BTreeMap<Eclass, (C::Cost, Enode)> {
+    use std::cmp::Reverse;
+    use std::collections::{BTreeMap, BinaryHeap};
+
+    let mut eclass_to_id: BTreeMap<Eclass, usize> = BTreeMap::new();
+    let mut id_to_eclass: Vec<Eclass> = Vec::new();
+    let mut get_ec_id = |ec: Eclass| -> usize {
+        *eclass_to_id.entry(ec).or_insert_with(|| {
+            let id = id_to_eclass.len();
+            id_to_eclass.push(ec);
+            id
+        })
+    };
+
+    let mut enodes: Vec<(Enode, usize, Vec<usize>)> = Vec::new();
+    for (enode, ec) in enode_to_eclass {
+        let ec_id = get_ec_id(ec);
+        let inputs: Vec<usize> = enode.inputs().into_iter().map(&mut get_ec_id).collect();
+        enodes.push((enode, ec_id, inputs));
+    }
+    // Sort enodes deterministically so tie-breaking is reproducible.
+    enodes.sort_by_key(|&(enode, ec_id, _)| (ec_id, enode));
+    enodes.dedup_by_key(|(enode, ec_id, _)| (*ec_id, *enode));
+
+    let num_eclasses = id_to_eclass.len();
+    let num_enodes = enodes.len();
+    let mut eclass_readers: Vec<Vec<usize>> = vec![Vec::new(); num_eclasses];
+    let mut enode_unready: Vec<usize> = vec![0; num_enodes];
+
+    for (en_idx, (_, _, inputs)) in enodes.iter().enumerate() {
+        let mut uniq_inputs = inputs.clone();
+        uniq_inputs.sort_unstable();
+        uniq_inputs.dedup();
+        enode_unready[en_idx] = uniq_inputs.len();
+        for dep_ec in uniq_inputs {
+            eclass_readers[dep_ec].push(en_idx);
+        }
+    }
+
+    let mut best: Vec<Option<(C::Cost, usize)>> = vec![None; num_eclasses];
+    let mut resolved: Vec<bool> = vec![false; num_eclasses];
+
+    #[derive(Eq, PartialEq)]
+    struct HeapItem<Cost>(Cost, usize);
+    impl<Cost: Ord> Ord for HeapItem<Cost> {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.0.cmp(&other.0).then_with(|| self.1.cmp(&other.1))
+        }
+    }
+    impl<Cost: Ord> PartialOrd for HeapItem<Cost> {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let mut heap: BinaryHeap<Reverse<HeapItem<C::Cost>>> = BinaryHeap::new();
+
+    // Seed with leaf e-nodes (0 symbolic child inputs).
+    for (en_idx, &(enode, ec_id, _)) in enodes.iter().enumerate() {
+        if enode_unready[en_idx] == 0 {
+            let cost_opt = cost_fn.cost(enode, |_| unreachable!("leaf has no inputs"));
+            if let Some(cost) = cost_opt {
+                let is_better = match &best[ec_id] {
+                    None => true,
+                    Some((prev_cost, prev_en)) => {
+                        cost < *prev_cost || (cost == *prev_cost && enode < enodes[*prev_en].0)
+                    }
+                };
+                if is_better {
+                    best[ec_id] = Some((cost.clone(), en_idx));
+                    heap.push(Reverse(HeapItem(cost, ec_id)));
+                }
+            }
+        }
+    }
+
+    while let Some(Reverse(HeapItem(popped_cost, ec_id))) = heap.pop() {
+        let Some((cur_cost, _)) = &best[ec_id] else {
+            continue;
+        };
+        if popped_cost > *cur_cost {
+            continue;
+        }
+        let newly_resolved = !resolved[ec_id];
+        if newly_resolved {
+            resolved[ec_id] = true;
+            for &reader_idx in &eclass_readers[ec_id] {
+                if enode_unready[reader_idx] > 0 {
+                    enode_unready[reader_idx] -= 1;
+                }
+            }
+        }
+        for &reader_idx in &eclass_readers[ec_id] {
+            if enode_unready[reader_idx] != 0 {
+                continue;
+            }
+            let (reader_enode, parent_ec, _) = &enodes[reader_idx];
+            let reader_enode = *reader_enode;
+            let parent_ec = *parent_ec;
+            let cost_opt = cost_fn.cost(reader_enode, |child_ec| {
+                let cid = eclass_to_id[&child_ec];
+                best[cid].as_ref().unwrap().0.clone()
+            });
+            if let Some(new_cost) = cost_opt {
+                let is_better = match &best[parent_ec] {
+                    None => true,
+                    Some((prev_cost, prev_en)) => {
+                        new_cost < *prev_cost
+                            || (new_cost == *prev_cost && reader_enode < enodes[*prev_en].0)
+                    }
+                };
+                if is_better {
+                    best[parent_ec] = Some((new_cost.clone(), reader_idx));
+                    heap.push(Reverse(HeapItem(new_cost, parent_ec)));
+                }
+            }
+        }
+    }
+
+    id_to_eclass
+        .into_iter()
+        .enumerate()
+        .filter_map(|(ec_id, ec)| {
+            best[ec_id]
+                .as_ref()
+                .map(|(cost, en_idx)| (ec, (cost.clone(), enodes[*en_idx].0)))
+        })
+        .collect()
+}
+
+/// Extract a tree expression using a custom [`CostFunction`].
+pub fn extract_with_cost<
+    Enode: EnodeInputs<Eclass> + Copy + Clone + Hash + Eq + Debug + Ord,
+    Eclass: EclassMapExtract<Enode, ExtractExpr> + Copy + Clone + Hash + Eq + Debug + Ord,
+    ExtractExpr,
+    C: CostFunction<Enode, Eclass>,
+>(
+    enode_to_eclass: impl Iterator<Item = (Enode, Eclass)>,
+    root: Eclass,
+    cost_fn: &mut C,
+) -> Option<ExtractExpr> {
+    let best = extract_costs_with(enode_to_eclass, cost_fn);
+    root.map_extract(|eclass| best.get(&eclass).map(|(_, enode)| *enode))
+}
+
+/// Extract a deduplicated DAG for one or more root e-classes using a custom [`CostFunction`].
+pub fn extract_many_dag_with_cost<
+    Enode: EnodeInputs<Eclass> + Copy + Clone + Hash + Eq + Debug + Ord,
+    Eclass: Copy + Clone + Hash + Eq + Debug + Ord,
+    C: CostFunction<Enode, Eclass>,
+>(
+    enode_to_eclass: impl Iterator<Item = (Enode, Eclass)>,
+    roots: impl IntoIterator<Item = Eclass>,
+    cost_fn: &mut C,
+) -> Option<ExtractedDag<Enode>> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let best = extract_costs_with(enode_to_eclass, cost_fn);
+    let mut visited: BTreeMap<Eclass, usize> = BTreeMap::new();
+    let mut visiting: BTreeSet<Eclass> = BTreeSet::new();
+    let mut nodes: Vec<DagNode<Enode>> = Vec::new();
+
+    fn build<
+        Enode: EnodeInputs<Eclass> + Copy,
+        Eclass: Copy + Ord,
+        Cost,
+    >(
+        ec: Eclass,
+        best: &BTreeMap<Eclass, (Cost, Enode)>,
+        visited: &mut BTreeMap<Eclass, usize>,
+        visiting: &mut BTreeSet<Eclass>,
+        nodes: &mut Vec<DagNode<Enode>>,
+    ) -> Option<usize> {
+        if let Some(&id) = visited.get(&ec) {
+            return Some(id);
+        }
+        if !visiting.insert(ec) {
+            return None;
+        }
+        let enode = best.get(&ec)?.1;
+        let mut children = Vec::new();
+        for child_ec in enode.inputs() {
+            children.push(build(child_ec, best, visited, visiting, nodes)?);
+        }
+        visiting.remove(&ec);
+        let id = nodes.len();
+        nodes.push(DagNode { enode, children });
+        visited.insert(ec, id);
+        Some(id)
+    }
+
+    let mut root_ids = Vec::new();
+    for root in roots {
+        root_ids.push(build(root, &best, &mut visited, &mut visiting, &mut nodes)?);
+    }
+    Some(ExtractedDag {
+        nodes,
+        roots: root_ids,
+    })
+}
+
+/// Extract a deduplicated DAG for a single root e-class using a custom [`CostFunction`].
+pub fn extract_dag_with_cost<
+    Enode: EnodeInputs<Eclass> + Copy + Clone + Hash + Eq + Debug + Ord,
+    Eclass: Copy + Clone + Hash + Eq + Debug + Ord,
+    C: CostFunction<Enode, Eclass>,
+>(
+    enode_to_eclass: impl Iterator<Item = (Enode, Eclass)>,
+    root: Eclass,
+    cost_fn: &mut C,
+) -> Option<ExtractedDag<Enode>> {
+    extract_many_dag_with_cost(enode_to_eclass, std::iter::once(root), cost_fn)
+}
+
+/// Perform bottom-up extraction using [`DefaultCost`] (honoring `:cost` and `:unextractable`).
+pub fn extract<
+    Enode: EnodeInputs<Eclass> + EnodeDefaultCost + Copy + Clone + Hash + Eq + Debug + Ord,
+    Eclass: EclassMapExtract<Enode, ExtractExpr> + Copy + Clone + Hash + Eq + Debug + Ord,
     ExtractExpr,
 >(
     enode_to_eclass: impl Iterator<Item = (Enode, Eclass)>,
     root: Eclass,
 ) -> Option<ExtractExpr> {
-    use std::collections::HashMap;
-    type Map<K, V> = HashMap<K, V>;
-
-    let enode_to_eclass: Map<Enode, Eclass> = enode_to_eclass.collect();
-
-    // how many unprocessed enodes?
-    let mut eclass_in_deg: Map<Eclass, usize> = Map::new();
-
-    // how many unprocessed eclasses?
-    let mut enode_in_deg: Map<Enode, usize> = Map::new();
-
-    let mut eclass_to_enode: Map<Eclass, Vec<Enode>> = Map::new();
-
-    let mut eclass_readers: Map<Eclass, Vec<Enode>> = Map::new();
-    for (&enode, &eclass) in &enode_to_eclass {
-        eclass_to_enode.entry(eclass).or_default().push(enode);
-        *eclass_in_deg.entry(eclass).or_default() += 1;
-
-        let inputs = enode.inputs();
-        for eclass in inputs.iter().copied() {
-            eclass_readers.entry(eclass).or_default().push(enode);
-        }
-
-        *enode_in_deg.entry(enode).or_default() = inputs.len();
-    }
-
-    let mut eclass_queue: Vec<Eclass> = Vec::new();
-    let mut enode_queue: Vec<Enode> = Vec::new();
-
-    for &enode in enode_to_eclass.keys() {
-        if enode_in_deg[&enode] == 0 {
-            enode_queue.push(enode);
-        }
-    }
-
-    let mut enode_cost: Map<Enode, i64> = Map::new();
-    let mut eclass_cost: Map<Eclass, (i64, Enode)> = Map::new();
-
-    // TODO: make this O(n) instead of O(n^2)
-
-    while !(eclass_queue.is_empty() && enode_queue.is_empty()) {
-        while let Some(eclass) = eclass_queue.pop() {
-            let Some((cost, enode)) = eclass_to_enode[&eclass]
-                .iter()
-                .copied()
-                .filter_map(|enode| Some((enode_cost.get(&enode).copied()?, enode)))
-                .min()
-            else {
-                continue;
-            };
-
-            if let Some((prev_cost, _)) = eclass_cost.get(&eclass) {
-                if *prev_cost == cost {
-                    continue;
-                }
-            }
-
-            eclass_cost.insert(eclass, (cost, enode));
-            if let Some(eclass_readers) = eclass_readers.get(&eclass) {
-                for reader_enode in eclass_readers.iter().copied() {
-                    let count = enode_in_deg.entry(reader_enode).or_default();
-                    if *count > 0 {
-                        *count -= 1;
-                    }
-
-                    if *count == 0 {
-                        enode_queue.push(reader_enode);
-                    }
-                }
-            }
-        }
-        while let Some(enode) = enode_queue.pop() {
-            // cost of the enode itself.
-            let mut cost = 1;
-
-            let mut unfinished = false;
-            for input in enode.inputs() {
-                let Some(&(eclass_cost, _)) = eclass_cost.get(&input) else {
-                    unfinished = true;
-                    break;
-                };
-                cost += eclass_cost;
-            }
-            if unfinished {
-                break;
-            }
-            enode_cost.insert(enode, cost);
-
-            let eclass = enode_to_eclass[&enode];
-            let count = eclass_in_deg.entry(eclass).or_default();
-            if *count > 0 {
-                *count -= 1;
-            }
-            // if *count == 0 {
-            eclass_queue.push(eclass);
-            // }
-        }
-    }
-
-    root.map_extract(|eclass| eclass_cost.get(&eclass).map(|x| x.1))
+    extract_with_cost(enode_to_eclass, root, &mut DefaultCost)
 }
 
 /// emit graphviz using same serialization as for extraction.
@@ -418,4 +692,216 @@ pub fn emit_graphviz<
 
     out.push_str("}\n");
     out
+}
+
+/// Reason a budgeted e-graph run terminated.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum StopReason {
+    Saturated,
+    StepLimit,
+    NodeLimit,
+    MatchLimit,
+    Timeout,
+}
+
+/// Resource limits for bounded saturation via `Theory::run_with_budget`.
+#[derive(Clone, Debug, Default)]
+pub struct RunBudget {
+    pub max_steps: Option<usize>,
+    pub max_nodes: Option<usize>,
+    pub max_matches: Option<usize>,
+    pub timeout: Option<std::time::Duration>,
+}
+
+impl RunBudget {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    #[must_use]
+    pub fn with_max_steps(mut self, max_steps: usize) -> Self {
+        self.max_steps = Some(max_steps);
+        self
+    }
+    #[must_use]
+    pub fn with_max_nodes(mut self, max_nodes: usize) -> Self {
+        self.max_nodes = Some(max_nodes);
+        self
+    }
+    #[must_use]
+    pub fn with_max_matches(mut self, max_matches: usize) -> Self {
+        self.max_matches = Some(max_matches);
+        self
+    }
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+}
+
+/// Internal per-run match & deadline tracker passed into budgeted rule application.
+#[derive(Clone, Debug)]
+pub struct MatchBudget {
+    pub matches: usize,
+    pub max_matches: Option<usize>,
+    pub deadline: Option<std::time::Instant>,
+    pub stopped: Option<StopReason>,
+}
+
+impl MatchBudget {
+    #[must_use]
+    pub fn from_budget(budget: &RunBudget, start: std::time::Instant) -> Self {
+        Self {
+            matches: 0,
+            max_matches: budget.max_matches,
+            deadline: budget.timeout.map(|d| start + d),
+            stopped: None,
+        }
+    }
+    #[must_use]
+    pub fn unlimited() -> Self {
+        Self {
+            matches: 0,
+            max_matches: None,
+            deadline: None,
+            stopped: None,
+        }
+    }
+    #[inline]
+    pub fn consume_match(&mut self) -> bool {
+        if let Some(max) = self.max_matches {
+            if self.matches >= max {
+                self.stopped = Some(StopReason::MatchLimit);
+                return false;
+            }
+        }
+        self.matches += 1;
+        if self.matches & 1023 == 0 {
+            if let Some(deadline) = self.deadline {
+                if std::time::Instant::now() >= deadline {
+                    self.stopped = Some(StopReason::Timeout);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Execution telemetry collected during `step_with_stats` / `run_with_budget`.
+#[derive(Clone, Debug, Default)]
+pub struct TheoryStats {
+    pub steps: usize,
+    pub matches: usize,
+    pub apply_time: std::time::Duration,
+    pub canonicalize_time: std::time::Duration,
+    pub rule_matches: std::collections::BTreeMap<&'static str, usize>,
+}
+
+impl TheoryStats {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    #[inline]
+    pub fn record_match(&mut self, rule_label: &'static str) {
+        self.matches += 1;
+        *self.rule_matches.entry(rule_label).or_default() += 1;
+    }
+    pub fn reset(&mut self) {
+        self.steps = 0;
+        self.matches = 0;
+        self.apply_time = std::time::Duration::ZERO;
+        self.canonicalize_time = std::time::Duration::ZERO;
+        self.rule_matches.clear();
+    }
+}
+
+/// Result returned by `Theory::run_with_budget` and per-ruleset `run_<ruleset>_with_budget`.
+#[derive(Clone, Debug)]
+pub struct RunReport {
+    pub stop_reason: StopReason,
+    pub stats: TheoryStats,
+}
+
+/// Ruleset-level exponential backoff scheduler (mirrors `egg::BackoffScheduler`).
+#[derive(Clone, Debug)]
+pub struct BackoffScheduler {
+    default_match_limit: usize,
+    default_ban_length: usize,
+    iteration: usize,
+    rulesets: std::collections::BTreeMap<&'static str, BackoffEntry>,
+}
+
+#[derive(Clone, Debug)]
+struct BackoffEntry {
+    match_limit: usize,
+    ban_length: usize,
+    banned_until: usize,
+    times_banned: usize,
+}
+
+impl Default for BackoffScheduler {
+    fn default() -> Self {
+        Self::new(1_000, 5)
+    }
+}
+
+impl BackoffScheduler {
+    #[must_use]
+    pub fn new(default_match_limit: usize, default_ban_length: usize) -> Self {
+        Self {
+            default_match_limit,
+            default_ban_length,
+            iteration: 0,
+            rulesets: std::collections::BTreeMap::new(),
+        }
+    }
+    /// Check whether `ruleset` is allowed to run on the current iteration.
+    pub fn should_run(&mut self, ruleset: &'static str) -> bool {
+        let entry = self.rulesets.entry(ruleset).or_insert_with(|| BackoffEntry {
+            match_limit: self.default_match_limit,
+            ban_length: self.default_ban_length,
+            banned_until: 0,
+            times_banned: 0,
+        });
+        self.iteration >= entry.banned_until
+    }
+    /// Record how many matches `ruleset` produced on the current iteration and apply exponential backoff if it exceeded its limit.
+    pub fn record_matches(&mut self, ruleset: &'static str, matches: usize) {
+        let entry = self.rulesets.entry(ruleset).or_insert_with(|| BackoffEntry {
+            match_limit: self.default_match_limit,
+            ban_length: self.default_ban_length,
+            banned_until: 0,
+            times_banned: 0,
+        });
+        let shift = u32::try_from(entry.times_banned.min(30)).unwrap();
+        let factor = 1usize << shift;
+        let threshold = entry.match_limit.saturating_mul(factor);
+        if matches > threshold {
+            let ban = entry.ban_length.saturating_mul(factor);
+            entry.banned_until = self.iteration.saturating_add(ban).saturating_add(1);
+            entry.times_banned += 1;
+        }
+    }
+    /// Advance to the next scheduler iteration. If all tracked rulesets are banned, fast-forward to the earliest unban iteration.
+    pub fn next_iteration(&mut self) {
+        self.iteration += 1;
+        if !self.rulesets.is_empty()
+            && self
+                .rulesets
+                .values()
+                .all(|e| self.iteration < e.banned_until)
+        {
+            if let Some(earliest) = self.rulesets.values().map(|e| e.banned_until).min() {
+                self.iteration = earliest;
+            }
+        }
+    }
+    #[must_use]
+    pub fn iteration(&self) -> usize {
+        self.iteration
+    }
 }

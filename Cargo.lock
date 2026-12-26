@@ -629,6 +629,7 @@ checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
 dependencies = [
  "ahash",
  "allocator-api2",
+ "serde",
 ]
 
 [[package]]
@@ -947,6 +948,7 @@ dependencies = [
  "proptest",
  "quote",
  "regex",
+ "serde",
  "syn 2.0.98",
  "tracing",
  "tracing-subscriber",
@@ -969,6 +971,7 @@ version = "0.1.0"
 dependencies = [
  "expect-test",
  "oatlog",
+ "serde_json",
 ]
 
 [[package]]
