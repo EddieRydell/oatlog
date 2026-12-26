@@ -28,6 +28,9 @@ pub fn compile_rustdoc(x: proc_macro::TokenStream) -> proc_macro::TokenStream {
 }
 
 fn init_logging() {
+    if std::env::var_os("OATLOG_LOG").is_none() {
+        return;
+    }
     use std::time::Instant;
     use tracing_subscriber::{filter::targets::Targets, fmt, layer::Layer as _};
 
