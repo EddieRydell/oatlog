@@ -147,11 +147,23 @@ mod ast {
         /// Declare an external `Copy + Eq + Ord + Hash + RelationElement` primitive sort.
         /// ```egglog
         /// (extern-sort Band "crate::optimize::native::Band")
+        /// (extern-sort TyId "TyId" :repr-u32)
         /// ```
         ExternSort {
             name: Str,
             type_path: Str,
+            repr_u32: bool,
         },
+        /// Declare a compile-time inline Rust constant for a primitive or extern sort.
+        /// ```egglog
+        /// (extern-const $Add u32 "code(Name::Add)")
+        /// ```
+        ExternConst { name: Str, ty: Str, expr: Str },
+        /// Declare a user context type passed as `ctx: &mut Ctx` into theory methods and `#[prim_func]`s.
+        /// ```egglog
+        /// (extern-context "SearchInterner")
+        /// ```
+        ExternContext { type_path: Str },
         /// Declare a datatype.
         /// ```egglog
         /// (datatype Math
@@ -315,6 +327,14 @@ mod ast {
         /// (run 5)
         /// ```
         RunSchedule(Spanned<Schedule>),
+        /// Define a compiled named schedule callable as `theory.run_<name>() -> bool`.
+        /// ```egglog
+        /// (schedule settle (saturate (seq (saturate types) (saturate ranges))))
+        /// ```
+        NamedSchedule {
+            name: Str,
+            schedule: Spanned<Schedule>,
+        },
         /// Unsupported.
         PrintOverallStatistics,
         /// Unsupported.
@@ -389,6 +409,11 @@ mod ast {
         /// (Add a b)
         /// ```
         Expr(Spanned<Expr>),
+        /// Compile-time disjunctive premise sugar: expands into the Cartesian product of rules.
+        /// ```egglog
+        /// (any-of ((= t (Add a $zero))) ((= t (Add $zero a))))
+        /// ```
+        AnyOf(Vec<Vec<Spanned<Fact>>>),
     }
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub(crate) struct Rule {
@@ -571,9 +596,28 @@ mod parse {
                     }
                 )
             }),
-            "extern-sort" => usage!("(extern-sort <name> \"<rust::path::Type>\")", {
-                pattern!(args, [(Atom name), (String type_path)]);
-                Statement::ExternSort { name, type_path }
+            "extern-sort" => usage!(
+                "(extern-sort <name> \"<rust::path::Type>\" <:repr-u32>?)",
+                {
+                    pattern!(args, [(Atom name), (String type_path), (options @ ..)]);
+                    let mut repr_u32 = false;
+                    options!(options,
+                        (":repr-u32", []) => { repr_u32 = true; }
+                    );
+                    Statement::ExternSort {
+                        name,
+                        type_path,
+                        repr_u32,
+                    }
+                }
+            ),
+            "extern-const" => usage!("(extern-const <name> <type> \"<rust_const_expr>\")", {
+                pattern!(args, [(Atom name), (Atom ty), (String expr)]);
+                Statement::ExternConst { name, ty, expr }
+            }),
+            "extern-context" => usage!("(extern-context \"<rust::path::Ctx>\")", {
+                pattern!(args, [(String type_path)]);
+                Statement::ExternContext { type_path }
             }),
             "datatype" => usage!("(datatype name <variant>*)", {
                 pattern!(args, [(Atom name), (variants @ .. parse_variant)]);
@@ -707,6 +751,18 @@ mod parse {
             "run-schedule" => usage!("(run-schedule <schedule>*)", {
                 let schedules: Vec<_> = args.mapf(parse_schedule)?;
                 Statement::RunSchedule(spanned!(Schedule::Sequence(schedules)))
+            }),
+            "schedule" => usage!("(schedule <name> <schedule>+)", {
+                pattern!(args, [(Atom name), (schedules @ ..parse_schedule)]);
+                if schedules.is_empty() {
+                    return err!("schedule requires at least one sub-schedule");
+                }
+                let schedule = if schedules.len() == 1 {
+                    schedules.into_iter().next().unwrap()
+                } else {
+                    spanned!(Schedule::Sequence(schedules))
+                };
+                Statement::NamedSchedule { name, schedule }
             }),
             "simplify" => usage!("(simplify <schedule> <expr>)", {
                 pattern!(args, [(schedule parse_schedule), (expr parse_expr)]);
@@ -886,6 +942,20 @@ mod parse {
                     Fact::Expr(e)
                 })
             }
+            "any-of" => {
+                usage!("(any-of (<fact>*)+)", {
+                    if args.is_empty() {
+                        return err!("any-of requires at least one branch");
+                    }
+                    let branches = args.mapf(|branch| {
+                        let Sexp::List(list) = *branch else {
+                            return err_!(branch.span, "expected list of facts in any-of branch");
+                        };
+                        list.mapf(parse_fact)
+                    })?;
+                    Fact::AnyOf(branches)
+                })
+            }
             _ => {
                 usage!("(<expr>)", { Fact::Expr(parse_expr(x)?) })
             }
@@ -893,12 +963,12 @@ mod parse {
     }
     fn parse_variant(x: SexpSpan) -> MResult<Spanned<Variant>> {
         register_span!(x.span);
-        usage!("(<name> <args>* <:cost <cost> | :unextractable>?)", {
+        usage!("(<name> <args>* <:cost <cost>>? <:unextractable>?)", {
             let (name, tail) = x.call("variant")?;
             pattern!(tail,
-                [(types @ ..  parse_atom), (Atom ":cost"), (Uint cost)] => { Variant { name, types, cost: Some(*cost) } }
-                [(types @ ..  parse_atom), (Atom ":unextractable")] => { Variant { name, types, cost: None } }
-                [(types @ ..  parse_atom)] => { Variant { name, types, cost: Some(1) } }
+                [(types @ .. parse_atom), (Atom ":cost"), (Uint cost)] => { Variant { name, types, cost: Some(*cost) } }
+                [(types @ .. parse_atom), (Atom ":unextractable")] => { Variant { name, types, cost: None } }
+                [(types @ .. parse_atom)] => { Variant { name, types, cost: Some(1) } }
             )
         })
     }
@@ -1078,8 +1148,22 @@ mod roundtrip {
             match self {
                 Statement::SetOption { name, value } => write!(f, "(set-option {name} {value})"),
                 Statement::Sort { name, primitive: _ } => write!(f, "(sort {name})"),
-                Statement::ExternSort { name, type_path } => {
-                    write!(f, "(extern-sort {name} \"{type_path}\")")
+                Statement::ExternSort {
+                    name,
+                    type_path,
+                    repr_u32,
+                } => {
+                    if *repr_u32 {
+                        write!(f, "(extern-sort {name} \"{type_path}\" :repr-u32)")
+                    } else {
+                        write!(f, "(extern-sort {name} \"{type_path}\")")
+                    }
+                }
+                Statement::ExternConst { name, ty, expr } => {
+                    write!(f, "(extern-const {name} {ty} \"{expr}\")")
+                }
+                Statement::ExternContext { type_path } => {
+                    write!(f, "(extern-context \"{type_path}\")")
                 }
                 Statement::Datatype { name, variants } => {
                     let variants = comma(variants);
@@ -1156,6 +1240,9 @@ mod roundtrip {
                 }
                 Statement::Action(x) => x.fmt(f),
                 Statement::RunSchedule(x) => x.fmt(f),
+                Statement::NamedSchedule { name, schedule } => {
+                    write!(f, "(schedule {name} {schedule})")
+                }
                 Statement::PrintOverallStatistics => write!(f, "(print-stats)"),
                 Statement::Simplify { expr, schedule } => write!(f, "(simplify {schedule} {expr})"),
 
@@ -1199,6 +1286,10 @@ mod roundtrip {
             match self {
                 Fact::Eq(e1, e2) => write!(f, "(= {e1} {e2})"),
                 Fact::Expr(e) => e.fmt(f),
+                Fact::AnyOf(branches) => {
+                    let bs = branches.iter().map(|b| format!("({})", comma(b))).join(" ");
+                    write!(f, "(any-of {bs})")
+                }
             }
         }
     }
@@ -1352,7 +1443,14 @@ mod shrink {
                 | Statement::ExternSort {
                     name: _,
                     type_path: _,
-                } => none,
+                    repr_u32: _,
+                }
+                | Statement::ExternConst {
+                    name: _,
+                    ty: _,
+                    expr: _,
+                }
+                | Statement::ExternContext { type_path: _ } => none,
                 Statement::Datatype { name, variants } => {
                     let name = *name;
                     Box::new(
@@ -1416,6 +1514,7 @@ mod shrink {
                 Statement::RunSchedule(schedule) => {
                     Box::new(schedule.shrink().map(Statement::RunSchedule))
                 }
+                Statement::NamedSchedule { .. } => none,
                 Statement::PrintOverallStatistics => none,
                 Statement::Simplify {
                     expr: _,
@@ -1468,6 +1567,7 @@ mod shrink {
                     }),
                 ),
                 Fact::Expr(e) => Box::new(e.clone().shrink().map(Fact::Expr)),
+                Fact::AnyOf(_) => Box::new(std::iter::empty()),
             }
         }
     }

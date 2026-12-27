@@ -3,6 +3,7 @@
 
 use crate::{
     Configuration,
+    frontend::primitive::{PrimCtxKind, PrimReturnKind},
     ids::{ColumnId, GlobalId, ImplicitRuleId, RelationId, TypeId, VariableId},
     lir,
     typed_vec::{TVec, tvec},
@@ -40,6 +41,9 @@ pub(crate) struct Theory {
         reason = "This may be useful to codegen global accessor functions for user API"
     )]
     pub(crate) global_to_relation: TVec<GlobalId, RelationId>,
+    pub(crate) named_globals: Vec<(&'static str, GlobalId)>,
+    pub(crate) named_schedules: Vec<(&'static str, lir::Schedule)>,
+    pub(crate) context_ty: Option<&'static str>,
     #[allow(unused, reason = "not used at runtime")]
     pub(crate) interner: crate::runtime::StringIntern,
     pub(crate) initial: Vec<lir::Initial>,
@@ -58,10 +62,17 @@ impl Type {
             kind: TypeKind::Symbolic,
         }
     }
-    pub(crate) fn new_primitive(name: &'static str, type_path: &'static str) -> Self {
+    pub(crate) fn new_primitive(
+        name: &'static str,
+        type_path: &'static str,
+        repr_u32: bool,
+    ) -> Self {
         Self {
             name,
-            kind: TypeKind::Primitive { type_path },
+            kind: TypeKind::Primitive {
+                type_path,
+                repr_u32,
+            },
         }
     }
 }
@@ -72,7 +83,10 @@ pub(crate) enum TypeKind {
     /// Always a wrapper around a u32.
     Symbolic,
     /// Some rust type that implements the `RelationElement` trait.
-    Primitive { type_path: &'static str },
+    Primitive {
+        type_path: &'static str,
+        repr_u32: bool,
+    },
 }
 
 /// Lattice and Unification implicit functionality
@@ -313,6 +327,8 @@ impl Relation {
         syn: syn::ItemFn,
         ident: &'static str,
         takes_uf: bool,
+        ctx_kind: PrimCtxKind,
+        return_kind: PrimReturnKind,
     ) -> Self {
         Self {
             name,
@@ -324,7 +340,20 @@ impl Relation {
                 syn: syn.to_token_stream(),
                 ident,
                 takes_uf,
+                ctx_kind,
+                return_kind,
             },
+            invariant_permutations: InvariantPermutationSubgroup::new_identity(),
+            columns,
+            extract_cost: None,
+        }
+    }
+    pub(crate) fn extern_const(name: &'static str, ty: TypeId, expr: &'static str) -> Self {
+        let columns = tvec![ty];
+        Self {
+            name,
+            kind: RelationTy::ExternConst { expr },
+            implicit_rules: tvec![ImplicitRule::new_panic(ColumnId(0), 1)],
             invariant_permutations: InvariantPermutationSubgroup::new_identity(),
             columns,
             extract_cost: None,
@@ -362,7 +391,9 @@ impl Relation {
                 true
             }
             RelationTy::Alias { .. } | RelationTy::Forall { .. } => unreachable!(),
-            RelationTy::Global { .. } | RelationTy::Primitive { .. } => {
+            RelationTy::Global { .. }
+            | RelationTy::ExternConst { .. }
+            | RelationTy::Primitive { .. } => {
                 // for collections, inserts would be through entry.
                 false
             }
@@ -375,16 +406,15 @@ impl Relation {
                 ImplicitRuleAction::Lattice { .. } => true,
             }),
             RelationTy::Alias { .. } | RelationTy::Forall { .. } => unreachable!(),
-            RelationTy::Global { .. } | RelationTy::Primitive { .. } => false,
+            RelationTy::Global { .. }
+            | RelationTy::ExternConst { .. }
+            | RelationTy::Primitive { .. } => false,
         }
     }
     pub(crate) fn has_new(&self) -> bool {
         match self.kind {
             RelationTy::Alias { .. } => unreachable!("new of alias?"),
-            RelationTy::Primitive { .. } => {
-                // primitive has no new.
-                false
-            }
+            RelationTy::Primitive { .. } | RelationTy::ExternConst { .. } => false,
             RelationTy::Table | RelationTy::Global { .. } | RelationTy::Forall { .. } => true,
         }
     }
@@ -407,6 +437,8 @@ pub(crate) enum RelationTy {
     /// Special because it always succeeds and has zero cost.
     /// Supports lookup/iteration
     Global { id: GlobalId },
+    /// Compile-time inline Rust constant (`extern-const`).
+    ExternConst { expr: &'static str },
     Primitive {
         /// Rust function as tokens.
         syn: proc_macro2::TokenStream,
@@ -414,6 +446,8 @@ pub(crate) enum RelationTy {
         ident: &'static str,
         /// Whether this primitive requires `&mut Unification` as its first argument.
         takes_uf: bool,
+        ctx_kind: PrimCtxKind,
+        return_kind: PrimReturnKind,
     },
     /// Conceptually a database view for everything with this type.
     /// Supports iteration (lookup desugars to no-op, since mentioning the key implies that it exists)
@@ -997,7 +1031,10 @@ impl SymbolicRule {
                         atom.entry = None;
                     }
                 }
-                if let RelationTy::Primitive { .. } = relations[atom.relation].kind {
+                if matches!(
+                    relations[atom.relation].kind,
+                    RelationTy::Primitive { .. } | RelationTy::ExternConst { .. }
+                ) {
                     atom.entry = Some(ImplicitRuleId(0));
                 }
                 atom
@@ -1038,12 +1075,34 @@ impl SymbolicRule {
         {
             to_merge[v].0 = Premise;
         }
+        // Output variables of non-table actions (Global, ExternConst, Primitive output) represent
+        // fixed computed values that cannot be replaced by another variable via `Insert`;
+        // keep them distinct so `self.unify` emits an explicit runtime `uf.union(a, b)`.
+        let mut fixed_action_vars: BTreeSet<VariableId> = BTreeSet::new();
+        for atom in self.action_atoms() {
+            let rel = &relations[atom.relation];
+            match &rel.kind {
+                RelationTy::Global { .. } | RelationTy::ExternConst { .. } => {
+                    fixed_action_vars.insert(atom.columns[ColumnId(0)]);
+                }
+                RelationTy::Primitive { return_kind, .. }
+                    if !matches!(return_kind, PrimReturnKind::BoolPred)
+                        && atom.columns.len() > 0 =>
+                {
+                    fixed_action_vars.insert(atom.columns[ColumnId(atom.columns.len() - 1)]);
+                }
+                _ => {}
+            }
+        }
 
         // Action variables can be substituted away to avoid unifications.
         //
         // implements
         // union(action_unify, x, y), !premise_var(y) => union(premise_unify, x, y)
         for (a, b) in self.unify.iter_edges_fully_connected() {
+            if fixed_action_vars.contains(&a) || fixed_action_vars.contains(&b) {
+                continue;
+            }
             match (to_merge[a].0, to_merge[b].0) {
                 (Premise, Premise) => {
                     // NOTE: we are missing optimizations that make all action atoms use the same premise
@@ -1150,18 +1209,37 @@ impl SymbolicRule {
                     // P(r, x) => replace(P(r, x), P(r, find(premise_unify, x)))
                     // A(r, x) => replace(A(r, x), A(r, find(action_unify, x)))
 
+                    let fixed_out_col: Option<ColumnId> = match &relations[relation].kind {
+                        RelationTy::Global { .. } | RelationTy::ExternConst { .. } => {
+                            Some(ColumnId(0))
+                        }
+                        RelationTy::Primitive { return_kind, .. }
+                            if !matches!(return_kind, PrimReturnKind::BoolPred)
+                                && relations[relation].columns.len() > 0 =>
+                        {
+                            Some(ColumnId(relations[relation].columns.len() - 1))
+                        }
+                        _ => None,
+                    };
                     let mut ret = BTreeMap::new();
                     for (cols, meta) in inner {
-                        let cols = cols.map(|&v| {
-                            let new_v = find_at(v, meta.0, &to_merge, &self.unify);
+                        let cols: TVec<ColumnId, VariableId> = cols
+                            .iter_enumerate()
+                            .map(|(col_idx, &v)| {
+                                let new_v = if meta.0 == Action && fixed_out_col == Some(col_idx) {
+                                    to_merge.find(v)
+                                } else {
+                                    find_at(v, meta.0, &to_merge, &self.unify)
+                                };
 
-                            if v != new_v {
-                                tracing::trace!("canonicalizing {:?}({:?}) to {:?}({:?}) in context {:?}", v, to_merge[v].0, new_v, to_merge[new_v].0, meta.0);
-                                progress = true;
-                            }
+                                if v != new_v {
+                                    tracing::trace!("canonicalizing {:?}({:?}) to {:?}({:?}) in context {:?}", v, to_merge[v].0, new_v, to_merge[new_v].0, meta.0);
+                                    progress = true;
+                                }
 
-                            new_v
-                        });
+                                new_v
+                            })
+                            .collect();
                         let new_cols = relations[relation].invariant_permutations.canonical_permutation(&cols);
 
                         if new_cols != cols {
@@ -1784,6 +1862,9 @@ mod debug_print {
                     relations,
                     global_types,
                     global_to_relation,
+                    named_globals: _,
+                    named_schedules: _,
+                    context_ty: _,
                     interner,
                     initial,
                 },
@@ -1904,10 +1985,13 @@ mod debug_print {
                 RelationTy::Table => "Table".to_string(),
                 RelationTy::Alias {} => "Alias".to_string(),
                 RelationTy::Global { id } => format!("Global({id})"),
+                RelationTy::ExternConst { expr } => format!("ExternConst({expr})"),
                 RelationTy::Primitive {
                     syn: _,
                     ident,
                     takes_uf: _,
+                    ctx_kind: _,
+                    return_kind: _,
                 } => format!("Primitive({ident})"),
                 RelationTy::Forall { ty } => format!("Forall({ty})"),
             };
@@ -2012,7 +2096,7 @@ mod debug_print {
         fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
             match self {
                 TypeKind::Symbolic => f.write_str("[symbolic]"),
-                TypeKind::Primitive { type_path } => f.write_str(type_path),
+                TypeKind::Primitive { type_path, .. } => f.write_str(type_path),
             }
         }
     }

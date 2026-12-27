@@ -319,7 +319,9 @@ mod test {
                 let mut enodes = Vec::new();
                 t.serialize(&mut enodes);
                 assert!(
-                    !enodes.iter().any(|(node, _)| matches!(node, Enode::Add(..))),
+                    !enodes
+                        .iter()
+                        .any(|(node, _)| matches!(node, Enode::Add(..))),
                     "subsumed Add enodes leaked into serialize: {enodes:?}"
                 );
 
@@ -332,7 +334,9 @@ mod test {
                 enodes.clear();
                 t.serialize(&mut enodes);
                 assert!(
-                    !enodes.iter().any(|(node, _)| matches!(node, Enode::Add(..))),
+                    !enodes
+                        .iter()
+                        .any(|(node, _)| matches!(node, Enode::Add(..))),
                     "re-inserted subsumed Add resurrected: {enodes:?}"
                 );
 
@@ -351,6 +355,63 @@ mod test {
                 t.canonicalize();
                 t.insert_tag((x, 20));
                 t.canonicalize();
+            }
+
+            #[test]
+            fn test_reset_sync_get_and_multi_gap_iter_since() {
+                let mut t = Theory::new();
+                for _pass in 0..3 {
+                    let x = t.make();
+                    let z = t.make();
+                    let sum = t.make();
+                    t.insert_var((7, x));
+                    t.insert_num((0, z));
+                    t.insert_add((x, z, sum));
+                    // Pre-seed bounds on x and z before syncing analysis
+                    t.insert_bounds((x, Bounds { lo: -5, hi: 5 }));
+                    t.insert_bounds((z, Bounds { lo: 0, hi: 0 }));
+                    t.canonicalize();
+
+                    // Verify flat-Vec unary FD `.get()`
+                    assert_eq!(t.bounds_.get((x,)), Some(Bounds { lo: -5, hi: 5 }));
+                    assert_eq!(t.bounds_.get((z,)), Some(Bounds { lo: 0, hi: 0 }));
+
+                    // Advance analysis past tick 1 so it does not re-visit seeded Num(0),
+                    // then insert a brand-new Num(3) on tick 2 and Num(4) on tick 3.
+                    t.sync_analysis();
+                    let c3 = t.make();
+                    t.insert_num((3, c3));
+                    t.canonicalize();
+                    let c4 = t.make();
+                    t.insert_num((4, c4));
+                    t.canonicalize();
+
+                    // analysis now has a multi-tick gap (since = 1, latest = 3) -> exercises by_ts
+                    assert!(t.step_analysis());
+                    assert_eq!(t.bounds_.get((c3,)), Some(Bounds { lo: 3, hi: 3 }));
+                    assert_eq!(t.bounds_.get((c4,)), Some(Bounds { lo: 4, hi: 4 }));
+
+                    // simplify has since = 0, latest = 4 -> exercises by_ts across all ticks
+                    assert!(t.step_simplify());
+                    assert_eq!(t.find(sum), t.find(x));
+
+                    // Stats populated when feature "stats" is enabled
+                    assert!(t.stats().canonicalize_calls > 0);
+                    assert!(
+                        t.stats()
+                            .ruleset_steps
+                            .get("analysis")
+                            .copied()
+                            .unwrap_or(0)
+                            >= 1
+                    );
+
+                    // Reset preserves buffers and clears all state cleanly
+                    t.reset();
+                    assert_eq!(t.uf.expr_.len(), 0);
+                    assert_eq!(t.bounds_.get((x,)), None);
+                    assert_eq!(t.stats().canonicalize_calls, 0);
+                }
             }
         }
 
@@ -568,10 +629,7 @@ mod test {
                 let tree = t.extract(prod).expect("extractable");
                 assert_eq!(
                     tree,
-                    ExtractExpr::Add(
-                        Box::new(ExtractExpr::Num(5)),
-                        Box::new(ExtractExpr::Num(5))
-                    )
+                    ExtractExpr::Add(Box::new(ExtractExpr::Num(5)), Box::new(ExtractExpr::Num(5)))
                 );
 
                 // Custom CostFunction prefers Mul over Add
@@ -580,17 +638,18 @@ mod test {
                     .expect("custom extract");
                 assert_eq!(
                     mul_tree,
-                    ExtractExpr::Mul(
-                        Box::new(ExtractExpr::Num(5)),
-                        Box::new(ExtractExpr::Num(2))
-                    )
+                    ExtractExpr::Mul(Box::new(ExtractExpr::Num(5)), Box::new(ExtractExpr::Num(2)))
                 );
 
                 // DAG extraction deduplicates shared subexpressions:
                 // big = Add(tmp, tmp) = Add(Add(5, 5), Add(5, 5)) -> only 3 unique DAG nodes:
                 // Num(5), Add(0, 0), Add(1, 1)
                 let dag = t.extract_dag(big).expect("dag extract");
-                assert_eq!(dag.nodes.len(), 3, "expected 3 shared DAG nodes, got {dag:?}");
+                assert_eq!(
+                    dag.nodes.len(),
+                    3,
+                    "expected 3 shared DAG nodes, got {dag:?}"
+                );
                 assert_eq!(dag.roots.len(), 1);
 
                 // Multi-root DAG extraction shares subgraphs across roots
@@ -938,6 +997,308 @@ mod test {
                 let live_id = restored.get_live(e1).expect("live set after serde");
                 let elems: Vec<i64> = restored.get_int_set(live_id).iter().copied().collect();
                 assert_eq!(elems, vec![1, 2, 3]);
+            }
+        }
+
+        mod unary_rel_clear_and_u32 {
+            use oatlog::runtime::{EclassProvider, RelationElement, ReprU32};
+
+            #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+            #[cfg_attr(
+                feature = "serde",
+                derive(oatlog::runtime::serde::Serialize, oatlog::runtime::serde::Deserialize),
+                serde(crate = "oatlog::runtime::serde")
+            )]
+            pub struct OpCode(pub u32);
+
+            impl RelationElement for OpCode {
+                const MIN_ID: Self = Self(0);
+                const MAX_ID: Self = Self(u32::MAX);
+            }
+            impl ReprU32 for OpCode {
+                fn into_u32(self) -> u32 {
+                    self.0
+                }
+            }
+
+            oatlog::compile_egraph_strict!(
+                (
+                    (extern-sort OpCode "OpCode" :repr-u32)
+                    (datatype Node
+                        (Leaf u32)
+                        (Bin OpCode Node Node)
+                    )
+                    (relation Mark (Node))
+                    (relation Pair (Node Node u32))
+                    (ruleset prop)
+                    (rule ((= n (Bin op a b)) (Mark a) (Mark b))
+                          ((Mark n) (Pair a b (to-u32 1)))
+                          :ruleset prop)
+                )
+            );
+
+            #[test]
+            fn test_unary_rel_retain_clear_and_repr_u32() {
+                let mut t = Theory::new();
+                let a = t.make();
+                let b = t.make();
+                let c = t.make();
+                t.insert_leaf((1u32, a));
+                t.insert_leaf((2u32, b));
+                t.insert_bin((OpCode(10), a, b, c));
+                t.insert_mark((a,));
+                t.insert_mark((b,));
+                t.canonicalize();
+
+                assert!(t.mark_.contains((a,)));
+                assert!(!t.mark_.contains((c,)));
+                assert!(t.step_prop());
+                assert!(t.mark_.contains((c,)));
+                assert!(t.pair_.contains((a, b, 1u32)));
+
+                t.pair_.retain_rows(|(x, _, _)| x != a);
+                assert!(!t.pair_.contains((a, b, 1u32)));
+
+                t.mark_.clear_rows();
+                assert!(!t.mark_.contains((a,)));
+                assert!(!t.mark_.contains((c,)));
+            }
+        }
+
+        mod phase3_features {
+            use oatlog::runtime::{EclassProvider, RelationElement, ReprU32, extract_bellman_ford};
+
+            #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+            #[cfg_attr(
+                feature = "serde",
+                derive(oatlog::runtime::serde::Serialize, oatlog::runtime::serde::Deserialize),
+                serde(crate = "oatlog::runtime::serde")
+            )]
+            pub struct Tag(pub u32);
+            impl RelationElement for Tag {
+                const MIN_ID: Self = Self(0);
+                const MAX_ID: Self = Self(u32::MAX);
+            }
+            impl ReprU32 for Tag {
+                fn into_u32(self) -> u32 {
+                    self.0
+                }
+            }
+
+            pub const TAG_ADD: Tag = Tag(1);
+            pub const TAG_MUL: Tag = Tag(2);
+
+            #[derive(Default)]
+            pub struct MyCtx {
+                pub evals: Vec<i64>,
+            }
+            impl MyCtx {
+                fn intern(&mut self, v: i64) -> u32 {
+                    if let Some(i) = self.evals.iter().position(|&x| x == v) {
+                        return i as u32;
+                    }
+                    let id = self.evals.len() as u32;
+                    self.evals.push(v);
+                    id
+                }
+                fn get(&self, id: u32) -> i64 {
+                    self.evals[id as usize]
+                }
+            }
+
+            oatlog::compile_egraph_strict!(
+                (
+                    (extern-context "MyCtx")
+                    (extern-sort Tag "Tag" :repr-u32)
+                    (extern-const $Add Tag "TAG_ADD")
+                    (extern-const $Mul Tag "TAG_MUL")
+                    (datatype Expr
+                        (Val u32)
+                        (Bin Tag Expr Expr)
+                        (Aux Expr :unextractable)
+                    )
+                )
+                {
+                    #[prim_func(name = "eval-bin")]
+                    fn eval_bin(ctx: &mut MyCtx, op: Tag, a: u32, b: u32) -> Option<u32> {
+                        let va = ctx.get(a);
+                        let vb = ctx.get(b);
+                        let res = match op {
+                            TAG_ADD => va.checked_add(vb)?,
+                            TAG_MUL => va.checked_mul(vb)?,
+                            _ => return None,
+                        };
+                        Some(ctx.intern(res))
+                    }
+
+                    #[prim_func(name = "is-zero-val")]
+                    fn is_zero_val(ctx: &MyCtx, id: u32) -> bool {
+                        ctx.get(id) == 0
+                    }
+
+                    #[prim_func(name = "zero-id")]
+                    fn zero_id(ctx: &mut MyCtx) -> u32 {
+                        ctx.intern(0)
+                    }
+                }
+                (
+                    (let $zero (Val (zero-id)))
+                    (function helper (Expr) Expr :no-merge)
+                    (ruleset fold)
+
+                    // Exercises match dispatch on $Add vs $Mul + Option/bool/ctx prim_funcs
+                    (rule ((= e (Bin $Add a (Val v))) (is-zero-val v))
+                          ((union e a) (subsume (Bin $Add a (Val v))))
+                          :ruleset fold)
+                    (rule ((= e (Bin $Mul a (Val v))) (is-zero-val v))
+                          ((union e $zero) (subsume (Bin $Mul a (Val v))))
+                          :ruleset fold)
+                    (rule ((= e (Bin op (Val a) (Val b))) (= r (eval-bin op a b)))
+                          ((union e (Val r)) (subsume (Bin op (Val a) (Val b))))
+                          :ruleset fold)
+                )
+            );
+
+            #[test]
+            fn test_phase3_const_context_typed_enode_and_extract() {
+                let mut ctx = MyCtx::default();
+                let mut t = Theory::new(&mut ctx);
+
+                let z = t.global_zero();
+                let id2 = ctx.intern(2);
+                let id3 = ctx.intern(3);
+                let c2 = t.make();
+                let c3 = t.make();
+                let add = t.make();
+                let mul0 = t.make();
+                let aux = t.make();
+                t.insert_val((id2, c2));
+                t.insert_val((id3, c3));
+                t.insert_bin((TAG_ADD, c2, c3, add));
+                t.insert_bin((TAG_MUL, add, z, mul0));
+                t.insert_aux((c2, aux));
+                t.insert_helper((c2, c3));
+                t.canonicalize(&mut ctx);
+
+                while t.step_fold(&mut ctx) {}
+
+                assert_eq!(t.find(mul0), t.find(z));
+
+                // Typed ExprEnode must exclude :unextractable Aux and (function helper)
+                let mut enodes: Vec<(ExprEnode, Expr)> = Vec::new();
+                t.for_each_expr_enode(|ec, node| {
+                    // Exhaustive match over ONLY Val and Bin (Aux and Helper must not exist)
+                    match node {
+                        ExprEnode::Val(_) | ExprEnode::Bin(_, _, _) => {}
+                    }
+                    enodes.push((node, ec));
+                });
+                assert_eq!(enodes.len(), t.expr_enode_count());
+
+                let best =
+                    extract_bellman_ford(
+                        t.uf.expr_.len(),
+                        &enodes,
+                        |_ec, node, costs| match node {
+                            ExprEnode::Val(_) => Some(1u64),
+                            ExprEnode::Bin(_, a, b) => {
+                                Some(10u64 + costs[a.0 as usize]? + costs[b.0 as usize]?)
+                            }
+                        },
+                    );
+                let add_root = t.find(add);
+                let Some((cost, ExprEnode::Val(res_id))) = best[add_root.0 as usize] else {
+                    panic!("expected folded Val(5)");
+                };
+                assert_eq!(cost, 1);
+                assert_eq!(ctx.get(res_id), 5);
+
+                // Reset with context
+                t.reset(&mut ctx);
+                assert_eq!(t.expr_enode_count(), 1); // just global $zero
+            }
+        }
+
+        mod phase4_features {
+            use oatlog::runtime::EclassProvider;
+
+            oatlog::compile_egraph_strict!(
+                (
+                    (datatype*
+                        (Expr
+                            (Num i64)
+                            (Add Expr Expr)
+                            (Sum ExprVec)
+                        )
+                        (sort ExprVec (Vec Expr))
+                    )
+                    (let $zero (Num 0))
+
+                    (ruleset simplify)
+                    (ruleset vec_rules)
+
+                    // Symmetric premise sugar via `any-of`
+                    (rule ((any-of ((= e (Add a $zero))) ((= e (Add $zero a)))))
+                          ((union e a))
+                          :ruleset simplify)
+
+                    // Vec primitives in rules: singleton Sum([x]) -> x
+                    (rule ((= e (Sum xs)) (= 1 (vec-length xs)) (= x (vec-get xs 0)))
+                          ((union e x))
+                          :ruleset vec_rules)
+
+                    // Compiled named schedule
+                    (schedule settle (saturate (seq (saturate simplify) (saturate vec_rules))))
+                )
+            );
+
+            #[test]
+            fn test_phase4_vec_congruence_schedule_and_any_of() {
+                let mut t = Theory::new();
+                let z = t.global_zero();
+                let n5 = t.make();
+                let add_l = t.make();
+                let add_r = t.make();
+                t.insert_num((5, n5));
+                t.insert_add((z, n5, add_l));
+                t.insert_add((n5, z, add_r));
+                t.canonicalize();
+
+                // Intern two vectors whose elements are not yet equal: [add_l, n5] and [add_r, n5]
+                let v1 = t.intern_expr_vec([add_l, n5]);
+                let v2 = t.intern_expr_vec([add_r, n5]);
+                assert_ne!(v1, v2);
+                let s1 = t.make();
+                let s2 = t.make();
+                t.insert_sum((v1, s1));
+                t.insert_sum((v2, s2));
+
+                // Singleton vector [add_l] should collapse via vec-length/vec-get rule
+                let v_single = t.intern_expr_vec([add_l]);
+                let s_single = t.make();
+                t.insert_sum((v_single, s_single));
+                t.canonicalize();
+
+                assert!(t.run_settle());
+                assert!(!t.run_settle());
+
+                // Both `any-of` branches fired
+                assert_eq!(t.find(add_l), t.find(n5));
+                assert_eq!(t.find(add_r), t.find(n5));
+                // Vec congruence merged v1 and v2, and therefore Sum(v1) and Sum(v2)
+                assert_eq!(t.find(v1), t.find(v2));
+                assert_eq!(t.find(s1), t.find(s2));
+                // Stored elements inside VecArena are canonicalized in place
+                let canon_n5 = t.find(n5);
+                let v1_root = t.find(v1);
+                assert_eq!(t.get_expr_vec(v1_root), &[canon_n5, canon_n5]);
+                // Singleton Sum([add_l]) simplified to n5
+                assert_eq!(t.find(s_single), canon_n5);
+
+                // Reset clears VecArena cleanly
+                t.reset();
+                let v_after = t.intern_expr_vec([]);
+                assert_eq!(t.get_expr_vec(v_after), &[]);
             }
         }
     }

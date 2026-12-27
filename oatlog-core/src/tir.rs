@@ -850,7 +850,7 @@ mod construction {
                     hir::RelationTy::Alias {} => {
                         unreachable!();
                     }
-                    hir::RelationTy::Global { id: _ } => {
+                    hir::RelationTy::Global { id: _ } | hir::RelationTy::ExternConst { .. } => {
                         score = score.max(Global);
                     }
                     hir::RelationTy::Primitive { .. } => {
@@ -1251,6 +1251,7 @@ mod lowering {
                         }
                         hir::RelationTy::Table
                         | hir::RelationTy::Global { .. }
+                        | hir::RelationTy::ExternConst { .. }
                         | hir::RelationTy::Primitive { .. } => {}
                     }
 
@@ -1407,7 +1408,10 @@ mod lowering {
                                     // TODO erik for loke: What is the actual motivation for making
                                     // sure we call this a semi-join?
                                     if all_columns_already_bound {
-                                        lir::PremiseKind::SemiJoin { index }
+                                        lir::PremiseKind::SemiJoin {
+                                            index,
+                                            inclusion: lir_inclusion,
+                                        }
                                     } else {
                                         lir::PremiseKind::Join {
                                             index,
@@ -1416,13 +1420,23 @@ mod lowering {
                                     },
                                 }
                             }
-                            hir::RelationTy::Global { .. } => {
+                            hir::RelationTy::Global { .. }
+                            | hir::RelationTy::ExternConst { .. } => {
+                                let eff_incl = if matches!(
+                                    relations[atom.relation].kind,
+                                    hir::RelationTy::ExternConst { .. }
+                                ) {
+                                    lir::Inclusion::All
+                                } else {
+                                    lir_inclusion
+                                };
                                 if parent_bound_premise.contains(&atom.columns[ColumnId(0)]) {
                                     lir::Premise::Relation {
                                         relation: atom.relation,
                                         args: atom.columns.clone(),
                                         kind: lir::PremiseKind::SemiJoin {
                                             index: IndexId::bogus(),
+                                            inclusion: eff_incl,
                                         },
                                     }
                                 } else {
@@ -1431,7 +1445,7 @@ mod lowering {
                                         args: atom.columns.clone(),
                                         kind: lir::PremiseKind::Join {
                                             index: IndexId::bogus(),
-                                            inclusion: lir_inclusion,
+                                            inclusion: eff_incl,
                                         },
                                     }
                                 }
@@ -1443,17 +1457,20 @@ mod lowering {
                 premises
             }
             Semi(atom) => {
-                assert_ne!(
-                    hir::Inclusion::New,
-                    atom.incl,
-                    "semi-join on new not supported, (yet?)"
-                );
+                let lir_inclusion = match atom.incl {
+                    hir::Inclusion::New => {
+                        panic!("semi-join on new not supported, (yet?)")
+                    }
+                    hir::Inclusion::Old => lir::Inclusion::Old,
+                    hir::Inclusion::All => lir::Inclusion::All,
+                };
                 vec![match &relations[atom.relation].kind {
                     hir::RelationTy::Primitive { .. } => lir::Premise::Relation {
                         relation: atom.relation,
                         args: atom.columns.clone(),
                         kind: lir::PremiseKind::SemiJoin {
                             index: IndexId::bogus(),
+                            inclusion: lir::Inclusion::All,
                         },
                     },
                     hir::RelationTy::Forall { .. } => panic!("semi-join forall"),
@@ -1469,7 +1486,10 @@ mod lowering {
                         lir::Premise::Relation {
                             relation: atom.relation,
                             args,
-                            kind: lir::PremiseKind::SemiJoin { index },
+                            kind: lir::PremiseKind::SemiJoin {
+                                index,
+                                inclusion: lir_inclusion,
+                            },
                         }
                     }
                     hir::RelationTy::Global { .. } => lir::Premise::Relation {
@@ -1477,6 +1497,15 @@ mod lowering {
                         args: atom.columns.clone(),
                         kind: lir::PremiseKind::SemiJoin {
                             index: IndexId::bogus(),
+                            inclusion: lir_inclusion,
+                        },
+                    },
+                    hir::RelationTy::ExternConst { .. } => lir::Premise::Relation {
+                        relation: atom.relation,
+                        args: atom.columns.clone(),
+                        kind: lir::PremiseKind::SemiJoin {
+                            index: IndexId::bogus(),
+                            inclusion: lir::Inclusion::All,
                         },
                     },
                 }]
@@ -1496,7 +1525,8 @@ mod lowering {
             return None;
         }
 
-        // We can elide a `SemiJoin` just before its corresponding `Join` (or additional `SemiJoin`).
+        // We can elide a `SemiJoin` just before its corresponding `Join` (or additional `SemiJoin`)
+        // as long as the `SemiJoin` does not impose a stricter inclusion (`Old`) than the next step (`All`).
         match ((&*actions), (&*premises), (&*then)) {
             (
                 [],
@@ -1504,7 +1534,7 @@ mod lowering {
                     lir::Premise::Relation {
                         relation: r1,
                         args: a1,
-                        kind: lir::PremiseKind::SemiJoin { .. },
+                        kind: lir::PremiseKind::SemiJoin { inclusion: i1, .. },
                     },
                 ],
                 [
@@ -1514,14 +1544,17 @@ mod lowering {
                                 relation: r2,
                                 args: a2,
                                 kind:
-                                    lir::PremiseKind::Join { .. } | lir::PremiseKind::SemiJoin { .. },
+                                    lir::PremiseKind::Join { inclusion: i2, .. }
+                                    | lir::PremiseKind::SemiJoin { inclusion: i2, .. },
                             },
                         meta: _,
                         actions: _,
                         then: _,
                     },
                 ],
-            ) if r1 == r2 && a1 == a2 => return then.into_iter().next(),
+            ) if r1 == r2 && a1 == a2 && (*i1 == *i2 || *i1 == lir::Inclusion::All) => {
+                return then.into_iter().next();
+            }
             _ => {}
         }
 
@@ -1529,8 +1562,13 @@ mod lowering {
             let premise = premises.pop().unwrap();
             lir::RuleTrie {
                 premise,
-                meta: (!actions.is_empty() && !meta.is_empty())
-                    .then(|| &*meta.iter().map(|x| x.name.unwrap_or(x.src)).join("\n").leak()),
+                meta: (!actions.is_empty() && !meta.is_empty()).then(|| {
+                    &*meta
+                        .iter()
+                        .map(|x| x.name.unwrap_or(x.src))
+                        .join("\n")
+                        .leak()
+                }),
                 actions,
                 then,
             }

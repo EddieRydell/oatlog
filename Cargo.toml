@@ -15,6 +15,7 @@ members = [
     "oatlog-bench",
     "oatlog-core",
     "oatlog-macro",
+    "oatlog-runtime",
     "oatlog-test",
     "shrink_scratch",
 ]
@@ -24,6 +25,7 @@ resolver = "2"
 oatlog.path = "oatlog"
 oatlog-core.path = "oatlog-core"
 oatlog-macro.path = "oatlog-macro"
+oatlog-runtime.path = "oatlog-runtime"
 # oatlog-test.path = "oatlog-test"
 # oatlog-bench.path = "oatlog-bench"
 # comparative-test.path = "comparative-test"

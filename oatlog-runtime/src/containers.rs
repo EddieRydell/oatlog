@@ -1,6 +1,6 @@
 //! Hash-consed, canonicalizable arenas for `Vec`, `Set`, and `Map` container sorts.
 
-use crate::runtime::{EclassRepr, HashMap, UnionFind};
+use crate::{EclassRepr, HashMap, UnionFind};
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::Hash,
@@ -11,19 +11,13 @@ mod serde_btreemap_vec {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::collections::BTreeMap;
 
-    pub fn serialize<S, K, V>(
-        entries: &[BTreeMap<K, V>],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
+    pub fn serialize<S, K, V>(entries: &[BTreeMap<K, V>], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
         K: Serialize,
         V: Serialize,
     {
-        let seq: Vec<Vec<(&K, &V)>> = entries
-            .iter()
-            .map(|m| m.iter().collect())
-            .collect();
+        let seq: Vec<Vec<(&K, &V)>> = entries.iter().map(|m| m.iter().collect()).collect();
         seq.serialize(serializer)
     }
 
@@ -40,7 +34,7 @@ mod serde_btreemap_vec {
 
 #[cfg(feature = "serde")]
 mod serde_btreemap_hash {
-    use hashbrown_14::HashMap;
+    use crate::HashMap;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::{collections::BTreeMap, hash::Hash};
 
@@ -54,10 +48,8 @@ mod serde_btreemap_hash {
         V: Serialize,
         Id: Serialize,
     {
-        let entries: Vec<(Vec<(&K, &V)>, &Id)> = map
-            .iter()
-            .map(|(k, id)| (k.iter().collect(), id))
-            .collect();
+        let entries: Vec<(Vec<(&K, &V)>, &Id)> =
+            map.iter().map(|(k, id)| (k.iter().collect(), id)).collect();
         entries.serialize(serializer)
     }
 
@@ -90,7 +82,7 @@ mod serde_btreemap_hash {
 )]
 pub struct VecArena<Id, T> {
     entries: Vec<Vec<T>>,
-    #[cfg_attr(feature = "serde", serde(with = "crate::runtime::serde_map"))]
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_map"))]
     intern: HashMap<Vec<T>, Id>,
     last_uprooted: usize,
 }
@@ -99,7 +91,7 @@ impl<Id, T> Default for VecArena<Id, T> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
-            intern: HashMap::new(),
+            intern: HashMap::default(),
             last_uprooted: 0,
         }
     }
@@ -195,6 +187,13 @@ impl<Id: EclassRepr, T: Copy + Eq + Hash> VecArena<Id, T> {
     pub fn reset_uprooted(&mut self) {
         self.last_uprooted = 0;
     }
+
+    /// Clear all interned entries while preserving heap allocations.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.intern.clear();
+        self.last_uprooted = 0;
+    }
 }
 
 /// Interned arena for `(Set T)` sorts.
@@ -209,7 +208,7 @@ impl<Id: EclassRepr, T: Copy + Eq + Hash> VecArena<Id, T> {
 )]
 pub struct SetArena<Id, T> {
     entries: Vec<BTreeSet<T>>,
-    #[cfg_attr(feature = "serde", serde(with = "crate::runtime::serde_map"))]
+    #[cfg_attr(feature = "serde", serde(with = "crate::serde_map"))]
     intern: HashMap<BTreeSet<T>, Id>,
     last_uprooted: usize,
 }
@@ -218,7 +217,7 @@ impl<Id, T> Default for SetArena<Id, T> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
-            intern: HashMap::new(),
+            intern: HashMap::default(),
             last_uprooted: 0,
         }
     }
@@ -314,6 +313,13 @@ impl<Id: EclassRepr, T: Copy + Eq + Ord + Hash> SetArena<Id, T> {
     pub fn reset_uprooted(&mut self) {
         self.last_uprooted = 0;
     }
+
+    /// Clear all interned entries while preserving heap allocations.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.intern.clear();
+        self.last_uprooted = 0;
+    }
 }
 
 /// Interned arena for `(Map K V)` sorts.
@@ -338,7 +344,7 @@ impl<Id, K, V> Default for MapArena<Id, K, V> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
-            intern: HashMap::new(),
+            intern: HashMap::default(),
             last_uprooted: 0,
         }
     }
@@ -452,6 +458,13 @@ impl<Id: EclassRepr, K: Copy + Eq + Ord + Hash, V: Copy + Eq + Hash> MapArena<Id
 
     /// Reset tracked uprooted count after `Unification::reset_num_uprooted`.
     pub fn reset_uprooted(&mut self) {
+        self.last_uprooted = 0;
+    }
+
+    /// Clear all interned entries while preserving heap allocations.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.intern.clear();
         self.last_uprooted = 0;
     }
 }

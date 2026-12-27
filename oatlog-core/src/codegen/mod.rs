@@ -1,4 +1,5 @@
 use crate::{
+    frontend::primitive::PrimReturnKind,
     ids::{ColumnId, GlobalId, TypeId},
     lir::{
         GlobalCompute, IndexInfo, Initial, Literal, RelationData, RelationKind, Theory, TypeKind,
@@ -56,26 +57,47 @@ pub(crate) fn serde_map_attr() -> TokenStream {
     }
 }
 
-fn collect_non_fd_relations(
+fn collect_non_fd_indexes(
     tries: &[crate::lir::RuleTrie],
     relations: &crate::typed_vec::TVec<crate::ids::RelationId, Option<RelationData>>,
-    out: &mut BTreeSet<crate::ids::RelationId>,
+    out: &mut BTreeSet<(crate::ids::RelationId, crate::ids::IndexId)>,
 ) {
     use crate::lir::{IndexInfo, Premise, PremiseKind};
     for trie in tries {
         if let Premise::Relation {
             relation,
-            kind: PremiseKind::Join { index, .. } | PremiseKind::SemiJoin { index },
+            kind: PremiseKind::Join { index, .. } | PremiseKind::SemiJoin { index, .. },
             ..
         } = &trie.premise
             && let Some(rel) = relations[*relation].as_ref()
             && let RelationKind::Table { index_to_info, .. } = &rel.kind
-            && matches!(index_to_info[*index], IndexInfo::NonFd { .. })
+            && let IndexInfo::NonFd { value_columns, .. } = &index_to_info[*index]
+            && !value_columns.is_empty()
         {
-            out.insert(*relation);
+            out.insert((*relation, *index));
         }
-        collect_non_fd_relations(&trie.then, relations, out);
+        collect_non_fd_indexes(&trie.then, relations, out);
     }
+}
+
+fn deferred_index_calls(
+    tries: &[crate::lir::RuleTrie],
+    relations: &crate::typed_vec::TVec<crate::ids::RelationId, Option<RelationData>>,
+) -> Vec<TokenStream> {
+    let mut needed_indexes = BTreeSet::new();
+    collect_non_fd_indexes(tries, relations, &mut needed_indexes);
+    needed_indexes
+        .into_iter()
+        .filter_map(|(rel_id, idx_id)| {
+            let rel = relations[rel_id].as_ref()?;
+            let RelationKind::Table { index_to_info, .. } = &rel.kind else {
+                return None;
+            };
+            let rel_var = ident::rel_var(rel);
+            let update_fn = ident::deferred_update_index(&index_to_info[idx_id]);
+            Some(quote! { self.#rel_var.#update_fn(); })
+        })
+        .collect()
 }
 
 pub(crate) fn codegen(theory: &Theory) -> TokenStream {
@@ -83,13 +105,44 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         .types
         .iter()
         .filter_map(|type_| match type_.kind {
-            TypeKind::Primitive { type_path: _ } => None,
+            TypeKind::Primitive { .. } => None,
             TypeKind::Symbolic => Some((ident::type_uf(type_), ident::type_ty(type_), type_.name)),
         })
         .collect_vecs();
 
+    let has_ctx = theory.context_ty.is_some();
+    let ctx_param_decl: TokenStream = match theory.context_ty {
+        Some(path) => {
+            let ty: TokenStream = path.parse().unwrap();
+            quote! { , ctx: &mut #ty }
+        }
+        None => quote! {},
+    };
+    let ctx_param_sole: TokenStream = match theory.context_ty {
+        Some(path) => {
+            let ty: TokenStream = path.parse().unwrap();
+            quote! { ctx: &mut #ty }
+        }
+        None => quote! {},
+    };
+    let ctx_arg_pass: TokenStream = if has_ctx {
+        quote! { , ctx }
+    } else {
+        quote! {}
+    };
+    let ctx_arg_sole: TokenStream = if has_ctx {
+        quote! { ctx }
+    } else {
+        quote! {}
+    };
+    let ctx_local_bind: TokenStream = if has_ctx {
+        quote! {}
+    } else {
+        quote! { let mut _unit_ctx = (); let ctx = &mut _unit_ctx; }
+    };
+
     let (global_variable_fields, global_variables_map, theory_initial) =
-        codegen_globals_and_initial(theory);
+        codegen_globals_and_initial(theory, &ctx_arg_sole);
 
     let relations = theory
         .relations
@@ -97,11 +150,12 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         .filter_map(|rel| Some(codegen_relation(rel.as_ref()?, theory)))
         .collect_vec();
 
-    let rule_contents: TokenStream = theory
+    let (rule_helper_methods, rule_helper_calls): (Vec<TokenStream>, Vec<TokenStream>) = theory
         .rule_tries
         .iter()
-        .map(|trie| {
-            query::CodegenRuleTrieCtx {
+        .enumerate()
+        .map(|(idx, trie)| {
+            let body = query::CodegenRuleTrieCtx {
                 types: &theory.types,
                 relations: &theory.relations,
                 variables: &theory.rule_variables,
@@ -112,9 +166,20 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 global_idx: &global_variables_map,
                 budgeted: false,
             }
-            .codegen(trie)
+            .codegen(trie);
+            let helper = format_ident!("apply_rules_branch_{idx}");
+            (
+                quote! {
+                    #[allow(unused_variables, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
+                    #[inline(never)]
+                    fn #helper(&mut self, since: TimeStamp #ctx_param_decl) {
+                        #body
+                    }
+                },
+                quote! { self.#helper(since #ctx_arg_pass); },
+            )
         })
-        .collect();
+        .unzip();
 
     let rule_contents_budgeted: TokenStream = theory
         .rule_tries
@@ -135,147 +200,167 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         })
         .collect();
 
-    let (named_ruleset_fields, named_ruleset_methods): (Vec<TokenStream>, Vec<TokenStream>) =
-        theory
-            .named_rulesets
-            .iter()
-            .map(|plan| {
-                let last_run_field = ident::ruleset_last_run(plan.name);
-                let step_fn = ident::ruleset_step(plan.name);
-                let step_stats_fn = ident::ruleset_step_stats(plan.name);
-                let run_budget_fn = ident::ruleset_run_budget(plan.name);
-                let apply_fn = ident::ruleset_apply(plan.name);
-                let apply_budgeted_fn = ident::ruleset_apply_budgeted(plan.name);
-                let contents: TokenStream = plan
-                    .rule_tries
-                    .iter()
-                    .map(|trie| {
-                        query::CodegenRuleTrieCtx {
-                            types: &theory.types,
-                            relations: &theory.relations,
-                            variables: &plan.rule_variables,
+    let (named_ruleset_fields, named_ruleset_methods, named_ruleset_last_run_fields): (
+        Vec<TokenStream>,
+        Vec<TokenStream>,
+        Vec<syn::Ident>,
+    ) = theory
+        .named_rulesets
+        .iter()
+        .map(|plan| {
+            let last_run_field = ident::ruleset_last_run(plan.name);
+            let step_fn = ident::ruleset_step(plan.name);
+            let sync_fn = ident::ruleset_sync(plan.name);
+            let step_stats_fn = ident::ruleset_step_stats(plan.name);
+            let run_budget_fn = ident::ruleset_run_budget(plan.name);
+            let apply_fn = ident::ruleset_apply(plan.name);
+            let apply_budgeted_fn = ident::ruleset_apply_budgeted(plan.name);
+            let ruleset_name = plan.name;
+            let (branch_methods, branch_calls): (Vec<TokenStream>, Vec<TokenStream>) = plan
+                .rule_tries
+                .iter()
+                .enumerate()
+                .map(|(idx, trie)| {
+                    let body = query::CodegenRuleTrieCtx {
+                        types: &theory.types,
+                        relations: &theory.relations,
+                        variables: &plan.rule_variables,
 
-                            variables_bound: &mut plan.rule_variables.new_same_size(),
-                            variable_bindings: Vec::new(),
-                            global_variable_types: &theory.global_variable_types,
-                            global_idx: &global_variables_map,
-                            budgeted: false,
-                        }
-                        .codegen(trie)
-                    })
-                    .collect();
-                let contents_budgeted: TokenStream = plan
-                    .rule_tries
-                    .iter()
-                    .map(|trie| {
-                        query::CodegenRuleTrieCtx {
-                            types: &theory.types,
-                            relations: &theory.relations,
-                            variables: &plan.rule_variables,
-
-                            variables_bound: &mut plan.rule_variables.new_same_size(),
-                            variable_bindings: Vec::new(),
-                            global_variable_types: &theory.global_variable_types,
-                            global_idx: &global_variables_map,
-                            budgeted: true,
-                        }
-                        .codegen(trie)
-                    })
-                    .collect();
-
-                let mut needed_rels = BTreeSet::new();
-                collect_non_fd_relations(&plan.rule_tries, &theory.relations, &mut needed_rels);
-                let needed_rel_idents: Vec<_> = needed_rels
-                    .into_iter()
-                    .filter_map(|id| theory.relations[id].as_ref())
-                    .map(ident::rel_var)
-                    .collect();
-
-                let field = quote! { #last_run_field: TimeStamp, };
-                let methods = quote! {
-                    #[allow(unreachable_pub)]
-                    pub fn #step_fn(&mut self) -> bool {
-                        let since = self.#last_run_field;
-                        self.#last_run_field = self.latest_timestamp;
-                        #(self.#needed_rel_idents.deferred_update();)*
-                        self.#apply_fn(since);
-                        self.canonicalize()
+                        variables_bound: &mut plan.rule_variables.new_same_size(),
+                        variable_bindings: Vec::new(),
+                        global_variable_types: &theory.global_variable_types,
+                        global_idx: &global_variables_map,
+                        budgeted: false,
                     }
-                    #[allow(unreachable_pub)]
-                    pub fn #step_stats_fn(&mut self, stats: &mut TheoryStats) -> bool {
+                    .codegen(trie);
+                    let helper = format_ident!("{apply_fn}_branch_{idx}");
+                    (
+                        quote! {
+                            #[allow(unused_variables, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
+                            #[inline(never)]
+                            fn #helper(&mut self, since: TimeStamp #ctx_param_decl) {
+                                #body
+                            }
+                        },
+                        quote! { self.#helper(since #ctx_arg_pass); },
+                    )
+                })
+                .unzip();
+            let contents_budgeted: TokenStream = plan
+                .rule_tries
+                .iter()
+                .map(|trie| {
+                    query::CodegenRuleTrieCtx {
+                        types: &theory.types,
+                        relations: &theory.relations,
+                        variables: &plan.rule_variables,
+
+                        variables_bound: &mut plan.rule_variables.new_same_size(),
+                        variable_bindings: Vec::new(),
+                        global_variable_types: &theory.global_variable_types,
+                        global_idx: &global_variables_map,
+                        budgeted: true,
+                    }
+                    .codegen(trie)
+                })
+                .collect();
+
+            let deferred_calls = deferred_index_calls(&plan.rule_tries, &theory.relations);
+
+            let field = quote! { #last_run_field: TimeStamp, };
+            let methods = quote! {
+                #[allow(unreachable_pub)]
+                pub fn #sync_fn(&mut self) {
+                    self.#last_run_field = self.latest_timestamp;
+                }
+                #[allow(unreachable_pub)]
+                pub fn #step_fn(&mut self #ctx_param_decl) -> bool {
+                    if runtime::STATS_ENABLED {
+                        *self.stats.ruleset_steps.entry(#ruleset_name).or_insert(0) += 1;
+                    }
+                    let since = self.#last_run_field;
+                    self.#last_run_field = self.latest_timestamp;
+                    #(#deferred_calls)*
+                    self.#apply_fn(since #ctx_arg_pass);
+                    self.canonicalize(#ctx_arg_sole)
+                }
+                #[allow(unreachable_pub)]
+                pub fn #step_stats_fn(&mut self, stats: &mut TheoryStats #ctx_param_decl) -> bool {
+                    let since = self.#last_run_field;
+                    self.#last_run_field = self.latest_timestamp;
+                    #(#deferred_calls)*
+                    let mut budget = MatchBudget::unlimited();
+                    let t0 = std::time::Instant::now();
+                    self.#apply_budgeted_fn(since, &mut budget, Some(stats) #ctx_arg_pass);
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize(#ctx_arg_sole);
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    changed
+                }
+                #[allow(unreachable_pub)]
+                pub fn #run_budget_fn(&mut self, budget: &RunBudget #ctx_param_decl) -> RunReport {
+                    let start = std::time::Instant::now();
+                    let mut match_budget = MatchBudget::from_budget(budget, start);
+                    let mut stats = TheoryStats::new();
+                    loop {
+                        if let Some(max_steps) = budget.max_steps {
+                            if stats.steps >= max_steps {
+                                return RunReport { stop_reason: StopReason::StepLimit, stats };
+                            }
+                        }
+                        if let Some(max_nodes) = budget.max_nodes {
+                            if self.get_total_relation_entry_count() >= max_nodes {
+                                return RunReport { stop_reason: StopReason::NodeLimit, stats };
+                            }
+                        }
+                        if let Some(timeout) = budget.timeout {
+                            if start.elapsed() >= timeout {
+                                return RunReport { stop_reason: StopReason::Timeout, stats };
+                            }
+                        }
                         let since = self.#last_run_field;
                         self.#last_run_field = self.latest_timestamp;
-                        #(self.#needed_rel_idents.deferred_update();)*
-                        let mut budget = MatchBudget::unlimited();
+                        #(#deferred_calls)*
                         let t0 = std::time::Instant::now();
-                        self.#apply_budgeted_fn(since, &mut budget, Some(stats));
+                        self.#apply_budgeted_fn(since, &mut match_budget, Some(&mut stats) #ctx_arg_pass);
                         stats.apply_time += t0.elapsed();
                         let t1 = std::time::Instant::now();
-                        let changed = self.canonicalize();
+                        let changed = self.canonicalize(#ctx_arg_sole);
                         stats.canonicalize_time += t1.elapsed();
                         stats.steps += 1;
-                        changed
-                    }
-                    #[allow(unreachable_pub)]
-                    pub fn #run_budget_fn(&mut self, budget: &RunBudget) -> RunReport {
-                        let start = std::time::Instant::now();
-                        let mut match_budget = MatchBudget::from_budget(budget, start);
-                        let mut stats = TheoryStats::new();
-                        loop {
-                            if let Some(max_steps) = budget.max_steps {
-                                if stats.steps >= max_steps {
-                                    return RunReport { stop_reason: StopReason::StepLimit, stats };
-                                }
-                            }
-                            if let Some(max_nodes) = budget.max_nodes {
-                                if self.get_total_relation_entry_count() >= max_nodes {
-                                    return RunReport { stop_reason: StopReason::NodeLimit, stats };
-                                }
-                            }
-                            if let Some(timeout) = budget.timeout {
-                                if start.elapsed() >= timeout {
-                                    return RunReport { stop_reason: StopReason::Timeout, stats };
-                                }
-                            }
-                            let since = self.#last_run_field;
-                            self.#last_run_field = self.latest_timestamp;
-                            #(self.#needed_rel_idents.deferred_update();)*
-                            let t0 = std::time::Instant::now();
-                            self.#apply_budgeted_fn(since, &mut match_budget, Some(&mut stats));
-                            stats.apply_time += t0.elapsed();
-                            let t1 = std::time::Instant::now();
-                            let changed = self.canonicalize();
-                            stats.canonicalize_time += t1.elapsed();
-                            stats.steps += 1;
-                            if let Some(reason) = match_budget.stopped {
-                                return RunReport { stop_reason: reason, stats };
-                            }
-                            if !changed {
-                                return RunReport { stop_reason: StopReason::Saturated, stats };
-                            }
+                        if let Some(reason) = match_budget.stopped {
+                            return RunReport { stop_reason: reason, stats };
+                        }
+                        if !changed {
+                            return RunReport { stop_reason: StopReason::Saturated, stats };
                         }
                     }
-                    #[allow(unreachable_pub, unused_variables, clippy::unwrap_used, clippy::panic)]
-                    #[inline(never)]
-                    pub fn #apply_fn(&mut self, since: TimeStamp) {
-                        #contents
+                }
+                #[allow(unreachable_pub, unused_variables, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn #apply_fn(&mut self, since: TimeStamp #ctx_param_decl) {
+                    #(#branch_calls)*
+                }
+                #(#branch_methods)*
+                #[allow(unreachable_pub, unused_variables, unused_labels, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
+                #[inline(never)]
+                pub fn #apply_budgeted_fn(
+                    &mut self,
+                    since: TimeStamp,
+                    __budget: &mut MatchBudget,
+                    mut __stats: Option<&mut TheoryStats>
+                    #ctx_param_decl
+                ) {
+                    'oatlog_apply: {
+                        #contents_budgeted
                     }
-                    #[allow(unreachable_pub, unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
-                    #[inline(never)]
-                    pub fn #apply_budgeted_fn(
-                        &mut self,
-                        since: TimeStamp,
-                        __budget: &mut MatchBudget,
-                        mut __stats: Option<&mut TheoryStats>,
-                    ) {
-                        'oatlog_apply: {
-                            #contents_budgeted
-                        }
-                    }
-                };
-                (field, methods)
-            })
-            .unzip();
+                }
+            };
+            (field, methods, last_run_field)
+        })
+        .collect_vecs();
 
     let check_methods: Vec<TokenStream> = theory
         .check_plans
@@ -285,8 +370,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             let check_fn = ident::check_fn(check_id);
             if plan.rule_tries.is_empty() {
                 return quote! {
-                    #[allow(unreachable_pub)]
-                    pub fn #check_fn(&mut self) -> bool {
+                    #[allow(unreachable_pub, unused_variables)]
+                    pub fn #check_fn(&mut self #ctx_param_decl) -> bool {
                         true
                     }
                 };
@@ -308,17 +393,11 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     .codegen(trie)
                 })
                 .collect();
-            let mut needed_rels = BTreeSet::new();
-            collect_non_fd_relations(&plan.rule_tries, &theory.relations, &mut needed_rels);
-            let needed_rel_idents: Vec<_> = needed_rels
-                .into_iter()
-                .filter_map(|id| theory.relations[id].as_ref())
-                .map(ident::rel_var)
-                .collect();
+            let deferred_calls = deferred_index_calls(&plan.rule_tries, &theory.relations);
             quote! {
-                #[allow(unreachable_pub, unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
-                pub fn #check_fn(&mut self) -> bool {
-                    #(self.#needed_rel_idents.deferred_update();)*
+                #[allow(unreachable_pub, unused_variables, unused_labels, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
+                pub fn #check_fn(&mut self #ctx_param_decl) -> bool {
+                    #(#deferred_calls)*
                     let since = TimeStamp(0);
                     let mut __matched = false;
                     'oatlog_check: {
@@ -338,7 +417,9 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         for rel in &theory.relations {
             let Some(rel) = rel.as_ref() else { continue };
             match &rel.kind {
-                RelationKind::Global { .. } | RelationKind::Primitive { .. } => {}
+                RelationKind::Global { .. }
+                | RelationKind::ExternConst { .. }
+                | RelationKind::Primitive { .. } => {}
                 RelationKind::Table {
                     index_to_info,
                     can_subsume,
@@ -425,6 +506,9 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #[allow(unreachable_pub)]
             impl #theory_delta_ty {
                 fn new() -> Self { Self::default() }
+                pub fn clear(&mut self) {
+                    #(self.#delta_field_name.clear();)*
+                }
                 fn has_new_inserts(&self) -> bool {
                     let mut has_new_inserts = false;
                     #(has_new_inserts |= !self.#delta_field_name.is_empty();)*
@@ -434,6 +518,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             }
         }
     };
+
+    let init_strings: Vec<&str> = theory.interner.iter_strings().collect();
 
     let canonicalize = {
         let (relation_ident, delta_row) = theory
@@ -445,7 +531,9 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     RelationKind::Table { .. } => {
                         Some((ident::rel_var(rel), ident::delta_row(rel)))
                     }
-                    RelationKind::Primitive { .. } | RelationKind::Global { .. } => None,
+                    RelationKind::Primitive { .. }
+                    | RelationKind::ExternConst { .. }
+                    | RelationKind::Global { .. } => None,
                 }
             })
             .collect_vecs();
@@ -498,9 +586,13 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             .collect_vec();
 
         quote! {
-            #[allow(unused_mut)]
+            #[allow(unused_mut, unused_variables)]
             #[inline(never)]
-            pub fn canonicalize(&mut self) -> bool {
+            pub fn canonicalize(&mut self #ctx_param_decl) -> bool {
+                #ctx_local_bind
+                if runtime::STATS_ENABLED {
+                    self.stats.canonicalize_calls += 1;
+                }
                 let has_pending_globals = false #(|| self.#global_type.has_pending())*;
                 if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
                     return false;
@@ -509,12 +601,12 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 #(self.#relation_ident.clear_new();)*
 
                 // initial
-                #(self.#relation_ident.update_begin(&mut self.delta.#delta_row, &mut self.uf, self.latest_timestamp);)*
+                #(self.#relation_ident.update_begin(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
 
                 // fixpoint
                 loop {
                     let mut progress = false;
-                    #(progress |= self.#relation_ident.update(&mut self.delta.#delta_row, &mut self.uf, self.latest_timestamp);)*
+                    #(progress |= self.#relation_ident.update(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
                     progress |= self.uf.canonicalize_containers();
                     if !progress {
                         break;
@@ -527,7 +619,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 #(any_deleted |= self.#deletable_rel_ident.apply_deletes(&mut self.delta.#deletable_delta_field, &mut self.uf);)*
 
                 // finalize
-                #(self.#relation_ident.update_finalize(&mut self.delta.#delta_row, &mut self.uf, self.latest_timestamp);)*
+                #(self.#relation_ident.update_finalize(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
 
                 #(
                     self.#global_type_symbolic.update(&mut self.uf.#global_type_symbolic_uf);
@@ -536,10 +628,39 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 #( changed |= self.#global_type.update_finalize(self.latest_timestamp); )*
                 #( changed |= self.#relation_ident.has_new(); )*
                 self.uf.reset_num_uprooted();
+                if runtime::STATS_ENABLED && changed {
+                    self.stats.canonicalize_changed += 1;
+                }
                 changed
             }
             fn deferred_update(&mut self) {
                 #(self.#relation_ident.deferred_update();)*
+            }
+            #[allow(unreachable_pub)]
+            pub fn clear_delta(&mut self) {
+                self.delta.clear();
+            }
+            #[allow(unreachable_pub)]
+            pub fn reset(&mut self #ctx_param_decl) {
+                self.latest_timestamp = TimeStamp(0);
+                self.last_run = TimeStamp(0);
+                #(self.#named_ruleset_last_run_fields = TimeStamp(0);)*
+                self.delta.clear();
+                self.uf.clear();
+                self.strings.clear();
+                #(let _ = self.strings.intern_str(#init_strings);)*
+                #(self.#global_type.clear();)*
+                #(self.#relation_ident.clear();)*
+                self.snapshots.clear();
+                self.init(#ctx_arg_sole);
+                if runtime::STATS_ENABLED {
+                    self.stats.clear();
+                }
+            }
+            #[allow(unreachable_pub)]
+            pub fn sync_all_rulesets(&mut self) {
+                self.last_run = self.latest_timestamp;
+                #(self.#named_ruleset_last_run_fields = self.latest_timestamp;)*
             }
         }
     };
@@ -553,7 +674,9 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 RelationKind::Table { .. } => {
                     Some((ident::rel_var(rel), ident::rel_ty(rel), rel.name))
                 }
-                RelationKind::Global { .. } | RelationKind::Primitive { .. } => None,
+                RelationKind::Global { .. }
+                | RelationKind::ExternConst { .. }
+                | RelationKind::Primitive { .. } => None,
             }
         })
         .collect_vecs();
@@ -561,7 +684,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     let theory_ty = ident::theory_ty(theory);
     let theory_delta_ty = ident::theory_delta_ty(theory);
 
-    let extract_impl = codegen_extract(theory);
+    let (extract_impl, per_sort_enode_methods) = codegen_extract(theory);
     let typed_api_methods = codegen_typed_api(theory);
     let ContainerCodegen {
         prim_wrappers: prim_container_wrappers,
@@ -570,7 +693,44 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         reset_body: reset_containers_body,
         api_methods: container_api_methods,
     } = codegen_containers(theory);
-    let init_strings: Vec<&str> = theory.interner.iter_strings().collect();
+
+    let named_global_accessors: Vec<TokenStream> = theory
+        .named_globals
+        .iter()
+        .filter_map(|&(name, global_id)| {
+            let ty_id = theory.global_variable_types[global_id];
+            let ty_data = &theory.types[ty_id];
+            if ty_data.is_zero_sized() {
+                return None;
+            }
+            let fn_ident = ident::global_accessor(name);
+            let field = ident::type_global(ty_data);
+            let ty_tok = ident::type_ty(ty_data);
+            let idx = global_variables_map[global_id];
+            Some(quote! {
+                #[allow(dead_code, unreachable_pub)]
+                #[inline]
+                pub fn #fn_ident(&self) -> #ty_tok {
+                    self.#field.get(#idx)
+                }
+            })
+        })
+        .collect();
+
+    let named_schedule_methods: Vec<TokenStream> = theory
+        .named_schedules
+        .iter()
+        .map(|(name, sched)| {
+            let fn_ident = ident::schedule_run(name);
+            let body = codegen_schedule(sched, &quote!(self), &ctx_arg_sole);
+            quote! {
+                #[allow(dead_code, unreachable_pub)]
+                pub fn #fn_ident(&mut self #ctx_param_decl) -> bool {
+                    #body
+                }
+            }
+        })
+        .collect();
 
     let (uf_union_rule, uf_union_explicit): (Vec<_>, Vec<_>) = theory
         .types
@@ -612,6 +772,13 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         }
         #[allow(unreachable_pub, dead_code)]
         impl Unification {
+            fn clear(&mut self) {
+                #(self.#uf_ident.clear();)*
+                self.containers.clear();
+                if let Some(ex) = &mut self.explain {
+                    ex.clear();
+                }
+            }
             fn num_uprooted(&mut self) -> usize {
                 let mut ret = 0;
                 #(ret += self.#uf_ident.num_uprooted();)*
@@ -664,6 +831,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             pub latest_timestamp: TimeStamp,
             last_run: TimeStamp,
             #(#named_ruleset_fields)*
+            #serde_skip_attr
+            pub stats: runtime::TheoryStats,
             pub delta: #theory_delta_ty,
             pub uf: Unification,
             pub strings: StringIntern,
@@ -672,24 +841,36 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #serde_skip_attr
             snapshots: Vec<Self>,
         }
-        #[allow(unreachable_pub)]
+        #[allow(unreachable_pub, clippy::unwrap_used, clippy::panic, clippy::expect_used)]
         impl #theory_ty {
-            #[allow(clippy::let_and_return, clippy::unwrap_used)]
-            #[allow(unused_mut)]
-            pub fn new() -> Self {
+            #[allow(clippy::let_and_return, unused_mut, unused_variables)]
+            fn init(&mut self #ctx_param_decl) {
+                let theory = self;
+                #(#theory_initial)*
+            }
+            #[allow(clippy::let_and_return, unused_mut)]
+            pub fn new(#ctx_param_sole) -> Self {
                 let mut theory = Self::default();
                 #(let _ = theory.strings.intern_str(#init_strings);)*
-                #(#theory_initial)*
+                theory.init(#ctx_arg_sole);
+                if runtime::STATS_ENABLED {
+                    theory.stats.clear();
+                }
                 theory
             }
-            #[allow(clippy::let_and_return, clippy::unwrap_used)]
-            #[allow(unused_mut)]
-            pub fn new_with_explanations() -> Self {
+            #[allow(clippy::let_and_return, unused_mut)]
+            pub fn new_with_explanations(#ctx_param_sole) -> Self {
                 let mut theory = Self::default();
                 theory.uf.explain = Some(ExplainForest::new());
                 #(let _ = theory.strings.intern_str(#init_strings);)*
-                #(#theory_initial)*
+                theory.init(#ctx_arg_sole);
+                if runtime::STATS_ENABLED {
+                    theory.stats.clear();
+                }
                 theory
+            }
+            pub fn stats(&self) -> &runtime::TheoryStats {
+                &self.stats
             }
             pub fn intern_str(&mut self, s: &str) -> IString {
                 self.strings.intern_str(s)
@@ -729,28 +910,31 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 snapshot.snapshots = std::mem::take(&mut self.snapshots);
                 *self = snapshot;
             }
-            pub fn step(&mut self) -> bool {
+            pub fn step(&mut self #ctx_param_decl) -> bool {
+                if runtime::STATS_ENABLED {
+                    *self.stats.ruleset_steps.entry("").or_insert(0) += 1;
+                }
                 let since = self.last_run;
                 self.last_run = self.latest_timestamp;
                 self.deferred_update();
-                self.apply_rules(since);
-                self.canonicalize()
+                self.apply_rules(since #ctx_arg_pass);
+                self.canonicalize(#ctx_arg_sole)
             }
-            pub fn step_with_stats(&mut self, stats: &mut TheoryStats) -> bool {
+            pub fn step_with_stats(&mut self, stats: &mut TheoryStats #ctx_param_decl) -> bool {
                 let since = self.last_run;
                 self.last_run = self.latest_timestamp;
                 self.deferred_update();
                 let mut budget = MatchBudget::unlimited();
                 let t0 = std::time::Instant::now();
-                self.apply_rules_budgeted(since, &mut budget, Some(stats));
+                self.apply_rules_budgeted(since, &mut budget, Some(stats) #ctx_arg_pass);
                 stats.apply_time += t0.elapsed();
                 let t1 = std::time::Instant::now();
-                let changed = self.canonicalize();
+                let changed = self.canonicalize(#ctx_arg_sole);
                 stats.canonicalize_time += t1.elapsed();
                 stats.steps += 1;
                 changed
             }
-            pub fn run_with_budget(&mut self, budget: &RunBudget) -> RunReport {
+            pub fn run_with_budget(&mut self, budget: &RunBudget #ctx_param_decl) -> RunReport {
                 let start = std::time::Instant::now();
                 let mut match_budget = MatchBudget::from_budget(budget, start);
                 let mut stats = TheoryStats::new();
@@ -774,10 +958,10 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     self.last_run = self.latest_timestamp;
                     self.deferred_update();
                     let t0 = std::time::Instant::now();
-                    self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats));
+                    self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats) #ctx_arg_pass);
                     stats.apply_time += t0.elapsed();
                     let t1 = std::time::Instant::now();
-                    let changed = self.canonicalize();
+                    let changed = self.canonicalize(#ctx_arg_sole);
                     stats.canonicalize_time += t1.elapsed();
                     stats.steps += 1;
                     if let Some(reason) = match_budget.stopped {
@@ -788,23 +972,30 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     }
                 }
             }
-            #[allow(unused_variables, clippy::unwrap_used, clippy::panic)]
+            #[allow(unused_variables, irrefutable_let_patterns)]
             #[inline(never)]
-            pub fn apply_rules(&mut self, since: TimeStamp) { #rule_contents }
-            #[allow(unused_variables, unused_labels, clippy::unwrap_used, clippy::panic)]
+            pub fn apply_rules(&mut self, since: TimeStamp #ctx_param_decl) {
+                #(#rule_helper_calls)*
+            }
+            #(#rule_helper_methods)*
+            #[allow(unused_variables, unused_labels, irrefutable_let_patterns)]
             #[inline(never)]
             pub fn apply_rules_budgeted(
                 &mut self,
                 since: TimeStamp,
                 __budget: &mut MatchBudget,
-                mut __stats: Option<&mut TheoryStats>,
+                mut __stats: Option<&mut TheoryStats>
+                #ctx_param_decl
             ) {
                 'oatlog_apply: {
                     #rule_contents_budgeted
                 }
             }
             #(#named_ruleset_methods)*
+            #(#named_schedule_methods)*
             #(#check_methods)*
+            #(#named_global_accessors)*
+            #per_sort_enode_methods
             #typed_api_methods
             #container_api_methods
             pub fn get_total_relation_entry_count(&self) -> usize {
@@ -941,12 +1132,15 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     }
 }
 
-fn codegen_extract(theory: &Theory) -> TokenStream {
+fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
     let mut enode_ty = TokenStream::new();
     let mut extract_expr_ty = TokenStream::new();
     let mut enode_inputs = TokenStream::new();
     let mut enode_default_cost = TokenStream::new();
     let mut map_extract = TokenStream::new();
+
+    // Per-symbolic-sort typed enodes: TypeId -> (variants, relation var idents)
+    let mut sort_variants: BTreeMap<TypeId, (TokenStream, Vec<syn::Ident>)> = BTreeMap::new();
 
     for rel in &theory.relations {
         let Some(rel) = rel.as_ref() else {
@@ -979,6 +1173,22 @@ fn codegen_extract(theory: &Theory) -> TokenStream {
             let is_symbolic = |x: ColumnId| theory.types[rel.columns[x]].kind == TypeKind::Symbolic;
 
             let rel_ty = ident::rel_enode_ty(rel);
+
+            if extract_cost.is_some() {
+                let out_col = *value_columns.keys().next().unwrap();
+                let out_type_id = rel.columns[out_col];
+                if theory.types[out_type_id].kind == TypeKind::Symbolic {
+                    let typed_inner = key_columns
+                        .iter()
+                        .copied()
+                        .map(|x| ident::type_ty(&theory.types[rel.columns[x]]))
+                        .reduce(|a, b| quote!(#a, #b))
+                        .unwrap_or(quote!());
+                    let entry = sort_variants.entry(out_type_id).or_default();
+                    entry.0.extend(quote!(#rel_ty(#typed_inner),));
+                    entry.1.push(ident::rel_var(rel));
+                }
+            }
 
             enode_ty.extend({
                 let inner = key_columns
@@ -1105,52 +1315,153 @@ fn codegen_extract(theory: &Theory) -> TokenStream {
     }
 
     let serde_attr = serde_derive();
-    quote! {
-        #[allow(unreachable_pub, unnameable_types, clippy::empty_enum_variants_with_brackets)]
-        #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
-        #serde_attr
-        pub enum Enode {
-            #enode_ty
-        }
+    let mut per_sort_enode_enums = TokenStream::new();
+    let mut per_sort_enode_methods = TokenStream::new();
+    for (type_id, (variants, rel_vars)) in sort_variants {
+        let ty_data = &theory.types[type_id];
+        let sort_ty = ident::type_ty(ty_data);
+        let sort_enode_ty = ident::sort_enode_ty(ty_data);
+        let for_each_fn = ident::sort_for_each_enode(ty_data);
+        let count_fn = ident::sort_enode_count(ty_data);
 
-        #[allow(unreachable_pub, unnameable_types, clippy::empty_enum_variants_with_brackets)]
-        #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
-        #serde_attr
-        pub enum Eclass {
-            #eclass_ty
-        }
+        per_sort_enode_enums.extend(quote! {
+            #[allow(unreachable_pub, unnameable_types, clippy::empty_enum_variants_with_brackets)]
+            #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
+            #serde_attr
+            pub enum #sort_enode_ty {
+                #variants
+            }
+        });
+        per_sort_enode_methods.extend(quote! {
+            #[allow(dead_code, unreachable_pub)]
+            pub fn #for_each_fn(&self, mut f: impl FnMut(#sort_ty, #sort_enode_ty)) {
+                #(self.#rel_vars.for_each_enode(&mut f);)*
+            }
+            #[allow(dead_code, unreachable_pub)]
+            pub fn #count_fn(&self) -> usize {
+                0usize #(+ self.#rel_vars.len())*
+            }
+        });
+    }
 
-        #eclass_into
+    (
+        quote! {
+            #per_sort_enode_enums
 
-        #[allow(unreachable_pub, unnameable_types, clippy::empty_enum_variants_with_brackets)]
-        #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
-        #serde_attr
-        pub enum ExtractExpr {
-            #extract_expr_ty
-        }
+            #[allow(unreachable_pub, unnameable_types, clippy::empty_enum_variants_with_brackets)]
+            #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
+            #serde_attr
+            pub enum Enode {
+                #enode_ty
+            }
 
-        impl EnodeInputs<Eclass> for Enode {
-            fn inputs(self) -> Vec<Eclass> {
-                match self {
-                    #enode_inputs
+            #[allow(unreachable_pub, unnameable_types, clippy::empty_enum_variants_with_brackets)]
+            #[derive(Copy, Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
+            #serde_attr
+            pub enum Eclass {
+                #eclass_ty
+            }
+
+            #eclass_into
+
+            #[allow(unreachable_pub, unnameable_types, clippy::empty_enum_variants_with_brackets)]
+            #[derive(Clone, Hash, Debug, Eq, PartialEq, Ord, PartialOrd)]
+            #serde_attr
+            pub enum ExtractExpr {
+                #extract_expr_ty
+            }
+
+            impl EnodeInputs<Eclass> for Enode {
+                fn inputs(self) -> Vec<Eclass> {
+                    match self {
+                        #enode_inputs
+                    }
+                }
+            }
+
+            impl EnodeDefaultCost for Enode {
+                fn default_cost(self) -> Option<u64> {
+                    match self {
+                        #enode_default_cost
+                    }
+                }
+            }
+
+            impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
+                #[allow(unreachable_code)]
+                fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
+                    Some(match extract(self)? {
+                        #map_extract
+                    })
+                }
+            }
+        },
+        per_sort_enode_methods,
+    )
+}
+
+fn codegen_schedule(
+    schedule: &crate::lir::Schedule,
+    receiver: &TokenStream,
+    ctx_arg_sole: &TokenStream,
+) -> TokenStream {
+    match schedule {
+        crate::lir::Schedule::Run { ruleset, until } => {
+            let step_fn = match ruleset {
+                None => format_ident!("step"),
+                Some(name) => ident::ruleset_step(name),
+            };
+            match until {
+                None => quote! { #receiver.#step_fn(#ctx_arg_sole) },
+                Some(check_id) => {
+                    let check_fn = ident::check_fn(*check_id);
+                    quote! {
+                        if #receiver.#check_fn(#ctx_arg_sole) {
+                            false
+                        } else {
+                            #receiver.#step_fn(#ctx_arg_sole)
+                        }
+                    }
                 }
             }
         }
-
-        impl EnodeDefaultCost for Enode {
-            fn default_cost(self) -> Option<u64> {
-                match self {
-                    #enode_default_cost
+        crate::lir::Schedule::Repeat(count, inner) => {
+            let inner_code = codegen_schedule(inner, receiver, ctx_arg_sole);
+            quote! {
+                {
+                    let mut __changed = false;
+                    for _ in 0..#count {
+                        if !{ #inner_code } {
+                            break;
+                        }
+                        __changed = true;
+                    }
+                    __changed
                 }
             }
         }
-
-        impl EclassMapExtract<Enode, ExtractExpr> for Eclass {
-            #[allow(unreachable_code)]
-            fn map_extract(self, extract: impl Fn(Self) -> Option<Enode> + Copy) -> Option<ExtractExpr> {
-                Some(match extract(self)? {
-                    #map_extract
-                })
+        crate::lir::Schedule::Saturate(inner) => {
+            let inner_code = codegen_schedule(inner, receiver, ctx_arg_sole);
+            quote! {
+                {
+                    let mut __changed = false;
+                    while { #inner_code } {
+                        __changed = true;
+                    }
+                    __changed
+                }
+            }
+        }
+        crate::lir::Schedule::Seq(items) => {
+            let parts = items
+                .iter()
+                .map(|s| codegen_schedule(s, receiver, ctx_arg_sole));
+            quote! {
+                {
+                    let mut __changed = false;
+                    #(__changed |= { #parts };)*
+                    __changed
+                }
             }
         }
     }
@@ -1158,6 +1469,7 @@ fn codegen_extract(theory: &Theory) -> TokenStream {
 
 fn codegen_globals_and_initial(
     theory: &Theory,
+    ctx_arg_sole: &TokenStream,
 ) -> (Vec<TokenStream>, TVec<GlobalId, usize>, Vec<TokenStream>) {
     fn global_compute_to_expr(
         theory: &Theory,
@@ -1179,18 +1491,17 @@ fn codegen_globals_and_initial(
                 let x = x.0;
                 quote! { IString ( #x ) }
             }
-            // i guess create eclass and do an insert and make implicit functionality fix it
-            // later.
-            // also make sure delta/uf is available for write
             GlobalCompute::Compute { relation, args } => {
                 let relation_ = &theory.relations[relation]
                     .as_ref()
                     .expect("only LIR relations (the `Some` case) can be used in `Compute`");
                 match &relation_.kind {
                     RelationKind::Global { .. } => panic!(),
+                    RelationKind::ExternConst { .. } => {
+                        let const_ident = ident::extern_const(relation_);
+                        quote! { #const_ident }
+                    }
                     RelationKind::Table { .. } => {
-                        // TODO: this just assumes that the last type in the relation is the output and also an eqsort.
-
                         let (row, compute_row) = args
                             .iter()
                             .enumerate()
@@ -1213,12 +1524,9 @@ fn codegen_globals_and_initial(
                             let ty = theory.global_variable_types[global_id];
                             let ty_ = &theory.types[ty];
                             if ty_.is_zero_sized() {
-                                // Global inserts on relations are implemented as anonymous
-                                // global variables of value unit. These should not receive e-classes.
                                 (vec![], quote! {})
                             } else {
                                 let tmp = format_ident!("tmp_res");
-
                                 let uf = ident::type_uf(ty_);
                                 (
                                     vec![quote! { #tmp }],
@@ -1231,7 +1539,6 @@ fn codegen_globals_and_initial(
 
                         let insert_ident = ident::delta_insert_row(relation_);
 
-                        // NOTE: Function outputs are in the last column.
                         quote! {
                             {
                                 #(#compute_row)*
@@ -1245,6 +1552,8 @@ fn codegen_globals_and_initial(
                         codegen: _,
                         out_col: _,
                         takes_uf,
+                        ctx_kind,
+                        return_kind,
                     } => {
                         let (row, compute_row): (Vec<_>, Vec<_>) = args
                             .iter()
@@ -1256,7 +1565,7 @@ fn codegen_globals_and_initial(
                                 let field = ident::type_global(ty_);
                                 let tmp = format_ident!("tmp_{i}");
                                 (
-                                    tmp.clone(),
+                                    quote!(#tmp),
                                     quote! {
                                         let #tmp = theory.#field.get(#idx);
                                     },
@@ -1264,15 +1573,21 @@ fn codegen_globals_and_initial(
                             })
                             .collect_vecs();
                         let rel = ident::rel_get(relation_);
-                        let uf_arg = if *takes_uf {
-                            quote!(&mut theory.uf,)
-                        } else {
-                            quote!()
+                        let uf_arg = takes_uf.then(|| quote!(&mut theory.uf));
+                        let call = query::prim_call_expr(&rel, uf_arg, *ctx_kind, &row);
+                        let extract = match return_kind {
+                            PrimReturnKind::Iter => quote! { #call.next().unwrap().0 },
+                            PrimReturnKind::OptionVal => quote! { #call.unwrap() },
+                            PrimReturnKind::DirectVal => quote! { #call },
+                            PrimReturnKind::TupleVal => quote! { #call.0 },
+                            PrimReturnKind::BoolPred => {
+                                panic!("predicate cannot initialize global")
+                            }
                         };
                         quote! {
                             {
                                 #(#compute_row)*
-                                #rel(#uf_arg #(#row,)*).next().unwrap().0
+                                #extract
                             }
                         }
                     }
@@ -1289,71 +1604,12 @@ fn codegen_globals_and_initial(
         if *uncanonicalized_globals {
             *uncanonicalized_globals = false;
             quote! {
-                theory.canonicalize();
+                theory.canonicalize(#ctx_arg_sole);
             }
         } else {
             quote! {}
         }
     };
-
-    fn codegen_schedule(schedule: &crate::lir::Schedule) -> TokenStream {
-        match schedule {
-            crate::lir::Schedule::Run { ruleset, until } => {
-                let step_fn = match ruleset {
-                    None => format_ident!("step"),
-                    Some(name) => ident::ruleset_step(name),
-                };
-                match until {
-                    None => quote! { theory.#step_fn() },
-                    Some(check_id) => {
-                        let check_fn = ident::check_fn(*check_id);
-                        quote! {
-                            if theory.#check_fn() {
-                                false
-                            } else {
-                                theory.#step_fn()
-                            }
-                        }
-                    }
-                }
-            }
-            crate::lir::Schedule::Repeat(count, inner) => {
-                let inner_code = codegen_schedule(inner);
-                quote! {
-                    {
-                        let mut __changed = false;
-                        for _ in 0..#count {
-                            let __step = { #inner_code };
-                            __changed |= __step;
-                        }
-                        __changed
-                    }
-                }
-            }
-            crate::lir::Schedule::Saturate(inner) => {
-                let inner_code = codegen_schedule(inner);
-                quote! {
-                    {
-                        let mut __changed = false;
-                        while { #inner_code } {
-                            __changed = true;
-                        }
-                        __changed
-                    }
-                }
-            }
-            crate::lir::Schedule::Seq(items) => {
-                let parts = items.iter().map(codegen_schedule);
-                quote! {
-                    {
-                        let mut __changed = false;
-                        #(__changed |= { #parts };)*
-                        __changed
-                    }
-                }
-            }
-        }
-    }
 
     let read_global = |arg: GlobalId, assigned_indices: &TVec<GlobalId, usize>| -> TokenStream {
         let idx = assigned_indices[arg];
@@ -1376,12 +1632,12 @@ fn codegen_globals_and_initial(
                 };
                 quote! {
                     #canonicalize
-                    for _ in 0..#steps { theory.#step_fn(); }
+                    for _ in 0..#steps { theory.#step_fn(#ctx_arg_sole); }
                 }
             }
             Initial::RunSchedule(schedule) => {
                 let canonicalize = canonicalization(&mut uncanonicalized_globals);
-                let code = codegen_schedule(schedule);
+                let code = codegen_schedule(schedule, &quote!(theory), ctx_arg_sole);
                 quote! {
                     #canonicalize
                     let _ = { #code };
@@ -1481,12 +1737,12 @@ fn codegen_globals_and_initial(
                 if *expect_fail {
                     quote! {
                         #canonicalize
-                        assert!(!theory.#check_fn(), "expected check to fail: {}", #src);
+                        assert!(!theory.#check_fn(#ctx_arg_sole), "expected check to fail: {}", #src);
                     }
                 } else {
                     quote! {
                         #canonicalize
-                        assert!(theory.#check_fn(), "check failed: {}", #src);
+                        assert!(theory.#check_fn(#ctx_arg_sole), "check failed: {}", #src);
                     }
                 }
             }
@@ -1534,27 +1790,30 @@ fn codegen_globals_and_initial(
 
 fn codegen_relation(rel: &RelationData, theory: &Theory) -> TokenStream {
     match &rel.kind {
-        RelationKind::Global { .. } => {
-            // will codegen into a single big struct.
-            quote! {}
+        RelationKind::Global { .. } => quote! {},
+        RelationKind::ExternConst { expr } => {
+            let const_ident = ident::extern_const(rel);
+            let ty_tok = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+            let expr_tok: TokenStream = expr.parse().expect("valid rust const expression");
+            quote! {
+                #[allow(dead_code)]
+                const #const_ident: #ty_tok = #expr_tok;
+            }
         }
         RelationKind::Table {
             index_to_info,
             can_subsume,
             can_delete,
-            ..
+            extract_cost,
         } => table_relation::codegen_table_relation(
             rel,
             theory,
             index_to_info,
             *can_subsume,
             *can_delete,
+            extract_cost.is_some(),
         ),
-        RelationKind::Primitive {
-            codegen,
-            out_col: _,
-            takes_uf: _,
-        } => codegen.clone(),
+        RelationKind::Primitive { codegen, .. } => codegen.clone(),
     }
 }
 
@@ -1563,7 +1822,7 @@ mod ident {
         ids::ColumnId,
         lir::{IndexInfo, RelationData, Theory, TypeData, TypeKind, VariableData},
     };
-    use heck::{ToPascalCase as _, ToSnakeCase as _};
+    use heck::{ToPascalCase as _, ToShoutySnakeCase as _, ToSnakeCase as _};
     use itertools::Itertools as _;
     use proc_macro2::{Ident, TokenStream};
     use quote::{format_ident, quote};
@@ -1573,6 +1832,28 @@ mod ident {
         Entry,
         IterAll,
         IterOld,
+    }
+
+    pub(crate) fn extern_const(rel: &RelationData) -> Ident {
+        format_ident!(
+            "EXTERN_CONST_{}",
+            rel.name.trim_start_matches('$').to_shouty_snake_case()
+        )
+    }
+    pub(crate) fn global_accessor(name: &str) -> Ident {
+        format_ident!("global_{}", name.trim_start_matches('$').to_snake_case())
+    }
+    pub(crate) fn schedule_run(name: &str) -> Ident {
+        format_ident!("run_{}", name.to_snake_case())
+    }
+    pub(crate) fn sort_enode_ty(ty: &TypeData) -> Ident {
+        format_ident!("{}Enode", ty.name.to_pascal_case())
+    }
+    pub(crate) fn sort_for_each_enode(ty: &TypeData) -> Ident {
+        format_ident!("for_each_{}_enode", ty.name.to_snake_case())
+    }
+    pub(crate) fn sort_enode_count(ty: &TypeData) -> Ident {
+        format_ident!("{}_enode_count", ty.name.to_snake_case())
     }
 
     /// `a`
@@ -1586,7 +1867,7 @@ mod ident {
                 let x = format_ident!("{}", ty.name.to_pascal_case());
                 quote! { #x }
             }
-            TypeKind::Primitive { type_path } => type_path.parse().unwrap(),
+            TypeKind::Primitive { type_path, .. } => type_path.parse().unwrap(),
         }
     }
     pub(crate) fn type_global(ty: &TypeData) -> Ident {
@@ -1660,7 +1941,7 @@ mod ident {
             } => format_ident!("nofd_index_{}", fmt(key_columns)),
         }
     }
-    /// `check2_2_0_1`
+    /// `check_0_1`
     pub(crate) fn index_check(key_columns: &BTreeSet<ColumnId>) -> Ident {
         format_ident!(
             "check_{}",
@@ -1670,7 +1951,43 @@ mod ident {
                 .join("_")
         )
     }
-    /// `iter2_2_0_1`/`iter_old2_2_0_1`/`entry2_2_0_1`
+    /// `check_old_0_1`
+    pub(crate) fn index_check_old(key_columns: &BTreeSet<ColumnId>) -> Ident {
+        format_ident!(
+            "check_old_{}",
+            key_columns
+                .iter()
+                .map(|ColumnId(x)| format!("{x}"))
+                .join("_")
+        )
+    }
+    /// `deferred_nofd_0_1`
+    pub(crate) fn deferred_flag_index(index: &IndexInfo) -> Ident {
+        let IndexInfo::NonFd { key_columns, .. } = index else {
+            panic!("expected NonFd index for deferred flag");
+        };
+        format_ident!(
+            "deferred_nofd_{}",
+            key_columns
+                .iter()
+                .map(|ColumnId(x)| format!("{x}"))
+                .join("_")
+        )
+    }
+    /// `deferred_update_nofd_0_1`
+    pub(crate) fn deferred_update_index(index: &IndexInfo) -> Ident {
+        let IndexInfo::NonFd { key_columns, .. } = index else {
+            panic!("expected NonFd index for deferred update");
+        };
+        format_ident!(
+            "deferred_update_nofd_{}",
+            key_columns
+                .iter()
+                .map(|ColumnId(x)| format!("{x}"))
+                .join("_")
+        )
+    }
+    /// `iter_all_0_1_to_2`/`iter_old_0_1_to_2`/`entry_0_1_to_2`
     pub(crate) fn index(i: Q, index: &IndexInfo) -> Ident {
         let prefix = match i {
             Q::Entry => "entry",
@@ -1750,6 +2067,10 @@ mod ident {
     pub(crate) fn ruleset_step(name: &str) -> Ident {
         format_ident!("step_{}", name.to_snake_case())
     }
+    /// `sync_simplify`
+    pub(crate) fn ruleset_sync(name: &str) -> Ident {
+        format_ident!("sync_{}", name.to_snake_case())
+    }
     /// `step_simplify_with_stats`
     pub(crate) fn ruleset_step_stats(name: &str) -> Ident {
         format_ident!("step_{}_with_stats", name.to_snake_case())
@@ -1798,12 +2119,7 @@ fn codegen_typed_api(theory: &Theory) -> TokenStream {
         let Some(rel) = rel.as_ref() else {
             continue;
         };
-        let RelationKind::Table {
-            index_to_info,
-            can_subsume,
-            ..
-        } = &rel.kind
-        else {
+        let RelationKind::Table { index_to_info, .. } = &rel.kind else {
             continue;
         };
 
@@ -1864,7 +2180,6 @@ fn codegen_typed_api(theory: &Theory) -> TokenStream {
             }
             TypeKind::Primitive { .. } => quote! { out },
         };
-        let fd_field = ident::index_field(fd_info);
         let iter_all_ident = ident::index(ident::Q::IterAll, fd_info);
         let insert_fn = ident::delta_insert_row(rel);
 
@@ -1889,24 +2204,13 @@ fn codegen_typed_api(theory: &Theory) -> TokenStream {
             MergeTy::Union if out_ty_data.kind == TypeKind::Symbolic => {
                 let make_fn = ident::rel_make(rel);
                 let out_uf = ident::type_uf(out_ty_data);
-                let fd_lookup = if *can_subsume {
-                    quote! {
-                        if let Some((out, _ts, _subsumed,)) = self.#rel_var.#fd_field.get(&(#(#key_args,)*)).copied() {
-                            return self.uf.#out_uf.find(out);
-                        }
-                    }
-                } else {
-                    quote! {
-                        if let Some((out, _ts,)) = self.#rel_var.#fd_field.get(&(#(#key_args,)*)).copied() {
-                            return self.uf.#out_uf.find(out);
-                        }
-                    }
-                };
                 methods.extend(quote! {
                     #[allow(clippy::too_many_arguments)]
                     pub fn #make_fn(&mut self #(, #key_args: #key_tys)*) -> #out_ty {
                         #(#canon_keys)*
-                        #fd_lookup
+                        if let Some((out,)) = self.#rel_var.get_raw((#(#key_args,)*)) {
+                            return self.uf.#out_uf.find(out);
+                        }
                         let out = self.uf.#out_uf.add_eclass();
                         self.delta.#insert_fn((#(#key_args,)* out,));
                         out
@@ -1944,6 +2248,7 @@ fn codegen_containers(theory: &Theory) -> ContainerCodegen {
     let serde_attr = serde_derive();
     let mut prim_wrappers = Vec::new();
     let mut struct_fields = Vec::new();
+    let mut clear_stmts = Vec::new();
     let mut canonicalize_body = TokenStream::new();
     let mut reset_body = TokenStream::new();
     let mut api_methods = TokenStream::new();
@@ -1956,6 +2261,8 @@ fn codegen_containers(theory: &Theory) -> ContainerCodegen {
         let snake = ty_data.name.to_snake_case();
         let get_fn = format_ident!("get_{snake}");
         let intern_fn = format_ident!("intern_{snake}");
+
+        clear_stmts.push(quote! { self.#field.clear(); });
 
         if !is_symbolic {
             prim_wrappers.push(quote! {
@@ -2175,6 +2482,12 @@ fn codegen_containers(theory: &Theory) -> ContainerCodegen {
         #serde_attr
         pub struct Containers {
             #(#struct_fields)*
+        }
+        #[allow(unreachable_pub, dead_code)]
+        impl Containers {
+            fn clear(&mut self) {
+                #(#clear_stmts)*
+            }
         }
     };
 

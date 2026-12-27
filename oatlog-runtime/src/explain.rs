@@ -92,7 +92,11 @@ impl Explanation {
         for step in &self.steps {
             match &step.reason {
                 ProofStepReason::Explicit(label) => {
-                    let _ = writeln!(out, "{pad}  {} == {} [explicit: {label}]", step.from, step.to);
+                    let _ = writeln!(
+                        out,
+                        "{pad}  {} == {} [explicit: {label}]",
+                        step.from, step.to
+                    );
                 }
                 ProofStepReason::Rule(label) => {
                     let _ = writeln!(out, "{pad}  {} == {} [rule: {label}]", step.from, step.to);
@@ -142,6 +146,12 @@ impl ExplainForest {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.edges.clear();
+        self.table_rows.clear();
+        self.staged_uproots.clear();
     }
 
     /// Record a direct union edge (from a rule or explicit `theory.union` call).

@@ -1,5 +1,6 @@
 use crate::{
     codegen::ident,
+    frontend::primitive::{PrimCtxKind, PrimReturnKind},
     ids::{ColumnId, GlobalId, RelationId, TypeId, VariableId},
     lir::{
         Action, IndexInfo, Premise, PremiseKind, RelationData, RelationKind, RuleTrie, TypeData,
@@ -10,7 +11,26 @@ use crate::{
 use itertools::Itertools as _;
 use proc_macro2::{Ident, TokenStream};
 use quote::quote;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) fn prim_call_expr(
+    rel_ident: &Ident,
+    uf_arg: Option<TokenStream>,
+    ctx_kind: PrimCtxKind,
+    inputs: &[TokenStream],
+) -> TokenStream {
+    let mut args = Vec::with_capacity(inputs.len() + 2);
+    if let Some(uf) = uf_arg {
+        args.push(uf);
+    }
+    match ctx_kind {
+        PrimCtxKind::None => {}
+        PrimCtxKind::Ref => args.push(quote!(&*ctx)),
+        PrimCtxKind::MutRef => args.push(quote!(ctx)),
+    }
+    args.extend(inputs.iter().cloned());
+    quote! { #rel_ident(#(#args),*) }
+}
 
 pub(crate) struct CodegenRuleTrieCtx<'a> {
     pub(crate) types: &'a TVec<TypeId, TypeData>,
@@ -112,6 +132,116 @@ impl CodegenRuleTrieCtx<'_> {
         (bound, bound_, new, new_)
     }
 
+    fn is_matchable_const_semijoin(&self, trie: &RuleTrie) -> Option<(VariableId, Ident)> {
+        let Premise::Relation {
+            relation,
+            args,
+            kind: PremiseKind::SemiJoin { .. },
+        } = &trie.premise
+        else {
+            return None;
+        };
+        let rel = self.relations[*relation].as_ref()?;
+        let RelationKind::ExternConst { .. } = rel.kind else {
+            return None;
+        };
+        let var = args[ColumnId(0)];
+        if !self.is_bound(var) {
+            return None;
+        }
+        let ty = self.type_of(var);
+        if !(ty.is_repr_u32() || ty.name == "i64") {
+            return None;
+        }
+        Some((var, ident::extern_const(rel)))
+    }
+
+    fn codegen_children(&mut self, children: &[RuleTrie]) -> TokenStream {
+        // Group sibling ExternConst semi-joins on the same variable into a Rust `match`
+        // when at least 2 distinct constants test the same bound variable.
+        let mut const_groups: BTreeMap<VariableId, Vec<(usize, Ident)>> = BTreeMap::new();
+        for (i, child) in children.iter().enumerate() {
+            if let Some((var, const_ident)) = self.is_matchable_const_semijoin(child) {
+                const_groups.entry(var).or_default().push((i, const_ident));
+            }
+        }
+
+        let mut handled = vec![false; children.len()];
+        let mut out = TokenStream::new();
+
+        for (var, group) in const_groups {
+            if group.len() < 2 {
+                continue;
+            }
+            let var_ident = ident::var_var(self.var_of(var));
+            let mut arms = TokenStream::new();
+            for (idx, const_ident) in group {
+                handled[idx] = true;
+                let child = &children[idx];
+                let old_variables_bound = self.variable_bindings.len();
+                let label = child.meta.unwrap_or("<anonymous>");
+                let budget_hook = if self.budgeted && !child.actions.is_empty() {
+                    quote! {
+                        if !__budget.consume_match() {
+                            break 'oatlog_apply;
+                        }
+                        if let Some(__s) = __stats.as_deref_mut() {
+                            __s.record_match(#label);
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
+                let meta = child.meta.iter();
+                let actions = child
+                    .actions
+                    .iter()
+                    .map(|action| self.codegen_action(action, label))
+                    .collect_vec();
+                let then = self.codegen_children(&child.then);
+                for variable_to_drop in self.variable_bindings.drain(old_variables_bound..) {
+                    self.variables_bound[variable_to_drop] = false;
+                }
+                let body = if child.then.is_empty() || actions.is_empty() {
+                    quote! {
+                        #(#[doc=#meta] const _: () = ();)*
+                        #budget_hook
+                        #(#actions)*
+                        #then
+                    }
+                } else {
+                    quote! {
+                        #(#[doc=#meta] const _: () = ();)*
+                        {
+                            #budget_hook
+                            #(#actions)*
+                        }
+                        #then
+                    }
+                };
+                arms.extend(quote! {
+                    #const_ident => {
+                        #body
+                    }
+                });
+            }
+            out.extend(quote! {
+                #[allow(unreachable_patterns)]
+                match #var_ident {
+                    #arms
+                    _ => {}
+                }
+            });
+        }
+
+        for (i, child) in children.iter().enumerate() {
+            if !handled[i] {
+                out.extend(self.codegen(child));
+            }
+        }
+        out
+    }
+
     pub(crate) fn codegen(
         &mut self,
         RuleTrie {
@@ -145,7 +275,7 @@ impl CodegenRuleTrieCtx<'_> {
             .iter()
             .map(|action| self.codegen_action(action, label))
             .collect_vec();
-        let then = then.iter().map(|trie| self.codegen(trie)).collect_vec();
+        let then_tokens = self.codegen_children(then);
 
         for variable_to_drop in self.variable_bindings.drain(old_variables_bound..) {
             self.variables_bound[variable_to_drop] = false;
@@ -157,7 +287,7 @@ impl CodegenRuleTrieCtx<'_> {
                     #(#[doc=#meta] const _: () = ();)*
                     #budget_hook
                     #(#actions)*
-                    #(#then)*
+                    #then_tokens
                 }
             }
         } else {
@@ -168,7 +298,7 @@ impl CodegenRuleTrieCtx<'_> {
                         #budget_hook
                         #(#actions)*
                     }
-                    #(#then)*
+                    #then_tokens
                 }
             }
         }
@@ -189,8 +319,10 @@ impl CodegenRuleTrieCtx<'_> {
                         let row = args.iter().map(|x| ident::var_var(self.var_of(*x)));
                         quote! { self.delta.#insert_ident((#(#row,)*)); }
                     }
-                    RelationKind::Global { .. } => {
-                        panic!("Are you sure you wanted to insert into a global instead of entry?");
+                    RelationKind::Global { .. } | RelationKind::ExternConst { .. } => {
+                        panic!(
+                            "Are you sure you wanted to insert into a global/const instead of entry?"
+                        );
                     }
                     RelationKind::Primitive { .. } => {
                         panic!("Insert is not supported for primitive relations")
@@ -258,8 +390,16 @@ impl CodegenRuleTrieCtx<'_> {
                         let global_ty = ident::type_global(ty_);
                         let name = ident::var_var(&self.variables[var]);
                         if self.is_bound(var) {
-                            quote! {
-                                let #name = #name;
+                            if matches!(ty_.kind, crate::lir::TypeKind::Symbolic) {
+                                let union_rule_fn = ident::type_union_rule(ty_);
+                                quote! {
+                                    let __g = self.#global_ty.get(#idx);
+                                    self.uf.#union_rule_fn(#name, __g, #rule_label);
+                                }
+                            } else {
+                                quote! {
+                                    let #name = #name;
+                                }
                             }
                         } else {
                             self.bind_var(var);
@@ -268,10 +408,23 @@ impl CodegenRuleTrieCtx<'_> {
                             }
                         }
                     }
+                    RelationKind::ExternConst { .. } => {
+                        let var = args[ColumnId(0)];
+                        let name = ident::var_var(&self.variables[var]);
+                        let const_ident = ident::extern_const(relation);
+                        if self.is_bound(var) {
+                            quote! { let #name = #name; }
+                        } else {
+                            self.bind_var(var);
+                            quote! { let #name = #const_ident; }
+                        }
+                    }
                     RelationKind::Primitive {
                         codegen: _,
                         out_col,
                         takes_uf,
+                        ctx_kind,
+                        return_kind,
                     } => {
                         args.iter_enumerate()
                             .filter_map(|(c, v)| (Some(c) != *out_col).then_some(v))
@@ -288,14 +441,27 @@ impl CodegenRuleTrieCtx<'_> {
                         let [inputs @ .., output] = &*args else {
                             unreachable!()
                         };
+                        let input_tokens: Vec<TokenStream> =
+                            inputs.iter().map(|i| quote!(#i)).collect();
                         let rel = ident::rel_get(relation);
-                        let uf_arg = if *takes_uf {
-                            quote!(&mut self.uf,)
-                        } else {
-                            quote!()
-                        };
-                        quote! {
-                            let (#output,) = #rel(#uf_arg #(#inputs),*).next().unwrap();
+                        let uf_arg = takes_uf.then(|| quote!(&mut self.uf));
+                        let call = prim_call_expr(&rel, uf_arg, *ctx_kind, &input_tokens);
+                        match return_kind {
+                            PrimReturnKind::Iter => quote! {
+                                let (#output,) = #call.next().unwrap();
+                            },
+                            PrimReturnKind::OptionVal => quote! {
+                                let #output = #call.unwrap();
+                            },
+                            PrimReturnKind::DirectVal => quote! {
+                                let #output = #call;
+                            },
+                            PrimReturnKind::TupleVal => quote! {
+                                let (#output,) = #call;
+                            },
+                            PrimReturnKind::BoolPred => {
+                                unreachable!("predicate primitive cannot be used as value action")
+                            }
                         }
                     }
                 }
@@ -305,9 +471,9 @@ impl CodegenRuleTrieCtx<'_> {
                 args.iter()
                     .for_each(|a| assert!(self.is_bound(*a), "action={action:?}"));
 
-                let relation = &self.relations[relation]
-                    .as_ref()
-                    .expect("only LIR relations (the `Some` case) can be used in `Action::Subsume`");
+                let relation = &self.relations[relation].as_ref().expect(
+                    "only LIR relations (the `Some` case) can be used in `Action::Subsume`",
+                );
 
                 match &relation.kind {
                     RelationKind::Table { .. } => {
@@ -315,7 +481,9 @@ impl CodegenRuleTrieCtx<'_> {
                         let key = args.iter().map(|x| ident::var_var(self.var_of(*x)));
                         quote! { self.delta.#subsume_ident((#(#key,)*)); }
                     }
-                    RelationKind::Global { .. } | RelationKind::Primitive { .. } => {
+                    RelationKind::Global { .. }
+                    | RelationKind::ExternConst { .. }
+                    | RelationKind::Primitive { .. } => {
                         panic!("Subsume is only supported for table relations")
                     }
                 }
@@ -334,7 +502,9 @@ impl CodegenRuleTrieCtx<'_> {
                         let key = args.iter().map(|x| ident::var_var(self.var_of(*x)));
                         quote! { self.delta.#delete_ident((#(#key,)*)); }
                     }
-                    RelationKind::Global { .. } | RelationKind::Primitive { .. } => {
+                    RelationKind::Global { .. }
+                    | RelationKind::ExternConst { .. }
+                    | RelationKind::Primitive { .. } => {
                         panic!("Delete is only supported for table relations")
                     }
                 }
@@ -384,8 +554,8 @@ impl CodegenRuleTrieCtx<'_> {
                             for (#(#vars,)*) in self.#relation.iter_since(since, self.latest_timestamp)
                         }
                     }
-                    RelationKind::Primitive { .. } => {
-                        unreachable!("primitive functions do not have new")
+                    RelationKind::ExternConst { .. } | RelationKind::Primitive { .. } => {
+                        unreachable!("extern-const and primitive functions do not have new")
                     }
                 }
             }
@@ -417,6 +587,15 @@ impl CodegenRuleTrieCtx<'_> {
                             },
                         }
                     }
+                    RelationKind::ExternConst { .. } => {
+                        let var = &args[ColumnId(0)];
+                        let name = ident::var_var(&self.variables[var]);
+                        let const_ident = ident::extern_const(relation);
+                        self.bind_var(*var);
+                        quote! {
+                            if let #name = #const_ident
+                        }
+                    }
                     RelationKind::Table { index_to_info, .. } => {
                         let index_info = &index_to_info[index];
 
@@ -441,9 +620,9 @@ impl CodegenRuleTrieCtx<'_> {
                         codegen: _,
                         out_col,
                         takes_uf,
+                        ctx_kind,
+                        return_kind,
                     } => {
-                        // NOTE: assumes a single index on this primitive index
-
                         let (_, bound_columns, _, new_columns) = self.bind_columns(args, None);
 
                         if out_col.is_none() {
@@ -451,13 +630,30 @@ impl CodegenRuleTrieCtx<'_> {
                         }
 
                         let relation_ident = ident::rel_get(relation);
-                        let uf_arg = if *takes_uf {
-                            quote!(&mut self.uf,)
-                        } else {
-                            quote!()
-                        };
-                        quote! {
-                            for (#(#new_columns,)*) in #relation_ident(#uf_arg #(#bound_columns,)*)
+                        let input_tokens: Vec<TokenStream> =
+                            bound_columns.iter().map(|i| quote!(#i)).collect();
+                        let uf_arg = takes_uf.then(|| quote!(&mut self.uf));
+                        let call =
+                            prim_call_expr(&relation_ident, uf_arg, *ctx_kind, &input_tokens);
+                        match return_kind {
+                            PrimReturnKind::Iter => quote! {
+                                for (#(#new_columns,)*) in #call
+                            },
+                            PrimReturnKind::BoolPred => quote! {
+                                if #call
+                            },
+                            PrimReturnKind::OptionVal => {
+                                let out = &new_columns[0];
+                                quote! { if let Some(#out) = #call }
+                            }
+                            PrimReturnKind::DirectVal => {
+                                let out = &new_columns[0];
+                                quote! { if let #out = #call }
+                            }
+                            PrimReturnKind::TupleVal => {
+                                let out = &new_columns[0];
+                                quote! { if let (#out,) = #call }
+                            }
                         }
                     }
                 }
@@ -465,14 +661,13 @@ impl CodegenRuleTrieCtx<'_> {
             Premise::Relation {
                 relation,
                 args,
-                kind: PremiseKind::SemiJoin { index },
+                kind: PremiseKind::SemiJoin { index, inclusion },
             } => {
                 let relation = &self.relations[relation]
                     .as_ref()
                     .expect("only LIR relations (the `Some` case) can be used in `PremiseAny`");
                 match &relation.kind {
                     RelationKind::Global { id } => {
-                        // check that global in old matches var
                         let var = args[ColumnId(0)];
                         let ty = self.global_variable_types[id];
                         let ty_ = &self.types[ty];
@@ -480,56 +675,98 @@ impl CodegenRuleTrieCtx<'_> {
                         let global_ty = ident::type_global(ty_);
                         let name = ident::var_var(&self.variables[var]);
                         assert!(self.is_bound(var));
+                        match inclusion {
+                            crate::lir::Inclusion::All => quote! {
+                                if #name == self.#global_ty.get(#idx)
+                            },
+                            crate::lir::Inclusion::Old => quote! {
+                                if self.#global_ty.get_old(#idx, since) == Some(#name)
+                            },
+                        }
+                    }
+                    RelationKind::ExternConst { .. } => {
+                        let var = args[ColumnId(0)];
+                        let name = ident::var_var(&self.variables[var]);
+                        let const_ident = ident::extern_const(relation);
+                        assert!(self.is_bound(var));
                         quote! {
-                            if #name == self.#global_ty.get(#idx)
+                            if #name == #const_ident
                         }
                     }
                     RelationKind::Table { index_to_info, .. } => {
                         let (bound_columns, bound_columns_) =
                             self.bound_columns(args, &index_to_info[index]);
-                        let check_ident = ident::index_check(&bound_columns);
                         let relation_ident = ident::rel_var(relation);
-                        quote! {
-                            if self.#relation_ident.#check_ident((#(#bound_columns_,)*))
+                        match inclusion {
+                            crate::lir::Inclusion::All => {
+                                let check_ident = ident::index_check(&bound_columns);
+                                quote! {
+                                    if self.#relation_ident.#check_ident((#(#bound_columns_,)*))
+                                }
+                            }
+                            crate::lir::Inclusion::Old => {
+                                let check_old_ident = ident::index_check_old(&bound_columns);
+                                quote! {
+                                    if self.#relation_ident.#check_old_ident((#(#bound_columns_,)*), since)
+                                }
+                            }
                         }
                     }
                     RelationKind::Primitive {
                         codegen: _,
                         out_col,
                         takes_uf,
+                        ctx_kind,
+                        return_kind,
                     } => {
                         let relation_ident = ident::rel_get(relation);
-                        let uf_arg = if *takes_uf {
-                            quote!(&mut self.uf,)
-                        } else {
-                            quote!()
-                        };
+                        let uf_arg = takes_uf.then(|| quote!(&mut self.uf));
                         match out_col {
                             None => {
-                                let inputs = args
+                                let inputs: Vec<TokenStream> = args
                                     .iter()
                                     .map(|v| {
                                         assert!(self.is_bound(*v));
-                                        ident::var_var(self.var_of(*v))
+                                        let id = ident::var_var(self.var_of(*v));
+                                        quote!(#id)
                                     })
-                                    .collect_vec();
-                                quote! {
-                                    if #relation_ident(#uf_arg #(#inputs,)*).next().is_some()
+                                    .collect();
+                                let call =
+                                    prim_call_expr(&relation_ident, uf_arg, *ctx_kind, &inputs);
+                                match return_kind {
+                                    PrimReturnKind::BoolPred => quote! { if #call },
+                                    PrimReturnKind::Iter => quote! { if #call.next().is_some() },
+                                    _ => unreachable!(),
                                 }
                             }
                             Some(out_col) => {
-                                let inputs = args
+                                let inputs: Vec<TokenStream> = args
                                     .iter_enumerate()
                                     .filter_map(|(c, v)| (c != *out_col).then_some(v))
                                     .map(|v| {
                                         assert!(self.is_bound(*v));
-                                        ident::var_var(self.var_of(*v))
+                                        let id = ident::var_var(self.var_of(*v));
+                                        quote!(#id)
                                     })
-                                    .collect_vec();
+                                    .collect();
                                 let expected = ident::var_var(self.var_of(args[*out_col]));
                                 assert!(self.is_bound(args[*out_col]));
-                                quote! {
-                                    if #relation_ident(#uf_arg #(#inputs,)*).any(|(v,)| v == #expected)
+                                let call =
+                                    prim_call_expr(&relation_ident, uf_arg, *ctx_kind, &inputs);
+                                match return_kind {
+                                    PrimReturnKind::Iter => {
+                                        quote! { if #call.any(|(v,)| v == #expected) }
+                                    }
+                                    PrimReturnKind::OptionVal => {
+                                        quote! { if #call == Some(#expected) }
+                                    }
+                                    PrimReturnKind::DirectVal => {
+                                        quote! { if #call == #expected }
+                                    }
+                                    PrimReturnKind::TupleVal => {
+                                        quote! { if #call.0 == #expected }
+                                    }
+                                    PrimReturnKind::BoolPred => unreachable!(),
                                 }
                             }
                         }

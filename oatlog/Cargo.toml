@@ -4,8 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-cli = ["dep:clap", "dep:regex", "dep:tracing", "dep:tracing-subscriber"]
-serde = ["oatlog-core/serde", "oatlog-macro/serde"]
+default = []
+compiler = ["dep:oatlog-core"]
+cli = ["compiler", "dep:clap", "dep:regex", "dep:tracing", "dep:tracing-subscriber"]
+debug-invariants = ["oatlog-runtime/debug-invariants"]
+stats = ["oatlog-runtime/stats"]
+serde = ["oatlog-runtime/serde", "oatlog-macro/serde"]
 
 [[bin]]
 name = "oatlog"
@@ -14,8 +18,9 @@ required-features = ["cli"]
 
 [dependencies]
 clap = { workspace = true, optional = true }
-oatlog-core.workspace = true
+oatlog-core = { workspace = true, optional = true }
 oatlog-macro.workspace = true
+oatlog-runtime.workspace = true
 regex = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }

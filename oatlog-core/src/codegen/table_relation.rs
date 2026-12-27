@@ -1,5 +1,6 @@
 use crate::{
-    codegen::{MultiUnzipVec as _, ident},
+    codegen::{MultiUnzipVec as _, ident, query},
+    frontend::primitive::PrimReturnKind,
     ids::{ColumnId, IndexId},
     lir::{IndexInfo, MergeTy, RelationData, RelationKind, Theory, TypeKind},
     typed_vec::{TVec, tvec},
@@ -9,79 +10,118 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum PrimaryKind<'a> {
+    /// Single-column symbolic key `(S) -> V`: flat `Vec<Option<(V, TimeStamp[, bool])>>` + `live_keys`.
+    UnarySymbolicFd {
+        primary_index: IndexId,
+        merge: &'a MergeTy,
+        val_is_symbolic: bool,
+    },
+    /// General FD table backed by `HashMap<Key, (Val..., TimeStamp[, bool])>`.
+    HashMapFd {
+        primary_index: IndexId,
+        key_columns: &'a BTreeSet<ColumnId>,
+        value_columns: &'a BTreeMap<ColumnId, MergeTy>,
+        has_symbolic: bool,
+    },
+    /// Single-column symbolic relation `(S)`: flat `Vec<TimeStamp>` + `live_keys`.
+    UnarySymbolicRel { primary_index: IndexId },
+    /// General non-FD relation backed by `HashMap<Row, TimeStamp>`.
+    HashMapRel {
+        primary_index: IndexId,
+        has_symbolic: bool,
+    },
+}
+
+fn classify_primary<'a>(
+    rel: &RelationData,
+    theory: &Theory,
+    index_to_info: &'a TVec<IndexId, IndexInfo>,
+) -> PrimaryKind<'a> {
+    let is_symbolic = |x: ColumnId| theory.types[rel.columns[x]].kind == TypeKind::Symbolic;
+
+    let mut fd_indexes = vec![];
+    let mut non_fd_indexes = vec![];
+    for (id, index) in index_to_info.iter_enumerate() {
+        match index {
+            IndexInfo::Fd {
+                key_columns,
+                value_columns,
+                ..
+            } => fd_indexes.push((id, key_columns, value_columns)),
+            IndexInfo::NonFd {
+                key_columns,
+                value_columns,
+            } => non_fd_indexes.push((id, key_columns, value_columns)),
+        }
+    }
+
+    match fd_indexes.as_slice() {
+        &[(primary_index, key_columns, value_columns)] => {
+            if rel.columns.len() == 2
+                && key_columns.len() == 1
+                && key_columns.contains(&ColumnId(0))
+                && value_columns.len() == 1
+                && is_symbolic(ColumnId(0))
+                && let Some(merge) = value_columns.get(&ColumnId(1))
+            {
+                return PrimaryKind::UnarySymbolicFd {
+                    primary_index,
+                    merge,
+                    val_is_symbolic: is_symbolic(ColumnId(1)),
+                };
+            }
+            let has_symbolic = key_columns
+                .iter()
+                .copied()
+                .chain(value_columns.keys().copied())
+                .any(is_symbolic);
+            PrimaryKind::HashMapFd {
+                primary_index,
+                key_columns,
+                value_columns,
+                has_symbolic,
+            }
+        }
+        [] => {
+            let Some((primary_index, key_columns, _)) = non_fd_indexes
+                .iter()
+                .copied()
+                .find(|&(_, _, value_columns)| value_columns.is_empty())
+            else {
+                panic!("if there is no FD index we need some \"all\" index");
+            };
+            if rel.columns.len() == 1 && is_symbolic(ColumnId(0)) {
+                PrimaryKind::UnarySymbolicRel { primary_index }
+            } else {
+                PrimaryKind::HashMapRel {
+                    primary_index,
+                    has_symbolic: key_columns.iter().copied().any(is_symbolic),
+                }
+            }
+        }
+        [..] => panic!("TODO: implement multiple FD"),
+    }
+}
+
 pub(crate) fn codegen_table_relation(
     rel: &RelationData,
     theory: &Theory,
     index_to_info: &TVec<IndexId, IndexInfo>,
     can_subsume: bool,
     can_delete: bool,
+    extractable: bool,
 ) -> TokenStream {
     assert!(matches!(rel.kind, RelationKind::Table { .. }));
 
     let rel_ty = ident::rel_ty(rel);
-
     let cost = u32::try_from(index_to_info.len() * rel.columns.len()).unwrap();
-
-    let query_functions: TokenStream = index_to_info
-        .iter()
-        .map(|index| per_index(rel, theory, index, can_subsume))
-        .collect();
-
-    let (update_impl, subsume_field, subsume_method, delete_field, delete_method) =
-        update_with_category(rel, theory, index_to_info, can_subsume, can_delete);
-
-    let serde_map = crate::codegen::serde_map_attr();
-    let index_fields = index_to_info
-        .iter()
-        .map(|index_info| match &index_info {
-            IndexInfo::Fd {
-                key_columns,
-                value_columns,
-                generate_check_value_subsets: _,
-            } => {
-                let key_ty = key_columns
-                    .iter()
-                    .map(|col| ident::type_ty(&theory.types[rel.columns[col]]));
-                let val_ty = value_columns
-                    .iter()
-                    .map(|(col, _)| ident::type_ty(&theory.types[rel.columns[col]]));
-                let field = ident::index_field(index_info);
-                if can_subsume {
-                    quote! {
-                        #serde_map
-                        #field: runtime::HashMap<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp, bool,)>
-                    }
-                } else {
-                    quote! {
-                        #serde_map
-                        #field: runtime::HashMap<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp,)>
-                    }
-                }
-            }
-            IndexInfo::NonFd {
-                key_columns,
-                value_columns,
-            } => {
-                let key_ty = key_columns
-                    .iter()
-                    .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]));
-                let val_ty = value_columns
-                    .iter()
-                    .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]));
-                let field = ident::index_field(index_info);
-                quote! {
-                    #field: runtime::IndexedSortedList<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp,)>
-                }
-            }
-        })
-        .collect_vec();
-
-    let uf_num_uprooted_at_latest_retain = rel
-        .columns
-        .iter()
-        .map(|ty| ident::type_num_uprooted_at_latest_retain(&theory.types[ty]))
-        .unique()
-        .collect_vec();
+    let primary = classify_primary(rel, theory, index_to_info);
+    let ctx_ty: TokenStream = match theory.context_ty {
+        Some(path) => path.parse().unwrap(),
+        None => quote! { () },
+    };
 
     let col_ty = rel
         .columns
@@ -90,88 +130,207 @@ pub(crate) fn codegen_table_relation(
         .collect_vec();
     let all_cols = rel.columns.enumerate().map(ident::column).collect_vec();
 
-    let extract_impl = {
-        let mut implementation = quote!();
+    // Secondary NonFd indexes (every NonFd index with non-empty value_columns).
+    let secondary_non_fds: Vec<(
+        IndexId,
+        &BTreeSet<ColumnId>,
+        &BTreeSet<ColumnId>,
+        &IndexInfo,
+    )> = index_to_info
+        .iter_enumerate()
+        .filter_map(|(id, info)| match info {
+            IndexInfo::NonFd {
+                key_columns,
+                value_columns,
+            } if !value_columns.is_empty() => Some((id, key_columns, value_columns, info)),
+            _ => None,
+        })
+        .collect();
 
-        if let RelationKind::Table {
-            index_to_info,
-            extract_cost: Some(_),
-            ..
-        } = &rel.kind
-        {
-            for info in index_to_info {
-                let IndexInfo::Fd {
-                    key_columns,
-                    value_columns,
-                    generate_check_value_subsets: _,
-                } = info
-                else {
-                    continue;
-                };
+    let secondary_fields: Vec<TokenStream> = secondary_non_fds
+        .iter()
+        .map(|(_, key_columns, value_columns, info)| {
+            let key_ty = key_columns
+                .iter()
+                .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]));
+            let val_ty = value_columns
+                .iter()
+                .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]));
+            let field = ident::index_field(info);
+            let flag = ident::deferred_flag_index(info);
+            quote! {
+                #field: runtime::IndexedSortedList<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp,)>,
+                #flag: bool,
+            }
+        })
+        .collect();
 
-                if value_columns.len() != 1 {
-                    continue;
+    let secondary_field_idents: Vec<_> = secondary_non_fds
+        .iter()
+        .map(|(_, _, _, info)| ident::index_field(info))
+        .collect();
+    let secondary_deferred_flags: Vec<_> = secondary_non_fds
+        .iter()
+        .map(|(_, _, _, info)| ident::deferred_flag_index(info))
+        .collect();
+    let secondary_deferred_fns: Vec<_> = secondary_non_fds
+        .iter()
+        .map(|(_, _, _, info)| ident::deferred_update_index(info))
+        .collect();
+
+    let serde_map = crate::codegen::serde_map_attr();
+    let primary_fields = match primary {
+        PrimaryKind::UnarySymbolicFd { .. } => {
+            let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+            let v_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(1)]]);
+            if can_subsume {
+                quote! {
+                    fd_vec: Vec<Option<(#v_ty, TimeStamp, bool,)>>,
+                    live_keys: Vec<#k_ty>,
                 }
-
-                let value_columns: Vec<ColumnId> = value_columns.iter().map(|x| *x.0).collect();
-
-                let &[out_col] = value_columns.as_slice() else {
-                    continue;
-                };
-
-                let is_symbolic =
-                    |x: ColumnId| theory.types[rel.columns[x]].kind == TypeKind::Symbolic;
-                if !is_symbolic(out_col) {
-                    continue;
+            } else {
+                quote! {
+                    fd_vec: Vec<Option<(#v_ty, TimeStamp,)>>,
+                    live_keys: Vec<#k_ty>,
                 }
-                let index_ident = ident::index_field(info);
-                let rel_ty = ident::rel_enode_ty(rel);
-
-                let key_idents = key_columns.iter().copied().map(ident::column).collect_vec();
-
-                implementation = if can_subsume {
-                    quote! {
-                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
-                            for (&(#(#key_idents,)*), &(value, _timestamp, subsumed,)) in self.#index_ident.iter() {
-                                if !subsumed {
-                                    out.push((Enode::#rel_ty(#(#key_idents.into(),)*), value.into()))
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    quote! {
-                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
-                            for (&(#(#key_idents,)*), &(value, _timestamp,)) in self.#index_ident.iter() {
-                                out.push((Enode::#rel_ty(#(#key_idents.into(),)*), value.into()))
-                            }
-                        }
-                    }
-                };
             }
         }
-
-        implementation
+        PrimaryKind::HashMapFd {
+            primary_index,
+            key_columns,
+            value_columns,
+            ..
+        } => {
+            let key_ty = key_columns
+                .iter()
+                .map(|col| ident::type_ty(&theory.types[rel.columns[col]]));
+            let val_ty = value_columns
+                .iter()
+                .map(|(col, _)| ident::type_ty(&theory.types[rel.columns[col]]));
+            let field = ident::index_field(&index_to_info[primary_index]);
+            if can_subsume {
+                quote! {
+                    #serde_map
+                    #field: runtime::HashMap<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp, bool,)>,
+                }
+            } else {
+                quote! {
+                    #serde_map
+                    #field: runtime::HashMap<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp,)>,
+                }
+            }
+        }
+        PrimaryKind::UnarySymbolicRel { .. } => {
+            let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+            quote! {
+                present: Vec<TimeStamp>,
+                live_keys: Vec<#k_ty>,
+            }
+        }
+        PrimaryKind::HashMapRel { .. } => {
+            quote! {
+                #serde_map
+                primary_set: runtime::HashMap<(#(#col_ty,)*), TimeStamp>,
+            }
+        }
     };
+
+    let primary_clear = match primary {
+        PrimaryKind::UnarySymbolicFd { .. } => quote! {
+            self.fd_vec.clear();
+            self.live_keys.clear();
+        },
+        PrimaryKind::HashMapFd { primary_index, .. } => {
+            let field = ident::index_field(&index_to_info[primary_index]);
+            quote! { self.#field.clear(); }
+        }
+        PrimaryKind::UnarySymbolicRel { .. } => quote! {
+            self.present.clear();
+            self.live_keys.clear();
+        },
+        PrimaryKind::HashMapRel { .. } => quote! {
+            self.primary_set.clear();
+        },
+    };
+
+    let uf_num_uprooted_at_latest_retain = rel
+        .columns
+        .iter()
+        .map(|ty| ident::type_num_uprooted_at_latest_retain(&theory.types[ty]))
+        .unique()
+        .collect_vec();
+
+    let query_functions: TokenStream = index_to_info
+        .iter_enumerate()
+        .map(|(idx_id, index)| per_index(rel, theory, idx_id, index, primary, can_subsume))
+        .collect();
+
+    let secondary_deferred_methods: TokenStream = secondary_non_fds
+        .iter()
+        .map(|(_, key_columns, value_columns, info)| {
+            codegen_secondary_deferred_method(rel, theory, key_columns, value_columns, info)
+        })
+        .collect();
+
+    let (update_impl, subsume_field, subsume_method, delete_field, delete_method, relation_extras) =
+        codegen_update_and_extras(
+            rel,
+            theory,
+            index_to_info,
+            primary,
+            can_subsume,
+            can_delete,
+            &ctx_ty,
+            &secondary_deferred_flags,
+            &secondary_deferred_fns,
+        );
+
+    let (extract_impl, for_each_enode_method) = codegen_serialize(
+        rel,
+        theory,
+        index_to_info,
+        primary,
+        can_subsume,
+        extractable,
+    );
+
+    let clear_pending_subsumes = if can_subsume {
+        quote! { self.pending_subsumes.clear(); }
+    } else {
+        quote! {}
+    };
+    let clear_pending_deletes = if can_delete
+        && matches!(
+            primary,
+            PrimaryKind::UnarySymbolicRel { .. } | PrimaryKind::HashMapRel { .. }
+        ) {
+        quote! { self.pending_deletes.clear(); }
+    } else {
+        quote! {}
+    };
+
     let serde_attr = crate::codegen::serde_derive();
+
     quote! {
         #[allow(unreachable_pub, unnameable_types)]
         #[derive(Clone, Debug, Default)]
         #serde_attr
         pub struct #rel_ty {
             new: Vec<<Self as Relation>::Row>,
-            // all is just scratch space to construct indexes
             all: Vec<(#(#col_ty,)* TimeStamp,)>,
-            #(#index_fields,)*
+            by_ts: Vec<(TimeStamp, <Self as Relation>::Row)>,
+            #primary_fields
+            #(#secondary_fields)*
             #subsume_field
             #delete_field
             #(#uf_num_uprooted_at_latest_retain: usize,)*
             dirty: bool,
-            deferred: bool,
+            all_needs_rebuild: bool,
         }
         impl Relation for #rel_ty {
             type Row = (#(#col_ty,)*);
             type Unification = Unification;
+            type Context = #ctx_ty;
             type Enode = Enode;
             type Eclass = Eclass;
 
@@ -180,11 +339,25 @@ pub(crate) fn codegen_table_relation(
             fn new() -> Self {
                 Self::default()
             }
+            fn clear(&mut self) {
+                self.new.clear();
+                self.all.clear();
+                self.by_ts.clear();
+                #primary_clear
+                #(self.#secondary_field_idents.clear();)*
+                #(self.#secondary_deferred_flags = false;)*
+                #clear_pending_subsumes
+                #clear_pending_deletes
+                #(self.#uf_num_uprooted_at_latest_retain = 0;)*
+                self.dirty = false;
+                self.all_needs_rebuild = false;
+            }
             fn has_new(&self) -> bool {
                 !self.new.is_empty()
             }
             fn clear_new(&mut self) {
                 self.new.clear();
+                self.all_needs_rebuild = false;
             }
             fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
                 self.new.iter().copied()
@@ -205,9 +378,8 @@ pub(crate) fn codegen_table_relation(
                 let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
                 let slow_iter = (!empty && !fast)
                     .then(|| {
-                        self.all.iter().copied().filter_map(move |(#(#all_cols,)* timestamp,)| {
-                            (timestamp > since).then_some((#(#all_cols,)*))
-                        })
+                        let start = self.by_ts.partition_point(|&(ts, _)| ts <= since);
+                        self.by_ts[start..].iter().copied().map(|(_, row)| row)
                     })
                     .into_iter()
                     .flatten();
@@ -219,169 +391,716 @@ pub(crate) fn codegen_table_relation(
             #update_impl
             #extract_impl
         }
+        #[allow(unreachable_pub)]
         impl #rel_ty {
             #subsume_method
             #delete_method
+            #relation_extras
+            #for_each_enode_method
+            #secondary_deferred_methods
             #query_functions
         }
     }
 }
 
-// cases:
-//
-// Math -> Math (run in update_begin, fixpoint)
-// Math -> i64  (bump/panic in update_finalize)
-// i64  -> Math (run in update_begin, bump in update_finalize)
-// i64  -> i64  ()
-
-// assume multi FD is only when we have EClass -> EClass
-// i64 <-> EClass only possible when there is no lattice.
-
-//
-// Primary FD (primary FD is the "source of truth" for the relation)
-//
-//                 | (Math, *) -> Math       | (Math,*) -> lattice(i64)      | i64 -> Math                   | i64 -> lattice(i64)   | (i64, i64)        | (i64, Math)
-// ----------------|-------------------------|-------------------------------|-------------------------------|-----------------------|-------------------|----------------
-// update_begin    | put insertions in FD    | put insertions in FD          | put insertions in FD          | put insertions in FD  |                   |
-// ----------------|-------------------------|-------------------------------|-------------------------------|-----------------------|-------------------|----------------
-// update          | retain canonical        | (can not unify at this point) | (can not unify at this point) |                       |                   |
-//                 | re-insert non-canonical | run in update to simplify     | run in update to simplify     |                       |                   |
-// ----------------|-------------------------|-------------------------------|-------------------------------|-----------------------|-------------------|----------------
-// update_finalize |                         |                               |                               |                       | insert/sort/dedup | insert/sort/dedup
-//                 |                         |                               |                               |                       |                   | canonicalize in-place
-//
-// post work:
-// fill all/new from FD
-// reconstruct non-fd
-
-// TODO: relations such as (i64, i64) should have incremental/persistent indexes, since elements
-// will never be removed from them.
-
-fn update_with_category(
+fn codegen_serialize(
     rel: &RelationData,
     theory: &Theory,
     index_to_info: &TVec<IndexId, IndexInfo>,
+    primary: PrimaryKind<'_>,
     can_subsume: bool,
-    can_delete: bool,
-) -> (TokenStream, TokenStream, TokenStream, TokenStream, TokenStream) {
-    /// Classify the primary index.
-    /// In the case of relations, it is the relation that contains ALL.
-    #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-    enum PrimaryCategory<'a> {
-        /// `(Math, *) -> Math`
-        EclassToEclass(&'a BTreeSet<ColumnId>, &'a BTreeMap<ColumnId, MergeTy>),
-        /// `(Math, *) -> lattice(i64)` (unsupported)
-        EclassToLattice(&'a BTreeSet<ColumnId>, &'a BTreeMap<ColumnId, MergeTy>),
-        /// `i64 -> Math`
-        PrimitiveToEclass(&'a BTreeSet<ColumnId>, &'a BTreeMap<ColumnId, MergeTy>),
-        /// `i64 -> lattice(i64)` (maybe supported?)
-        PrimitiveToLattice(&'a BTreeSet<ColumnId>, &'a BTreeMap<ColumnId, MergeTy>),
-        /// `(i64, i64)`
-        PrimitiveRelation(&'a BTreeSet<ColumnId>),
-        /// `(Math, *)`
-        EclassRelation(&'a BTreeSet<ColumnId>),
+    extractable: bool,
+) -> (TokenStream, TokenStream) {
+    if !extractable {
+        return (quote!(), quote!());
     }
-    use PrimaryCategory::{
-        EclassRelation, EclassToEclass, EclassToLattice, PrimitiveRelation, PrimitiveToEclass,
-        PrimitiveToLattice,
-    };
-
     let is_symbolic = |x: ColumnId| theory.types[rel.columns[x]].kind == TypeKind::Symbolic;
+    let rel_ty = ident::rel_enode_ty(rel);
 
-    let (primary_index, classification): (IndexId, PrimaryCategory<'_>) = {
-        let mut fd_indexes: Vec<(
-            IndexId,
-            &BTreeSet<ColumnId>,
-            &BTreeMap<ColumnId, MergeTy>,
-            &BTreeSet<BTreeSet<ColumnId>>,
-        )> = vec![];
-        let mut non_fd_indexes: Vec<(IndexId, &BTreeSet<ColumnId>, &BTreeSet<ColumnId>)> = vec![];
-        for (id, index) in index_to_info.iter_enumerate() {
-            match index {
-                IndexInfo::Fd {
-                    key_columns,
-                    value_columns,
-                    generate_check_value_subsets,
-                } => {
-                    fd_indexes.push((id, key_columns, value_columns, generate_check_value_subsets));
-                }
-                IndexInfo::NonFd {
-                    key_columns,
-                    value_columns,
-                } => {
-                    non_fd_indexes.push((id, key_columns, value_columns));
-                }
+    match primary {
+        PrimaryKind::UnarySymbolicFd {
+            val_is_symbolic: true,
+            ..
+        } => {
+            let out_type = &theory.types[rel.columns[ColumnId(1)]];
+            let out_ty = ident::type_ty(out_type);
+            let sort_enode_ty = ident::sort_enode_ty(out_type);
+            if can_subsume {
+                (
+                    quote! {
+                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
+                            for &x0 in &self.live_keys {
+                                if let Some((value, _timestamp, subsumed,)) = self.fd_vec[x0.0 as usize] {
+                                    if !subsumed {
+                                        out.push((Enode::#rel_ty(x0.into()), value.into()));
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    quote! {
+                        #[allow(dead_code)]
+                        pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
+                            for &x0 in &self.live_keys {
+                                if let Some((value, _timestamp, subsumed,)) = self.fd_vec[x0.0 as usize] {
+                                    if !subsumed {
+                                        f(value, #sort_enode_ty::#rel_ty(x0));
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
+            } else {
+                (
+                    quote! {
+                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
+                            for &x0 in &self.live_keys {
+                                if let Some((value, _timestamp,)) = self.fd_vec[x0.0 as usize] {
+                                    out.push((Enode::#rel_ty(x0.into()), value.into()));
+                                }
+                            }
+                        }
+                    },
+                    quote! {
+                        #[allow(dead_code)]
+                        pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
+                            for &x0 in &self.live_keys {
+                                if let Some((value, _timestamp,)) = self.fd_vec[x0.0 as usize] {
+                                    f(value, #sort_enode_ty::#rel_ty(x0));
+                                }
+                            }
+                        }
+                    },
+                )
             }
         }
-
-        match fd_indexes.as_slice() {
-            &[(id, key_columns, value_columns, _generate_check_value_subsets)] => {
-                let key_has_symbolic = key_columns.iter().copied().any(is_symbolic);
-                let value_has_symbolic = value_columns.keys().copied().any(is_symbolic);
-
-                let category = match (key_has_symbolic, value_has_symbolic) {
-                    (true, true) => EclassToEclass(key_columns, value_columns),
-                    (true, false) => EclassToLattice(key_columns, value_columns),
-                    (false, true) => PrimitiveToEclass(key_columns, value_columns),
-                    (false, false) => PrimitiveToLattice(key_columns, value_columns),
-                };
-
-                (id, category)
+        PrimaryKind::HashMapFd {
+            primary_index,
+            key_columns,
+            value_columns,
+            ..
+        } if value_columns.len() == 1 => {
+            let out_col = *value_columns.keys().next().unwrap();
+            if !is_symbolic(out_col) {
+                return (quote!(), quote!());
             }
-            [] => {
-                let Some((id, key_columns, _value_columns)) = non_fd_indexes
-                    .iter()
-                    .copied()
-                    .find(|&(_id, _key_columns, value_columns)| value_columns.is_empty())
-                else {
-                    panic!("if there is no FD index we need some \"all\" index");
-                };
+            let out_type = &theory.types[rel.columns[out_col]];
+            let out_ty = ident::type_ty(out_type);
+            let sort_enode_ty = ident::sort_enode_ty(out_type);
+            let index_ident = ident::index_field(&index_to_info[primary_index]);
+            let key_idents = key_columns.iter().copied().map(ident::column).collect_vec();
+            if can_subsume {
+                (
+                    quote! {
+                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
+                            for (&(#(#key_idents,)*), &(value, _timestamp, subsumed,)) in self.#index_ident.iter() {
+                                if !subsumed {
+                                    out.push((Enode::#rel_ty(#(#key_idents.into(),)*), value.into()));
+                                }
+                            }
+                        }
+                    },
+                    quote! {
+                        #[allow(dead_code)]
+                        pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
+                            for (&(#(#key_idents,)*), &(value, _timestamp, subsumed,)) in self.#index_ident.iter() {
+                                if !subsumed {
+                                    f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
+                                }
+                            }
+                        }
+                    },
+                )
+            } else {
+                (
+                    quote! {
+                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
+                            for (&(#(#key_idents,)*), &(value, _timestamp,)) in self.#index_ident.iter() {
+                                out.push((Enode::#rel_ty(#(#key_idents.into(),)*), value.into()));
+                            }
+                        }
+                    },
+                    quote! {
+                        #[allow(dead_code)]
+                        pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
+                            for (&(#(#key_idents,)*), &(value, _timestamp,)) in self.#index_ident.iter() {
+                                f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
+                            }
+                        }
+                    },
+                )
+            }
+        }
+        _ => (quote!(), quote!()),
+    }
+}
 
-                if key_columns.iter().copied().any(is_symbolic) {
-                    (id, EclassRelation(key_columns))
-                } else {
-                    (id, PrimitiveRelation(key_columns))
-                }
-            }
-            [..] => {
-                panic!("TODO: implement multiple FD, it is sound if we have Eclass -> Eclass")
-            }
+fn codegen_secondary_deferred_method(
+    rel: &RelationData,
+    theory: &Theory,
+    key_columns: &BTreeSet<ColumnId>,
+    value_columns: &BTreeSet<ColumnId>,
+    info: &IndexInfo,
+) -> TokenStream {
+    let key_ident = key_columns.iter().copied().map(ident::column).collect_vec();
+    let value_ident = value_columns
+        .iter()
+        .copied()
+        .map(ident::column)
+        .collect_vec();
+    let columns = rel.columns.enumerate().map(ident::column).collect_vec();
+
+    let all_repr_u32 = rel.columns.iter().all(|&ty| theory.types[ty].is_repr_u32());
+
+    let sort_impl = if key_columns.is_empty() {
+        quote! {}
+    } else if all_repr_u32 && rel.columns.len() <= 4 {
+        let mut is_key_col = tvec![false; rel.columns.len()];
+        for c in key_columns {
+            is_key_col[*c] = true;
+        }
+        let bit_pattern: String = is_key_col
+            .iter()
+            .copied()
+            .map(|x| if x { '1' } else { '0' })
+            .collect();
+        let row_ident = format_ident!("RowSort{bit_pattern}");
+        if bit_pattern.chars().any(|c| c == '1') {
+            quote! { <#row_ident<()>>::sort(&mut self.all); }
+        } else {
+            quote! {}
+        }
+    } else {
+        quote! {
+            self.all.sort_unstable_by_key(|&(#(#columns,)* _timestamp,)| (#(#key_ident,)*));
         }
     };
 
-    let find_cols = |x: Box<dyn Iterator<Item = ColumnId>>| -> Vec<TokenStream> {
-        x.map(|x| {
-            let ty = &theory.types[rel.columns[x]];
-            let col_ident = ident::column(x);
+    let field = ident::index_field(info);
+    let flag = ident::deferred_flag_index(info);
+    let fn_ident = ident::deferred_update_index(info);
+
+    quote! {
+        #[allow(dead_code)]
+        pub(crate) fn #fn_ident(&mut self) {
+            if self.#flag {
+                self.#flag = false;
+                #sort_impl
+                self.#field.reconstruct(
+                    &mut self.all,
+                    |(#(#columns,)* _timestamp,)| (#(#key_ident,)*),
+                    |(#(#columns,)* timestamp,)| (#(#value_ident,)* timestamp,),
+                );
+            }
+        }
+    }
+}
+
+fn find_col_expr(rel: &RelationData, theory: &Theory, col: ColumnId) -> TokenStream {
+    let ty = &theory.types[rel.columns[col]];
+    let col_ident = ident::column(col);
+    match ty.kind {
+        TypeKind::Symbolic => {
+            let uf_ident = ident::type_uf(ty);
+            quote!(uf.#uf_ident.find(#col_ident))
+        }
+        TypeKind::Primitive { .. } => quote!(#col_ident),
+    }
+}
+
+fn codegen_merge_stmt(
+    rel: &RelationData,
+    theory: &Theory,
+    column: ColumnId,
+    merge: &MergeTy,
+    sym_key_tagged: &[TokenStream],
+) -> TokenStream {
+    let val_y = ident::column_alt(column);
+    let val_x = ident::column(column);
+    let table_name = rel.name;
+    match merge {
+        MergeTy::Union => {
+            let ty = &theory.types[rel.columns[column]];
+            let uf = ident::type_uf(ty);
+            let out_sort = ty.name;
+            quote! {
+                let old_val = *#val_y;
+                if uf.explain.is_some() {
+                    let __rx = uf.#uf.find(#val_x);
+                    let __ry = uf.#uf.find(old_val);
+                    if __rx != __ry {
+                        if let Some(__ex) = &mut uf.explain {
+                            __ex.record_congruence(
+                                #table_name,
+                                #out_sort,
+                                runtime::explain::hash_key(&__canon_key),
+                                vec![#(#sym_key_tagged,)*],
+                                #val_x.inner(),
+                                old_val.inner(),
+                            );
+                        }
+                    }
+                }
+                let changed = changed | (old_val != uf.#uf.union_mut(&mut #val_x, #val_y));
+            }
+        }
+        MergeTy::Panic => {
+            let ty = &theory.types[rel.columns[column]];
             match ty.kind {
                 TypeKind::Symbolic => {
-                    let uf_ident = ident::type_uf(ty);
-                    quote!(uf.#uf_ident.find(#col_ident))
+                    let uf = ident::type_uf(ty);
+                    quote! {
+                        if *#val_y != uf.#uf.find(#val_x) {
+                            panic!("panic merge");
+                        }
+                    }
                 }
-                TypeKind::Primitive { type_path: _ } => {
-                    quote!(#col_ident)
+                TypeKind::Primitive { .. } => {
+                    quote! {
+                        if *#val_y != #val_x {
+                            panic!("panic merge");
+                        }
+                    }
                 }
             }
+        }
+        MergeTy::Lattice { call } => {
+            let relation = theory.relations[*call].as_ref().unwrap();
+            let RelationKind::Primitive {
+                takes_uf,
+                ctx_kind,
+                return_kind,
+                ..
+            } = relation.kind
+            else {
+                panic!("lattice function is not primitive?")
+            };
+            let fn_ident = format_ident!("{}", relation.name);
+            let uf_arg = takes_uf.then(|| quote!(uf));
+            let inputs = [quote!(*#val_y), quote!(#val_x)];
+            let call_expr = query::prim_call_expr(&fn_ident, uf_arg, ctx_kind, &inputs);
+            let bind_new = match return_kind {
+                PrimReturnKind::Iter => quote! { let (new_val,) = #call_expr.next().unwrap(); },
+                PrimReturnKind::OptionVal => quote! { let new_val = #call_expr.unwrap(); },
+                PrimReturnKind::DirectVal => quote! { let new_val = #call_expr; },
+                PrimReturnKind::TupleVal => quote! { let (new_val,) = #call_expr; },
+                PrimReturnKind::BoolPred => {
+                    panic!("predicate primitive cannot be used as lattice merge")
+                }
+            };
+            quote! {
+                let old_val = *#val_y;
+                #bind_new
+                *#val_y = new_val;
+                #val_x = new_val;
+                let changed = changed | (old_val != new_val);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn codegen_update_and_extras(
+    rel: &RelationData,
+    theory: &Theory,
+    index_to_info: &TVec<IndexId, IndexInfo>,
+    primary: PrimaryKind<'_>,
+    can_subsume: bool,
+    can_delete: bool,
+    ctx_ty: &TokenStream,
+    secondary_deferred_flags: &[syn::Ident],
+    secondary_deferred_fns: &[syn::Ident],
+) -> (
+    TokenStream,
+    TokenStream,
+    TokenStream,
+    TokenStream,
+    TokenStream,
+    TokenStream,
+) {
+    let columns = rel.columns.enumerate().map(ident::column).collect_vec();
+    let cols_find = rel
+        .columns
+        .enumerate()
+        .map(|c| find_col_expr(rel, theory, c))
+        .collect_vec();
+
+    let reset_num_uprooted: TokenStream = rel
+        .columns
+        .iter()
+        .unique()
+        .filter_map(|ty| {
+            let type_ = &theory.types[ty];
+            (type_.kind == TypeKind::Symbolic).then(|| {
+                let latest = ident::type_num_uprooted_at_latest_retain(type_);
+                quote! { self.#latest = 0; }
+            })
         })
-        .collect_vec()
+        .collect();
+
+    let sort_new_impl = if rel.can_radix_sort_new(&theory.types) {
+        quote! { RadixSortable::wrap(&mut self.new).voracious_sort(); }
+    } else {
+        quote! { self.new.sort_unstable(); }
     };
 
-    let update_begin_impl = match classification {
-        EclassToEclass(key_columns, value_columns)
-        | EclassToLattice(key_columns, value_columns)
-        | PrimitiveToEclass(key_columns, value_columns)
-        | PrimitiveToLattice(key_columns, value_columns) => {
-            let columns = rel.columns.enumerate().map(ident::column).collect_vec();
+    let debug_invariants = quote! {
+        if runtime::DEBUG_INVARIANTS {
+            self.new.iter().for_each(|&(#(#columns,)*)| {
+                assert_eq!((#(#columns,)*), (#(#cols_find,)*), "new is canonical");
+            });
 
+            let mut new_chk = self.new.clone();
+            new_chk.sort();
+            new_chk.dedup();
+            assert_eq!(new_chk.len(), self.new.len(), "new only has unique elements");
+
+            self.all.iter().for_each(|&(#(#columns,)* _timestamp)| {
+                assert_eq!((#(#columns,)*), (#(#cols_find,)*), "all is canonical");
+            });
+
+            let mut all_chk: Vec<_> = self.all.iter().map(|&(#(#columns,)* _timestamp)| (#(#columns,)*)).collect();
+            all_chk.sort();
+            all_chk.dedup();
+            assert_eq!(all_chk.len(), self.all.len(), "all only has unique elements");
+
+            assert_eq!(self.by_ts.len(), self.all.len(), "by_ts length matches all");
+            assert!(self.by_ts.is_sorted_by_key(|&(ts, _)| ts.0), "by_ts is sorted by timestamp");
+        }
+    };
+
+    let (no_fresh_uprooted, update_num_uprooted): (Vec<_>, Vec<_>) = rel
+        .columns
+        .iter()
+        .unique()
+        .filter_map(|ty| {
+            let type_ = &theory.types[ty];
+            (type_.kind == TypeKind::Symbolic).then(|| {
+                let latest = ident::type_num_uprooted_at_latest_retain(type_);
+                let uf = ident::type_uf(type_);
+                (
+                    quote!(self.#latest == uf.#uf.num_uprooted()),
+                    quote!(self.#latest = uf.#uf.num_uprooted();),
+                )
+            })
+        })
+        .collect();
+    let no_fresh_uprooted = no_fresh_uprooted
+        .into_iter()
+        .reduce(|a, b| quote! { #a && #b })
+        .unwrap_or(quote! { true });
+
+    let table_name = rel.name;
+
+    let (
+        update_begin_impl,
+        update_impl,
+        update_finalize_impl,
+        subsume_field,
+        subsume_method,
+        delete_field,
+        delete_method,
+        relation_extras,
+    ) = match primary {
+        PrimaryKind::UnarySymbolicFd {
+            merge,
+            val_is_symbolic,
+            ..
+        } => {
+            let k_type = &theory.types[rel.columns[ColumnId(0)]];
+            let k_ty = ident::type_ty(k_type);
+            let k_uf = ident::type_uf(k_type);
+            let k_sort = k_type.name;
+            let find_v = find_col_expr(rel, theory, ColumnId(1));
+            let has_union_merge = matches!(merge, MergeTy::Union);
+            let sym_key_tagged = [quote! { runtime::explain::TaggedId::new(#k_sort, k.inner()) }];
+            let merge_stmt = codegen_merge_stmt(rel, theory, ColumnId(1), merge, &sym_key_tagged);
+
+            let occ_pat = if can_subsume {
+                quote! { (y1, timestamp, _subsumed,) }
+            } else {
+                quote! { (y1, timestamp,) }
+            };
+            let vac_val = if can_subsume {
+                quote! { (v, latest_timestamp, false,) }
+            } else {
+                quote! { (v, latest_timestamp,) }
+            };
+            let register_vacant_explain = if has_union_merge {
+                quote! {
+                    if let Some(__ex) = &mut uf.explain {
+                        __ex.register_row(
+                            #table_name,
+                            runtime::explain::hash_key(&__canon_key),
+                            vec![#(#sym_key_tagged,)*],
+                            v.inner(),
+                        );
+                    }
+                }
+            } else {
+                quote! {}
+            };
+
+            let update_begin = quote! {
+                for &(x0, mut x1) in insertions {
+                    let k = uf.#k_uf.find(x0);
+                    let __canon_key = (k,);
+                    let k_idx = k.0 as usize;
+                    if k_idx >= self.fd_vec.len() {
+                        self.fd_vec.resize(k_idx + 1, None);
+                    }
+                    if let Some(#occ_pat) = &mut self.fd_vec[k_idx] {
+                        let changed = false;
+                        #merge_stmt
+                        if changed {
+                            *timestamp = latest_timestamp;
+                            self.dirty = true;
+                            self.all_needs_rebuild = true;
+                        }
+                    } else {
+                        let v = #find_v;
+                        #register_vacant_explain
+                        self.fd_vec[k_idx] = Some(#vac_val);
+                        self.live_keys.push(k);
+                        if !self.all_needs_rebuild {
+                            self.new.push((k, v));
+                        }
+                        self.dirty = true;
+                    }
+                }
+            };
+
+            let v_is_root = if val_is_symbolic {
+                let v_uf = ident::type_uf(&theory.types[rel.columns[ColumnId(1)]]);
+                quote! { uf.#v_uf.is_root_mut(&mut x1_cur) }
+            } else {
+                quote! { true }
+            };
+
+            let (capture_orig_hash, stage_uprooted_explain, clear_staged_explain) =
+                if has_union_merge {
+                    (
+                        quote! {
+                            let __orig_key_hash = if uf.explain.is_some() {
+                                Some(runtime::explain::hash_key(&(x0,)))
+                            } else {
+                                None
+                            };
+                        },
+                        quote! {
+                            if let Some(__h) = __orig_key_hash {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.stage_uprooted(#table_name, __h, x1_cur.inner());
+                                }
+                            }
+                        },
+                        quote! {
+                            if let Some(__ex) = &mut uf.explain {
+                                __ex.clear_staged(#table_name);
+                            }
+                        },
+                    )
+                } else {
+                    (quote! {}, quote! {}, quote! {})
+                };
+
+            let retain_body = if can_subsume {
+                quote! {
+                    let mut x0_cur = x0;
+                    let (mut x1_cur, _ts, subsumed,) = self.fd_vec[x0.0 as usize].unwrap();
+                    #capture_orig_hash
+                    if uf.#k_uf.is_root_mut(&mut x0_cur) & #v_is_root {
+                        true
+                    } else {
+                        #stage_uprooted_explain
+                        self.fd_vec[x0.0 as usize] = None;
+                        insertions.push((x0_cur, x1_cur));
+                        if subsumed {
+                            self.pending_subsumes.push((x0_cur,));
+                        }
+                        false
+                    }
+                }
+            } else {
+                quote! {
+                    let mut x0_cur = x0;
+                    let (mut x1_cur, _ts,) = self.fd_vec[x0.0 as usize].unwrap();
+                    #capture_orig_hash
+                    if uf.#k_uf.is_root_mut(&mut x0_cur) & #v_is_root {
+                        true
+                    } else {
+                        #stage_uprooted_explain
+                        self.fd_vec[x0.0 as usize] = None;
+                        insertions.push((x0_cur, x1_cur));
+                        false
+                    }
+                }
+            };
+
+            let update = quote! {
+                if #no_fresh_uprooted {
+                    return false;
+                }
+                let offset = insertions.len();
+                #(#update_num_uprooted)*
+                self.live_keys.retain(|&x0| { #retain_body });
+                if insertions.len() > offset {
+                    self.dirty = true;
+                    self.all_needs_rebuild = true;
+                    self.update_begin(&insertions[offset..], uf, ctx, latest_timestamp);
+                    #clear_staged_explain
+                    true
+                } else {
+                    false
+                }
+            };
+
+            let rebuild_body = if can_subsume {
+                quote! {
+                    for &x0 in &self.live_keys {
+                        let (x1, timestamp, subsumed,) = self.fd_vec[x0.0 as usize].unwrap();
+                        if !subsumed {
+                            if timestamp == latest_timestamp {
+                                self.new.push((x0, x1));
+                            }
+                            self.all.push((x0, x1, timestamp,));
+                        }
+                    }
+                }
+            } else {
+                quote! {
+                    for &x0 in &self.live_keys {
+                        let (x1, timestamp,) = self.fd_vec[x0.0 as usize].unwrap();
+                        if timestamp == latest_timestamp {
+                            self.new.push((x0, x1));
+                        }
+                        self.all.push((x0, x1, timestamp,));
+                    }
+                }
+            };
+
+            let update_finalize = quote! {
+                if !self.dirty {
+                    insertions.clear();
+                    #reset_num_uprooted
+                    return;
+                }
+                self.dirty = false;
+                if self.all_needs_rebuild {
+                    self.all_needs_rebuild = false;
+                    self.new.clear();
+                    self.all.clear();
+                    #rebuild_body
+                    #sort_new_impl
+                    self.by_ts.clear();
+                    self.by_ts.extend(self.all.iter().copied().map(|(x0, x1, ts,)| (ts, (x0, x1))));
+                    self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
+                } else {
+                    #sort_new_impl
+                    self.all.extend(self.new.iter().copied().map(|(x0, x1)| (x0, x1, latest_timestamp,)));
+                    self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
+                }
+                insertions.clear();
+                #debug_invariants
+                #(self.#secondary_deferred_flags = true;)*
+                #reset_num_uprooted
+            };
+
+            let (s_field, s_method) = if can_subsume {
+                (
+                    quote! { pending_subsumes: Vec<(#k_ty,)>, },
+                    quote! {
+                        #[allow(unused_variables)]
+                        fn apply_subsumes(
+                            &mut self,
+                            subsumes: &mut Vec<(#k_ty,)>,
+                            uf: &mut Unification,
+                        ) {
+                            for (x0,) in subsumes.drain(..).chain(self.pending_subsumes.drain(..)) {
+                                let k = uf.#k_uf.find(x0);
+                                if let Some(Some((_, _timestamp, subsumed,))) = self.fd_vec.get_mut(k.0 as usize) {
+                                    if !*subsumed {
+                                        *subsumed = true;
+                                        self.dirty = true;
+                                        self.all_needs_rebuild = true;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
+            } else {
+                (quote!(), quote!())
+            };
+
+            let (d_field, d_method) = if can_delete {
+                (
+                    quote! {},
+                    quote! {
+                        #[allow(unused_variables)]
+                        fn apply_deletes(
+                            &mut self,
+                            deletes: &mut Vec<(#k_ty,)>,
+                            uf: &mut Unification,
+                        ) -> bool {
+                            let mut removed = false;
+                            for (x0,) in deletes.drain(..) {
+                                let k = uf.#k_uf.find(x0);
+                                if let Some(slot) = self.fd_vec.get_mut(k.0 as usize) {
+                                    if slot.take().is_some() {
+                                        self.dirty = true;
+                                        self.all_needs_rebuild = true;
+                                        removed = true;
+                                    }
+                                }
+                            }
+                            if removed {
+                                self.live_keys.retain(|&k| self.fd_vec[k.0 as usize].is_some());
+                            }
+                            removed
+                        }
+                    },
+                )
+            } else {
+                (quote!(), quote!())
+            };
+
+            (
+                update_begin,
+                update,
+                update_finalize,
+                s_field,
+                s_method,
+                d_field,
+                d_method,
+                quote!(),
+            )
+        }
+        PrimaryKind::HashMapFd {
+            primary_index,
+            key_columns,
+            value_columns,
+            has_symbolic,
+        } => {
             let field_ident = ident::index_field(&index_to_info[primary_index]);
+            let key_ident = key_columns.iter().copied().map(ident::column).collect_vec();
+            let value_ident = value_columns
+                .keys()
+                .copied()
+                .map(ident::column)
+                .collect_vec();
+            let find_keys = key_columns
+                .iter()
+                .copied()
+                .map(|c| find_col_expr(rel, theory, c))
+                .collect_vec();
+            let find_values = value_columns
+                .keys()
+                .copied()
+                .map(|c| find_col_expr(rel, theory, c))
+                .collect_vec();
 
-            let find_keys = find_cols(Box::new(key_columns.iter().copied()));
-            let find_values = find_cols(Box::new(value_columns.keys().copied()));
-
-            let has_union_merge = value_columns
-                .values()
-                .any(|m| matches!(m, MergeTy::Union));
-            let table_name = rel.name;
             let sym_key_tagged: Vec<TokenStream> = key_columns
                 .iter()
                 .filter_map(|&c| {
@@ -399,117 +1118,27 @@ fn update_with_category(
                 .iter()
                 .find_map(|(&c, m)| matches!(m, MergeTy::Union).then_some(c));
 
-            let merge_expr: TokenStream = {
-                let merge: TokenStream = value_columns
-                    .iter()
-                    .map(|(&column, merge)| match merge {
-                        MergeTy::Union => {
-                            let val_y = ident::column_alt(column);
-                            let val_x = ident::column(column);
-
-                            let ty = &theory.types[rel.columns[column]];
-                            let uf = ident::type_uf(ty);
-                            let out_sort = ty.name;
-                            quote! {
-                                let old_val = *#val_y;
-                                if uf.explain.is_some() {
-                                    let __rx = uf.#uf.find(#val_x);
-                                    let __ry = uf.#uf.find(old_val);
-                                    if __rx != __ry {
-                                        if let Some(__ex) = &mut uf.explain {
-                                            __ex.record_congruence(
-                                                #table_name,
-                                                #out_sort,
-                                                runtime::explain::hash_key(&__canon_key),
-                                                vec![#(#sym_key_tagged,)*],
-                                                #val_x.inner(),
-                                                old_val.inner(),
-                                            );
-                                        }
-                                    }
-                                }
-                                let changed = changed | (old_val != uf.#uf.union_mut(&mut #val_x, #val_y));
-                            }
-                        }
-                        MergeTy::Panic => {
-                            let val_y = ident::column_alt(column);
-                            let val_x = ident::column(column);
-                            let ty = &theory.types[rel.columns[column]];
-                            match ty.kind {
-                                TypeKind::Symbolic => {
-                                    let uf = ident::type_uf(ty);
-                                    quote! {
-                                        if *#val_y != uf.#uf.find(#val_x) {
-                                            panic!("panic merge");
-                                        }
-                                    }
-                                }
-                                TypeKind::Primitive { .. } => {
-                                    quote! {
-                                        if *#val_y != #val_x {
-                                            panic!("panic merge");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        MergeTy::Lattice { call } => {
-                            let val_y = ident::column_alt(column);
-                            let val_x = ident::column(column);
-
-                            let relation = theory.relations[*call].as_ref().unwrap();
-                            let RelationKind::Primitive { takes_uf, .. } = relation.kind else {
-                                panic!("lattice function is not primitive?")
-                            };
-                            let ident = format_ident!("{}", relation.name);
-                            let uf_arg = if takes_uf {
-                                quote!(uf,)
-                            } else {
-                                quote!()
-                            };
-
-                            quote! {
-                                let old_val = *#val_y;
-                                let (new_val,) = #ident(#uf_arg *#val_y, #val_x).next().unwrap();
-                                *#val_y = new_val;
-                                #val_x = new_val;
-                                let changed = changed | (old_val != new_val);
-                            }
-                        },
-                    })
-                    .collect();
-
-                let val_y = value_columns
-                    .keys()
-                    .copied()
-                    .map(ident::column_alt)
-                    .collect_vec();
-                let entry_pat = if can_subsume {
-                    quote! { (#(#val_y,)* timestamp, _subsumed,) }
-                } else {
-                    quote! { (#(#val_y,)* timestamp,) }
-                };
-                quote! {
-                    {
-                        let #entry_pat = entry.get_mut();
-                        let changed = false;
-                        #merge
-                        if changed {
-                            *timestamp = latest_timestamp;
-                            self.dirty = true;
-                        }
-                    }
-                }
-            };
-
-            let vacant_val = if can_subsume {
-                quote! { (#(#find_values,)* latest_timestamp, false,) }
+            let merge_stmts: TokenStream = value_columns
+                .iter()
+                .map(|(&col, merge)| codegen_merge_stmt(rel, theory, col, merge, &sym_key_tagged))
+                .collect();
+            let val_y = value_columns
+                .keys()
+                .copied()
+                .map(ident::column_alt)
+                .collect_vec();
+            let entry_pat = if can_subsume {
+                quote! { (#(#val_y,)* timestamp, _subsumed,) }
             } else {
-                quote! { (#(#find_values,)* latest_timestamp,) }
+                quote! { (#(#val_y,)* timestamp,) }
             };
-
-            let register_vacant_explain = if has_union_merge {
-                let out_ident = ident::column(union_val_col.unwrap());
+            let vacant_val = if can_subsume {
+                quote! { (#(#value_ident,)* latest_timestamp, false,) }
+            } else {
+                quote! { (#(#value_ident,)* latest_timestamp,) }
+            };
+            let register_vacant_explain = if let Some(out_col) = union_val_col {
+                let out_ident = ident::column(out_col);
                 quote! {
                     if let Some(__ex) = &mut uf.explain {
                         __ex.register_row(
@@ -524,61 +1153,35 @@ fn update_with_category(
                 quote! {}
             };
 
-            quote! {
+            let update_begin = quote! {
                 for &(#(mut #columns,)*) in insertions {
-                    let __canon_key = (#(#find_keys,)*);
+                    let (#(#key_ident,)*) = (#(#find_keys,)*);
+                    let __canon_key = (#(#key_ident,)*);
                     match self.#field_ident.entry(__canon_key) {
-                         runtime::HashMapEntry::Occupied(mut entry) => #merge_expr,
-                         runtime::HashMapEntry::Vacant(entry) => {
-                             #register_vacant_explain
-                             entry.insert(#vacant_val);
-                             self.dirty = true;
-                         }
+                        runtime::HashMapEntry::Occupied(mut entry) => {
+                            let #entry_pat = entry.get_mut();
+                            let changed = false;
+                            #merge_stmts
+                            if changed {
+                                *timestamp = latest_timestamp;
+                                self.dirty = true;
+                                self.all_needs_rebuild = true;
+                            }
+                        }
+                        runtime::HashMapEntry::Vacant(entry) => {
+                            let (#(#value_ident,)*) = (#(#find_values,)*);
+                            #register_vacant_explain
+                            entry.insert(#vacant_val);
+                            if !self.all_needs_rebuild {
+                                self.new.push((#(#columns,)*));
+                            }
+                            self.dirty = true;
+                        }
                     }
                 }
-            }
-        }
-        PrimitiveRelation(_key_columns) | EclassRelation(_key_columns) => {
-            quote!(/* intentionally a no-op */)
-        }
-    };
+            };
 
-    let update_impl = {
-        match classification {
-            EclassToEclass(key_columns, value_columns)
-            | EclassToLattice(key_columns, value_columns)
-            | PrimitiveToEclass(key_columns, value_columns) => {
-                let (no_fresh_uprooted, update_num_uprooted): (Vec<_>, Vec<_>) = rel
-                    .columns
-                    .iter()
-                    .unique()
-                    .filter_map(|ty| {
-                        let type_ = &theory.types[ty];
-                        (type_.kind == TypeKind::Symbolic).then(|| {
-                            let latest = ident::type_num_uprooted_at_latest_retain(type_);
-                            let uf = ident::type_uf(type_);
-                            (
-                                quote!(self.#latest == uf.#uf.num_uprooted()),
-                                quote!(self.#latest = uf.#uf.num_uprooted();),
-                            )
-                        })
-                    })
-                    .collect();
-
-                let field_ident = ident::index_field(&index_to_info[primary_index]);
-
-                let no_fresh_uprooted = no_fresh_uprooted
-                    .into_iter()
-                    .reduce(|a, b| quote! {#a && #b})
-                    .unwrap_or(quote! { true });
-
-                let key_ident = key_columns.iter().copied().map(ident::column).collect_vec();
-                let value_ident = value_columns
-                    .keys()
-                    .copied()
-                    .map(ident::column)
-                    .collect_vec();
-
+            let update = if has_symbolic {
                 let is_root = rel
                     .columns
                     .iter_enumerate()
@@ -587,42 +1190,39 @@ fn update_with_category(
                         (type_.kind == TypeKind::Symbolic).then(|| {
                             let uf = ident::type_uf(type_);
                             let col = ident::column(c);
-                            quote! {
-                                uf.#uf.is_root_mut(&mut #col)
-                            }
+                            quote! { uf.#uf.is_root_mut(&mut #col) }
                         })
                     })
                     .reduce(|a, b| quote! { #a & #b })
                     .unwrap_or(quote! { true });
 
-                let columns = rel.columns.enumerate().map(ident::column).collect_vec();
-
-                let union_val_col = value_columns
-                    .iter()
-                    .find_map(|(&c, m)| matches!(m, MergeTy::Union).then_some(c));
-                let table_name = rel.name;
-                let (capture_orig_hash, stage_uprooted_explain) = if let Some(out_col) = union_val_col
-                {
-                    let out_ident = ident::column(out_col);
-                    (
-                        quote! {
-                            let __orig_key_hash = if uf.explain.is_some() {
-                                Some(runtime::explain::hash_key(&(#(#key_ident,)*)))
-                            } else {
-                                None
-                            };
-                        },
-                        quote! {
-                            if let Some(__h) = __orig_key_hash {
-                                if let Some(__ex) = &mut uf.explain {
-                                    __ex.stage_uprooted(#table_name, __h, #out_ident.inner());
+                let (capture_orig_hash, stage_uprooted_explain, clear_staged_explain) =
+                    if let Some(out_col) = union_val_col {
+                        let out_ident = ident::column(out_col);
+                        (
+                            quote! {
+                                let __orig_key_hash = if uf.explain.is_some() {
+                                    Some(runtime::explain::hash_key(&(#(#key_ident,)*)))
+                                } else {
+                                    None
+                                };
+                            },
+                            quote! {
+                                if let Some(__h) = __orig_key_hash {
+                                    if let Some(__ex) = &mut uf.explain {
+                                        __ex.stage_uprooted(#table_name, __h, #out_ident.inner());
+                                    }
                                 }
-                            }
-                        },
-                    )
-                } else {
-                    (quote! {}, quote! {})
-                };
+                            },
+                            quote! {
+                                if let Some(__ex) = &mut uf.explain {
+                                    __ex.clear_staged(#table_name);
+                                }
+                            },
+                        )
+                    } else {
+                        (quote! {}, quote! {}, quote! {})
+                    };
 
                 let retain_impl = if can_subsume {
                     quote! {
@@ -642,7 +1242,7 @@ fn update_with_category(
                     }
                 } else {
                     quote! {
-                        self.#field_ident.retain(|&(#(mut #key_ident,)*), &mut (#(mut #value_ident,)* _timestamp)| {
+                        self.#field_ident.retain(|&(#(mut #key_ident,)*), &mut (#(mut #value_ident,)* _timestamp,)| {
                             #capture_orig_hash
                             if #is_root {
                                 true
@@ -655,434 +1255,82 @@ fn update_with_category(
                     }
                 };
 
-                    let clear_staged_explain = if union_val_col.is_some() {
-                        quote! {
-                            if let Some(__ex) = &mut uf.explain {
-                                __ex.clear_staged(#table_name);
-                            }
-                        }
-                    } else {
-                        quote! {}
-                    };
-
-                    quote! {
+                quote! {
                     if #no_fresh_uprooted {
                         return false;
                     }
                     let offset = insertions.len();
                     #(#update_num_uprooted)*
-
                     #retain_impl
-
                     if insertions.len() > offset {
                         self.dirty = true;
-                        self.update_begin(&insertions[offset..], uf, latest_timestamp);
+                        self.all_needs_rebuild = true;
+                        self.update_begin(&insertions[offset..], uf, ctx, latest_timestamp);
                         #clear_staged_explain
                         true
                     } else {
                         false
                     }
                 }
-            }
-            PrimitiveToLattice(..) | PrimitiveRelation(..) | EclassRelation(..) => {
-                quote! { return false; }
-            }
-        }
-    };
+            } else {
+                quote! { false }
+            };
 
-    let indexes_reconstruct_impl: TokenStream = {
-        index_to_info
-            .iter_enumerate()
-            .filter_map(|(id, info)| {
-                match classification {
-                    EclassToEclass(..)
-                    | EclassToLattice(..)
-                    | PrimitiveToEclass(..)
-                    | PrimitiveToLattice(..) => {
-                        if id == primary_index {
-                            return None;
-                        }
-                    }
-                    PrimitiveRelation(..) | EclassRelation(..) => {}
-                }
-
-                match info {
-                    IndexInfo::Fd { .. } => unreachable!(),
-                    IndexInfo::NonFd {
-                        key_columns,
-                        value_columns,
-                    } => {
-                        let key_ident =
-                            key_columns.iter().copied().map(ident::column).collect_vec();
-                        let value_ident = value_columns
-                            .iter()
-                            .copied()
-                            .map(ident::column)
-                            .collect_vec();
-
-                        let columns = rel.columns.enumerate().map(ident::column).collect_vec();
-
-                        let sort_impl = {
-                            let all_symbolic = rel.columns.enumerate().all(is_symbolic);
-
-                            if key_columns.is_empty() {
-                                quote! {}
-                            } else if all_symbolic && rel.columns.len() <= 3 {
-                                let mut is_key_col = tvec![false; rel.columns.len()];
-                                for c in key_columns {
-                                    is_key_col[*c] = true;
-                                }
-
-                                let bit_pattern: String = is_key_col
-                                    .iter()
-                                    .copied()
-                                    .map(|x| if x { '1' } else { '0' })
-                                    .collect();
-
-                                let row_ident = format_ident!("RowSort{bit_pattern}");
-
-                                if bit_pattern.chars().any(|c| c == '1') {
-                                    quote! {
-                                        <#row_ident<()>>::sort(&mut self.all);
-                                    }
-                                } else {
-                                    // ???
-                                    // this happens in eggcc benchmark for some reason.
-                                    quote! {}
-                                }
-                            } else {
-                                quote! {
-                                    self.all.sort_unstable_by_key(
-                                        |&(#(#columns,)* timestamp,)|
-                                            (#(#key_ident,)*)
-                                    );
-                                }
+            let rebuild_body = if can_subsume {
+                quote! {
+                    for (&(#(#key_ident,)*), &(#(#value_ident,)* timestamp, subsumed,)) in self.#field_ident.iter() {
+                        if !subsumed {
+                            if timestamp == latest_timestamp {
+                                self.new.push((#(#columns,)*));
                             }
-                        };
-
-                        let field = ident::index_field(info);
-
-                        let reconstruct = quote! {
-                            #sort_impl
-
-                            self.#field.reconstruct(
-                                &mut self.all,
-                                |(#(#columns,)* timestamp,)| (#(#key_ident,)*),
-                                |(#(#columns,)* timestamp,)| (#(#value_ident,)* timestamp,),
-                            );
-                        };
-                        Some(reconstruct)
+                            self.all.push((#(#columns,)* timestamp,));
+                        }
                     }
                 }
-            })
-            .collect()
-    };
-
-    let (update_finalize_impl, deferred_update_impl) = {
-        let reset_num_uprooted_at_latest_retain_impl: TokenStream = rel
-            .columns
-            .iter()
-            .unique()
-            .filter_map(|ty| {
-                let type_ = &theory.types[ty];
-                (type_.kind == TypeKind::Symbolic).then(|| {
-                    let latest = ident::type_num_uprooted_at_latest_retain(type_);
-                    quote! { self.#latest = 0; }
-                })
-            })
-            .collect();
-
-        let sort_new_impl = if rel.can_radix_sort_new(&theory.types) {
-            quote! { RadixSortable::wrap(&mut self.new).voracious_sort(); }
-        } else {
-            quote! { self.new.sort_unstable(); }
-        };
-
-        let field_ident = ident::index_field(&index_to_info[primary_index]);
-        let columns = rel.columns.enumerate().map(ident::column).collect_vec();
-        let cols_find = find_cols(Box::new(rel.columns.enumerate()));
-
-        let (prepare_new_and_all_impl, early_return_if_clean) = match classification {
-            EclassToEclass(key_columns, value_columns)
-            | EclassToLattice(key_columns, value_columns)
-            | PrimitiveToEclass(key_columns, value_columns)
-            | PrimitiveToLattice(key_columns, value_columns) => {
-                let key_ident = key_columns.iter().copied().map(ident::column).collect_vec();
-                let value_ident = value_columns
-                    .keys()
-                    .copied()
-                    .map(ident::column)
-                    .collect_vec();
-                let columns = rel.columns.enumerate().map(ident::column).collect_vec();
-
-                let body = if can_subsume {
-                    quote! {
-                        // find is not needed because this index is used for congruence closure
-
-                        self.new.extend(
-                            self.#field_ident.iter()
-                            .filter_map(|(&(#(#key_ident,)*), &(#(#value_ident,)* timestamp, subsumed,))| {
-                                if !subsumed && timestamp == latest_timestamp {
-                                    Some((#(#columns,)*))
-                                } else {
-                                    None
-                                }
-                            })
-                        );
-
-                        #sort_new_impl
-
-                        self.all.clear();
-                        self.all.extend(
-                            self.#field_ident.iter()
-                                .filter_map(|(&(#(#key_ident,)*), &(#(#value_ident,)* timestamp, subsumed,))| {
-                                    (!subsumed).then_some((#(#columns,)* timestamp,))
-                                })
-                        );
-                    }
-                } else {
-                    quote! {
-                        // find is not needed because this index is used for congruence closure
-
-                        self.new.extend(
-                            self.#field_ident.iter()
-                            .filter_map(|(&(#(#key_ident,)*), &(#(#value_ident,)* timestamp,))| {
-                                if timestamp == latest_timestamp {
-                                    Some((#(#columns,)*))
-                                } else {
-                                    None
-                                }
-                            })
-                        );
-
-                        // NOTE: since we get all elements of new from an index, we already know that it is
-                        // deduplicated.
-                        // we get a regression if it is not sorted.
-                        #sort_new_impl
-
-                        // NOTE: we could just reuse the allocation for insertions to maintain all.
-                        // This is canonical because entire index is canonicalized in update() +
-                        // update_begin().
-                        self.all.clear();
-                        self.all.extend(
-                            self.#field_ident.iter()
-                                .map(|(&(#(#key_ident,)*), &(#(#value_ident,)* timestamp,))| (#(#columns,)* timestamp,))
-                        );
-                    }
-                };
-                let guard = quote! {
-                    if !self.dirty {
-                        insertions.clear();
-                        #reset_num_uprooted_at_latest_retain_impl
-                        return;
-                    }
-                    self.dirty = false;
-                };
-                (body, guard)
-            }
-            PrimitiveRelation(key_columns) | EclassRelation(key_columns) => {
-                let key_ident = key_columns.iter().copied().map(ident::column).collect_vec();
-                let is_eclass = matches!(classification, EclassRelation(_));
-
-                let not_in_old = quote! {
-                    !self.#field_ident.contains_key(&(#(#key_ident,)*))
-                };
-
-                let sym_ufs = rel
-                    .columns
-                    .iter()
-                    .unique()
-                    .filter_map(|ty| {
-                        let type_ = &theory.types[ty];
-                        (type_.kind == TypeKind::Symbolic).then(|| ident::type_uf(type_))
-                    })
-                    .collect_vec();
-                let guard = if is_eclass {
-                    if can_delete {
-                        quote! {
-                            let has_uproots = false #(|| uf.#sym_ufs.num_uprooted() > 0)*;
-                            if insertions.is_empty() && !has_uproots && self.pending_deletes.is_empty() {
-                                #reset_num_uprooted_at_latest_retain_impl
-                                return;
-                            }
+            } else {
+                quote! {
+                    for (&(#(#key_ident,)*), &(#(#value_ident,)* timestamp,)) in self.#field_ident.iter() {
+                        if timestamp == latest_timestamp {
+                            self.new.push((#(#columns,)*));
                         }
-                    } else {
-                        quote! {
-                            let has_uproots = false #(|| uf.#sym_ufs.num_uprooted() > 0)*;
-                            if insertions.is_empty() && !has_uproots {
-                                #reset_num_uprooted_at_latest_retain_impl
-                                return;
-                            }
-                        }
+                        self.all.push((#(#columns,)* timestamp,));
                     }
-                } else if can_delete {
-                    quote! {
-                        if insertions.is_empty() && self.pending_deletes.is_empty() {
-                            return;
-                        }
-                    }
-                } else {
-                    quote! {
-                        if insertions.is_empty() {
-                            return;
-                        }
-                    }
-                };
+                }
+            };
 
-                let rebuild_from_old = if is_eclass {
-                    quote! {
-                        let mut any_uprooted = false;
-                        self.all.clear();
-                        for ((#(#columns,)*), (timestamp,)) in self.#field_ident.iter_key_value() {
-                            let canon = (#(#cols_find,)*);
-                            if canon == (#(#columns,)*) {
-                                self.all.push((#(#columns,)* timestamp,));
-                            } else {
-                                any_uprooted = true;
-                                insertions.push(canon);
-                            }
-                        }
-                    }
-                } else {
-                    quote! {
-                        let any_uprooted = false;
-                        self.all.clear();
-                        self.all.extend(
-                            self.#field_ident.iter_key_value().map(|((#(#columns,)*), (timestamp,))| {
-                                (#(#columns,)* timestamp,)
-                            })
-                        );
-                    }
-                };
-
-                let apply_non_fd_deletes = if can_delete {
-                    quote! {
-                        let mut any_deleted = false;
-                        if !self.pending_deletes.is_empty() {
-                            let to_delete: std::collections::BTreeSet<_> = self.pending_deletes.drain(..).collect();
-                            let before_all = self.all.len();
-                            self.all.retain(|&(#(#columns,)* _timestamp,)| !to_delete.contains(&(#(#columns,)*)));
-                            let before_new = self.new.len();
-                            self.new.retain(|row| !to_delete.contains(row));
-                            any_deleted = self.all.len() != before_all || self.new.len() != before_new;
-                        }
-                    }
-                } else {
-                    quote! {
-                        let any_deleted = false;
-                    }
-                };
-
-                let body = quote! {
-                    assert_eq!(self.new.len(), 0);
-                    self.deferred_update();
-
-                    #[cfg(debug_assertions)]
-                    {
-                        let mut old: Vec<_> = self.#field_ident.iter_key_value().map(|((#(#columns,)*), _)| {
-                            (#(#columns,)*)
-                        }).collect();
-                        let n = old.len();
-                        old.sort();
-                        old.dedup();
-
-                        assert_eq!(n, old.len(), "old contains only unique elements");
-                    }
-
-                    #rebuild_from_old
-
-                    self.new.extend(
-                        insertions
-                            .iter()
-                            .map(|&(#(#columns,)*)| (#(#cols_find,)*))
-                            .filter(|&(#(#columns,)*)| #not_in_old)
-                    );
-
+            let update_finalize = quote! {
+                if !self.dirty {
+                    insertions.clear();
+                    #reset_num_uprooted
+                    return;
+                }
+                self.dirty = false;
+                if self.all_needs_rebuild {
+                    self.all_needs_rebuild = false;
+                    self.new.clear();
+                    self.all.clear();
+                    #rebuild_body
                     #sort_new_impl
-                    self.new.dedup();
-
-                    #apply_non_fd_deletes
-
-                    if !any_uprooted && !any_deleted && self.new.is_empty() {
-                        insertions.clear();
-                        #reset_num_uprooted_at_latest_retain_impl
-                        return;
-                    }
-
-                    self.all.extend(
-                        self.new.iter().copied().map(|(#(#columns,)*)| (#(#columns,)* latest_timestamp,))
-                    );
-                };
-                (body, guard)
-            }
-        };
-
-        (
-            quote! {
-                assert!(self.new.is_empty());
-
-                #early_return_if_clean
-                #prepare_new_and_all_impl
-                insertions.clear();
-
-                #[cfg(debug_assertions)]
-                {
-                    self.new.iter().for_each(|&(#(#columns,)*)| {
-                        assert_eq!((#(#columns,)*), (#(#cols_find,)*), "new is canonical");
-                    });
-
-                    let mut new = self.new.clone();
-                    new.sort();
-                    new.dedup();
-                    assert_eq!(new.len(), self.new.len(), "new only has unique elements");
-
-
-                    self.all.iter().for_each(|&(#(#columns,)* _timestamp)| {
-                        assert_eq!((#(#columns,)*), (#(#cols_find,)*), "all is canonical");
-                    });
-
-                    let mut all_: Vec<_> = self.all.clone();
-                    all_.sort();
-                    all_.dedup();
-                    assert_eq!(all_.len(), self.all.len(), "all only has unique elements");
-
-                    let mut all_: Vec<_> = self.all.iter().map(|&(#(#columns,)* _timestamp)| (#(#columns,)*)).collect();
-
-                    all_.sort();
-                    all_.dedup();
-                    assert_eq!(all_.len(), self.all.len(), "all does not have duplicate timestamps");
+                    self.by_ts.clear();
+                    self.by_ts.extend(self.all.iter().copied().map(|(#(#columns,)* ts,)| (ts, (#(#columns,)*))));
+                    self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
+                } else {
+                    #sort_new_impl
+                    self.all.extend(self.new.iter().copied().map(|(#(#columns,)*)| (#(#columns,)* latest_timestamp,)));
+                    self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
                 }
+                insertions.clear();
+                #debug_invariants
+                #(self.#secondary_deferred_flags = true;)*
+                #reset_num_uprooted
+            };
 
-                // At this point we know that there is no overlap between old and new because of
-                // filtering
-                //
-                // We also know that new only contains root e-classes.
-                self.deferred = true;
+            let key_ty = key_columns
+                .iter()
+                .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
+                .collect_vec();
 
-                // to run eagerly:
-                // self.deferred_update();
-
-                #reset_num_uprooted_at_latest_retain_impl
-            },
-            quote! {
-                #indexes_reconstruct_impl
-            },
-        )
-    };
-
-    let (subsume_field, subsume_method) = if can_subsume {
-        match classification {
-            EclassToEclass(key_columns, value_columns)
-            | EclassToLattice(key_columns, value_columns)
-            | PrimitiveToEclass(key_columns, value_columns)
-            | PrimitiveToLattice(key_columns, value_columns) => {
-                let field_ident = ident::index_field(&index_to_info[primary_index]);
-                let key_ty = key_columns
-                    .iter()
-                    .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
-                    .collect_vec();
-                let key_ident = key_columns.iter().copied().map(ident::column).collect_vec();
-                let find_keys = find_cols(Box::new(key_columns.iter().copied()));
+            let (s_field, s_method) = if can_subsume {
                 let val_ignore = value_columns.keys().map(|_| quote!(_)).collect_vec();
                 (
                     quote! { pending_subsumes: Vec<(#(#key_ty,)*)>, },
@@ -1100,34 +1348,18 @@ fn update_with_category(
                                     if !*subsumed {
                                         *subsumed = true;
                                         self.dirty = true;
+                                        self.all_needs_rebuild = true;
                                     }
                                 }
                             }
                         }
                     },
                 )
-            }
-            PrimitiveRelation(..) | EclassRelation(..) => {
-                panic!("subsume is only supported on FD relations")
-            }
-        }
-    } else {
-        (quote!(), quote!())
-    };
+            } else {
+                (quote!(), quote!())
+            };
 
-    let (delete_field, delete_method) = if can_delete {
-        match classification {
-            EclassToEclass(key_columns, _)
-            | EclassToLattice(key_columns, _)
-            | PrimitiveToEclass(key_columns, _)
-            | PrimitiveToLattice(key_columns, _) => {
-                let field_ident = ident::index_field(&index_to_info[primary_index]);
-                let key_ty = key_columns
-                    .iter()
-                    .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
-                    .collect_vec();
-                let key_ident = key_columns.iter().copied().map(ident::column).collect_vec();
-                let find_keys = find_cols(Box::new(key_columns.iter().copied()));
+            let (d_field, d_method) = if can_delete {
                 (
                     quote! {},
                     quote! {
@@ -1141,6 +1373,7 @@ fn update_with_category(
                             for (#(#key_ident,)*) in deletes.drain(..) {
                                 if self.#field_ident.remove(&(#(#find_keys,)*)).is_some() {
                                     self.dirty = true;
+                                    self.all_needs_rebuild = true;
                                     removed = true;
                                 }
                             }
@@ -1148,72 +1381,389 @@ fn update_with_category(
                         }
                     },
                 )
-            }
-            PrimitiveRelation(key_columns) | EclassRelation(key_columns) => {
-                let key_ty = key_columns
-                    .iter()
-                    .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
-                    .collect_vec();
-                let key_ident = key_columns.iter().copied().map(ident::column).collect_vec();
-                let find_keys = find_cols(Box::new(key_columns.iter().copied()));
+            } else {
+                (quote!(), quote!())
+            };
+
+            (
+                update_begin,
+                update,
+                update_finalize,
+                s_field,
+                s_method,
+                d_field,
+                d_method,
+                quote!(),
+            )
+        }
+        PrimaryKind::UnarySymbolicRel { .. } => {
+            let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+            let k_uf = ident::type_uf(&theory.types[rel.columns[ColumnId(0)]]);
+            let guard = if can_delete {
+                quote! {
+                    if insertions.is_empty() && !has_uproots && self.pending_deletes.is_empty() {
+                        #reset_num_uprooted
+                        return;
+                    }
+                }
+            } else {
+                quote! {
+                    if insertions.is_empty() && !has_uproots {
+                        #reset_num_uprooted
+                        return;
+                    }
+                }
+            };
+            let apply_deletes_block = if can_delete {
+                quote! {
+                    let mut any_deleted = false;
+                    if !self.pending_deletes.is_empty() {
+                        for (x0,) in self.pending_deletes.drain(..) {
+                            let k = uf.#k_uf.find(x0);
+                            if let Some(slot) = self.present.get_mut(k.0 as usize) {
+                                if slot.0 != 0 {
+                                    *slot = TimeStamp(0);
+                                    any_deleted = true;
+                                }
+                            }
+                        }
+                        if any_deleted {
+                            self.live_keys.retain(|&k| self.present[k.0 as usize].0 != 0);
+                            self.new.retain(|&(k,)| self.present[k.0 as usize].0 != 0);
+                        }
+                    }
+                }
+            } else {
+                quote! { let any_deleted = false; }
+            };
+            let update_finalize = quote! {
+                assert!(self.new.is_empty());
+                let has_uproots = uf.#k_uf.num_uprooted() > 0;
+                #guard
+                let mut any_uprooted = false;
+                if has_uproots {
+                    self.live_keys.retain(|&x0| {
+                        let mut x0_cur = x0;
+                        if uf.#k_uf.is_root_mut(&mut x0_cur) {
+                            true
+                        } else {
+                            self.present[x0.0 as usize] = TimeStamp(0);
+                            insertions.push((x0_cur,));
+                            any_uprooted = true;
+                            false
+                        }
+                    });
+                }
+                for (x0,) in insertions.drain(..) {
+                    let k = uf.#k_uf.find(x0);
+                    let k_idx = k.0 as usize;
+                    if k_idx >= self.present.len() {
+                        self.present.resize(k_idx + 1, TimeStamp(0));
+                    }
+                    if self.present[k_idx].0 == 0 {
+                        self.present[k_idx] = latest_timestamp;
+                        self.live_keys.push(k);
+                        self.new.push((k,));
+                    }
+                }
+                #apply_deletes_block
+                if !any_uprooted && !any_deleted && self.new.is_empty() {
+                    #reset_num_uprooted
+                    return;
+                }
+                #sort_new_impl
+                if any_uprooted || any_deleted {
+                    self.all.clear();
+                    self.by_ts.clear();
+                    for &x0 in &self.live_keys {
+                        let ts = self.present[x0.0 as usize];
+                        self.all.push((x0, ts,));
+                        self.by_ts.push((ts, (x0,)));
+                    }
+                    self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
+                } else {
+                    self.all.extend(self.new.iter().copied().map(|(x0,)| (x0, latest_timestamp,)));
+                    self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
+                }
+                #debug_invariants
+                #(self.#secondary_deferred_flags = true;)*
+                #reset_num_uprooted
+            };
+            let (d_field, d_method) = if can_delete {
                 (
-                    quote! { pending_deletes: Vec<(#(#key_ty,)*)>, },
+                    quote! { pending_deletes: Vec<(#k_ty,)>, },
                     quote! {
                         #[allow(unused_variables)]
                         fn apply_deletes(
                             &mut self,
-                            deletes: &mut Vec<(#(#key_ty,)*)>,
+                            deletes: &mut Vec<(#k_ty,)>,
                             uf: &mut Unification,
                         ) -> bool {
                             let mut any = false;
-                            for (#(#key_ident,)*) in deletes.drain(..) {
-                                self.pending_deletes.push((#(#find_keys,)*));
+                            for (x0,) in deletes.drain(..) {
+                                self.pending_deletes.push((uf.#k_uf.find(x0),));
                                 any = true;
                             }
                             any
                         }
                     },
                 )
-            }
+            } else {
+                (quote!(), quote!())
+            };
+            let extras = quote! {
+                #[allow(dead_code)]
+                pub fn clear_rows(&mut self) {
+                    self.present.clear();
+                    self.live_keys.clear();
+                    self.new.clear();
+                    self.all.clear();
+                    self.by_ts.clear();
+                    #(self.#secondary_deferred_flags = true;)*
+                }
+                #[allow(dead_code)]
+                pub fn retain_rows(&mut self, mut keep: impl FnMut(<Self as Relation>::Row) -> bool) {
+                    self.live_keys.retain(|&x0| {
+                        if keep((x0,)) {
+                            true
+                        } else {
+                            self.present[x0.0 as usize] = TimeStamp(0);
+                            false
+                        }
+                    });
+                    self.new.clear();
+                    self.all.clear();
+                    self.by_ts.clear();
+                    for &x0 in &self.live_keys {
+                        let ts = self.present[x0.0 as usize];
+                        self.all.push((x0, ts,));
+                        self.by_ts.push((ts, (x0,)));
+                    }
+                    self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
+                    #(self.#secondary_deferred_flags = true;)*
+                }
+            };
+            (
+                quote! {},
+                quote! { false },
+                update_finalize,
+                quote!(),
+                quote!(),
+                d_field,
+                d_method,
+                extras,
+            )
         }
-    } else {
-        (quote!(), quote!())
+        PrimaryKind::HashMapRel { has_symbolic, .. } => {
+            let sym_ufs = rel
+                .columns
+                .iter()
+                .unique()
+                .filter_map(|ty| {
+                    let type_ = &theory.types[ty];
+                    (type_.kind == TypeKind::Symbolic).then(|| ident::type_uf(type_))
+                })
+                .collect_vec();
+
+            let uproot_block = if has_symbolic {
+                let guard = if can_delete {
+                    quote! {
+                        if insertions.is_empty() && !has_uproots && self.pending_deletes.is_empty() {
+                            #reset_num_uprooted
+                            return;
+                        }
+                    }
+                } else {
+                    quote! {
+                        if insertions.is_empty() && !has_uproots {
+                            #reset_num_uprooted
+                            return;
+                        }
+                    }
+                };
+                quote! {
+                    let has_uproots = false #(|| uf.#sym_ufs.num_uprooted() > 0)*;
+                    #guard
+                    let mut any_uprooted = false;
+                    if has_uproots {
+                        self.primary_set.retain(|&(#(#columns,)*), _| {
+                            let canon = (#(#cols_find,)*);
+                            if canon == (#(#columns,)*) {
+                                true
+                            } else {
+                                any_uprooted = true;
+                                insertions.push(canon);
+                                false
+                            }
+                        });
+                    }
+                }
+            } else if can_delete {
+                quote! {
+                    if insertions.is_empty() && self.pending_deletes.is_empty() {
+                        return;
+                    }
+                    let any_uprooted = false;
+                }
+            } else {
+                quote! {
+                    if insertions.is_empty() {
+                        return;
+                    }
+                    let any_uprooted = false;
+                }
+            };
+
+            let apply_deletes_block = if can_delete {
+                quote! {
+                    let mut any_deleted = false;
+                    if !self.pending_deletes.is_empty() {
+                        for (#(#columns,)*) in self.pending_deletes.drain(..) {
+                            let canon = (#(#cols_find,)*);
+                            if self.primary_set.remove(&canon).is_some() {
+                                any_deleted = true;
+                            }
+                        }
+                        if any_deleted {
+                            self.new.retain(|row| self.primary_set.contains_key(row));
+                        }
+                    }
+                }
+            } else {
+                quote! { let any_deleted = false; }
+            };
+
+            let update_finalize = quote! {
+                assert!(self.new.is_empty());
+                #uproot_block
+                for (#(#columns,)*) in insertions.drain(..) {
+                    let canon = (#(#cols_find,)*);
+                    if let runtime::HashMapEntry::Vacant(entry) = self.primary_set.entry(canon) {
+                        entry.insert(latest_timestamp);
+                        self.new.push(canon);
+                    }
+                }
+                #apply_deletes_block
+                if !any_uprooted && !any_deleted && self.new.is_empty() {
+                    #reset_num_uprooted
+                    return;
+                }
+                #sort_new_impl
+                if any_uprooted || any_deleted {
+                    self.all.clear();
+                    self.by_ts.clear();
+                    for (&(#(#columns,)*), &ts) in self.primary_set.iter() {
+                        self.all.push((#(#columns,)* ts,));
+                        self.by_ts.push((ts, (#(#columns,)*)));
+                    }
+                    self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
+                } else {
+                    self.all.extend(self.new.iter().copied().map(|(#(#columns,)*)| (#(#columns,)* latest_timestamp,)));
+                    self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
+                }
+                #debug_invariants
+                #(self.#secondary_deferred_flags = true;)*
+                #reset_num_uprooted
+            };
+
+            let (d_field, d_method) = if can_delete {
+                let col_ty = rel
+                    .columns
+                    .iter()
+                    .map(|ty| ident::type_ty(&theory.types[ty]))
+                    .collect_vec();
+                (
+                    quote! { pending_deletes: Vec<(#(#col_ty,)*)>, },
+                    quote! {
+                        #[allow(unused_variables)]
+                        fn apply_deletes(
+                            &mut self,
+                            deletes: &mut Vec<(#(#col_ty,)*)>,
+                            uf: &mut Unification,
+                        ) -> bool {
+                            let mut any = false;
+                            for (#(#columns,)*) in deletes.drain(..) {
+                                self.pending_deletes.push((#(#cols_find,)*));
+                                any = true;
+                            }
+                            any
+                        }
+                    },
+                )
+            } else {
+                (quote!(), quote!())
+            };
+
+            let extras = quote! {
+                #[allow(dead_code)]
+                pub fn clear_rows(&mut self) {
+                    self.primary_set.clear();
+                    self.new.clear();
+                    self.all.clear();
+                    self.by_ts.clear();
+                    #(self.#secondary_deferred_flags = true;)*
+                }
+                #[allow(dead_code)]
+                pub fn retain_rows(&mut self, mut keep: impl FnMut(<Self as Relation>::Row) -> bool) {
+                    self.primary_set.retain(|&row, _| keep(row));
+                    self.new.clear();
+                    self.all.clear();
+                    self.by_ts.clear();
+                    for (&(#(#columns,)*), &ts) in self.primary_set.iter() {
+                        self.all.push((#(#columns,)* ts,));
+                        self.by_ts.push((ts, (#(#columns,)*)));
+                    }
+                    self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
+                    #(self.#secondary_deferred_flags = true;)*
+                }
+            };
+            (
+                quote! {},
+                quote! { false },
+                update_finalize,
+                quote!(),
+                quote!(),
+                d_field,
+                d_method,
+                extras,
+            )
+        }
+    };
+
+    let update_trait_methods = quote! {
+        #[allow(unreachable_code, unused_variables, clippy::panic, clippy::unwrap_used)]
+        fn update_begin(&mut self, insertions: &[Self::Row], uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) {
+            #update_begin_impl
+        }
+        #[allow(unused_variables, clippy::unwrap_used)]
+        fn update(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) -> bool {
+            #update_impl
+        }
+        #[allow(unused_variables, clippy::unwrap_used)]
+        fn update_finalize(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) {
+            #update_finalize_impl
+        }
+        fn deferred_update(&mut self) {
+            #(self.#secondary_deferred_fns();)*
+        }
     };
 
     (
-        quote! {
-            // Called once at beginning of canonicalization.
-            #[allow(unreachable_code, clippy::panic, clippy::unwrap_used)]
-            fn update_begin(&mut self, insertions: &[Self::Row], uf: &mut Unification, latest_timestamp: TimeStamp) {
-                // everything in "insertions" is considered new.
-                #update_begin_impl
-            }
-            fn update(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, latest_timestamp: TimeStamp) -> bool {
-                #update_impl
-            }
-            fn update_finalize(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, latest_timestamp: TimeStamp) {
-                // everything in "insertions" is considered new.
-                #update_finalize_impl
-            }
-            fn deferred_update(&mut self) {
-                if self.deferred {
-                    self.deferred = false;
-                    #deferred_update_impl
-                }
-            }
-        },
+        update_trait_methods,
         subsume_field,
         subsume_method,
         delete_field,
         delete_method,
+        relation_extras,
     )
 }
 
-/// Generate iter check and entry for a given index.
 fn per_index(
     rel: &RelationData,
     theory: &Theory,
+    idx_id: IndexId,
     index: &IndexInfo,
+    primary: PrimaryKind<'_>,
     can_subsume: bool,
 ) -> TokenStream {
     match index {
@@ -1222,44 +1772,7 @@ fn per_index(
             value_columns,
             generate_check_value_subsets,
         } => {
-            let check_fns = generate_check_value_subsets
-                .iter()
-                .map(|check_value_subset| {
-                    assert!(!check_value_subset.is_empty());
-                    let (arg, arg_types) = Iterator::chain(key_columns.iter(), check_value_subset)
-                        .copied()
-                        .collect::<BTreeSet<ColumnId>>()
-                        .into_iter()
-                        .map(|c| {
-                            (
-                                ident::column(c),
-                                ident::type_ty(&theory.types[rel.columns[c]]),
-                            )
-                        })
-                        .collect_vecs();
-                    let key = key_columns.iter().map(|&c| ident::column(c)).collect_vec();
-                    let val = value_columns
-                        .iter()
-                        .map(|(&c, _)| ident::column_alt(c))
-                        .collect_vec();
-                    let (value_subset, value_subset_alt) = check_value_subset
-                        .iter()
-                        .map(|&c| (ident::column(c), ident::column_alt(c)))
-                        .collect_vecs();
-                    let check_extra_ident = ident::index_check(
-                        &Iterator::chain(key_columns.iter(), check_value_subset)
-                            .copied()
-                            .collect(),
-                    );
-                    let iter_all_ident = ident::index(ident::Q::IterAll, index);
-                    quote! {
-                        fn #check_extra_ident(&self, (#(#arg,)*): (#(#arg_types,)*)) -> bool {
-                            self.#iter_all_ident((#(#key,)*))
-                                .next()
-                                .is_some_and(|(#(#val,)*)| true #(&& #value_subset == #value_subset_alt)*)
-                        }
-                    }
-                });
+            let is_unary_vec = matches!(primary, PrimaryKind::UnarySymbolicFd { .. });
             let (key, key_ty) = key_columns
                 .iter()
                 .map(|&c| {
@@ -1272,52 +1785,104 @@ fn per_index(
             let all = (0..(key_columns.len() + value_columns.len()))
                 .map(ColumnId)
                 .map(ident::column);
-            let (val, val_ty, entry_make_value):
-                (Vec<syn::Ident>, Vec<TokenStream>, Vec<Option<TokenStream>>) =
-                 value_columns.iter().map(|(&c,m)| {
-                let ty = &theory.types[rel.columns[c]];
-                let uf = ident::type_uf(ty);
-                (
-                    ident::column(c),
-                    ident::type_ty(ty),
-                    match m {
-                        MergeTy::Union => Some(quote! {
-                            uf.#uf.add_eclass()
-                        }),
-                        MergeTy::Panic => Some(quote! {
-                            panic!("entry on value not present in database for a panic-merge implicit rule")
-                        }),
-                        MergeTy::Lattice { call: _ } => None,
-                    }
-                )
-            }).collect_vecs();
+            let (val, val_ty, entry_make_value): (
+                Vec<syn::Ident>,
+                Vec<TokenStream>,
+                Vec<Option<TokenStream>>,
+            ) = value_columns
+                .iter()
+                .map(|(&c, m)| {
+                    let ty = &theory.types[rel.columns[c]];
+                    let uf = ident::type_uf(ty);
+                    (
+                        ident::column(c),
+                        ident::type_ty(ty),
+                        match m {
+                            MergeTy::Union => Some(quote! { uf.#uf.add_eclass() }),
+                            MergeTy::Panic => Some(quote! {
+                                panic!("entry on value not present in database for a panic-merge implicit rule")
+                            }),
+                            MergeTy::Lattice { .. } => None,
+                        },
+                    )
+                })
+                .collect_vecs();
 
             let index_field = ident::index_field(index);
             let iter_all_ident = ident::index(ident::Q::IterAll, index);
             let iter_old_ident = ident::index(ident::Q::IterOld, index);
             let entry_ident = ident::index(ident::Q::Entry, index);
             let check_ident = ident::index_check(key_columns);
+            let check_old_ident = ident::index_check_old(key_columns);
             let relation_delta = ident::delta_row(rel);
 
-            let has_panic_merge = value_columns
-                .values()
-                .any(|m| matches!(m, MergeTy::Panic));
-            let entry_impl = if has_panic_merge {
-                let entry_lookup = if can_subsume {
-                    quote! {
-                        if let Some((#(#val,)* _timestamp, _subsumed,)) = self.#index_field.get(&(#(#key,)*)).copied() {
-                            return (#(#val,)*);
-                        }
-                    }
-                } else {
-                    quote! {
-                        if let Some((#(#val,)*)) = self.#iter_all_ident((#(#key,)*)).next() {
-                            return (#(#val,)*);
-                        }
-                    }
-                };
+            let check_fns = generate_check_value_subsets.iter().map(|check_value_subset| {
+                assert!(!check_value_subset.is_empty());
+                let full_cols: BTreeSet<ColumnId> =
+                    Iterator::chain(key_columns.iter(), check_value_subset)
+                        .copied()
+                        .collect();
+                let (arg, arg_types) = full_cols
+                    .iter()
+                    .copied()
+                    .map(|c| (ident::column(c), ident::type_ty(&theory.types[rel.columns[c]])))
+                    .collect_vecs();
+                let val_alt = value_columns
+                    .iter()
+                    .map(|(&c, _)| ident::column_alt(c))
+                    .collect_vec();
+                let (value_subset, value_subset_alt) = check_value_subset
+                    .iter()
+                    .map(|&c| (ident::column(c), ident::column_alt(c)))
+                    .collect_vecs();
+                let check_extra_ident = ident::index_check(&full_cols);
+                let check_extra_old_ident = ident::index_check_old(&full_cols);
                 quote! {
-                    #[allow(clippy::panic)]
+                    #[allow(dead_code)]
+                    fn #check_extra_ident(&self, (#(#arg,)*): (#(#arg_types,)*)) -> bool {
+                        self.#iter_all_ident((#(#key,)*))
+                            .next()
+                            .is_some_and(|(#(#val_alt,)*)| true #(&& #value_subset == #value_subset_alt)*)
+                    }
+                    #[allow(dead_code)]
+                    fn #check_extra_old_ident(&self, (#(#arg,)*): (#(#arg_types,)*), since: TimeStamp) -> bool {
+                        self.#iter_old_ident((#(#key,)*), since)
+                            .next()
+                            .is_some_and(|(#(#val_alt,)*)| true #(&& #value_subset == #value_subset_alt)*)
+                    }
+                }
+            });
+
+            let raw_lookup = if is_unary_vec {
+                let k0 = &key[0];
+                quote! { self.fd_vec.get(#k0.0 as usize).copied().flatten() }
+            } else {
+                quote! { self.#index_field.get(&(#(#key,)*)).copied() }
+            };
+
+            let has_panic_merge = value_columns.values().any(|m| matches!(m, MergeTy::Panic));
+            let entry_lookup = if can_subsume {
+                quote! {
+                    if let Some((#(#val,)* _timestamp, _subsumed,)) = #raw_lookup {
+                        return (#(#val,)*);
+                    }
+                }
+            } else {
+                quote! {
+                    if let Some((#(#val,)* _timestamp,)) = #raw_lookup {
+                        return (#(#val,)*);
+                    }
+                }
+            };
+            let get_raw_body = if can_subsume {
+                quote! { #raw_lookup.map(|(#(#val,)* _timestamp, _subsumed,)| (#(#val,)*)) }
+            } else {
+                quote! { #raw_lookup.map(|(#(#val,)* _timestamp,)| (#(#val,)*)) }
+            };
+
+            let entry_impl = if has_panic_merge {
+                quote! {
+                    #[allow(dead_code, clippy::panic)]
                     fn #entry_ident(&self, (#(#key,)*): (#(#key_ty,)*), _delta: &mut Delta, _uf: &mut Unification) -> (#(#val_ty,)*) {
                         #entry_lookup
                         panic!("entry on value not present in database for a panic-merge implicit rule")
@@ -1326,20 +1891,8 @@ fn per_index(
             } else if let Some(entry_make_value) =
                 entry_make_value.into_iter().collect::<Option<Vec<_>>>()
             {
-                let entry_lookup = if can_subsume {
-                    quote! {
-                        if let Some((#(#val,)* _timestamp, _subsumed,)) = self.#index_field.get(&(#(#key,)*)).copied() {
-                            return (#(#val,)*);
-                        }
-                    }
-                } else {
-                    quote! {
-                        if let Some((#(#val,)*)) = self.#iter_all_ident((#(#key,)*)).next() {
-                            return (#(#val,)*);
-                        }
-                    }
-                };
                 quote! {
+                    #[allow(dead_code)]
                     fn #entry_ident(&self, (#(#key,)*): (#(#key_ty,)*), delta: &mut Delta, uf: &mut Unification) -> (#(#val_ty,)*) {
                         #entry_lookup
                         #(let #val = #entry_make_value;)*
@@ -1354,37 +1907,74 @@ fn per_index(
             let (iter_all_body, iter_old_body) = if can_subsume {
                 (
                     quote! {
-                        self.#index_field.get(&(#(#key,)*)).into_iter().copied()
+                        #raw_lookup.into_iter()
                             .filter_map(|(#(#val,)* _timestamp, subsumed,)| (!subsumed).then_some((#(#val,)*)))
                     },
                     quote! {
-                        self.#index_field.get(&(#(#key,)*)).into_iter().copied()
+                        #raw_lookup.into_iter()
                             .filter_map(move |(#(#val,)* timestamp, subsumed,)| (!subsumed && timestamp <= since).then_some((#(#val,)*)))
                     },
                 )
             } else {
                 (
                     quote! {
-                        self.#index_field.get(&(#(#key,)*)).into_iter().copied()
+                        #raw_lookup.into_iter()
                             .map(|(#(#val,)* _timestamp,)| (#(#val,)*))
                     },
                     quote! {
-                        self.#index_field.get(&(#(#key,)*)).into_iter().copied()
+                        #raw_lookup.into_iter()
                             .filter_map(move |(#(#val,)* timestamp,)| (timestamp <= since).then_some((#(#val,)*)))
                     },
                 )
             };
 
+            let get_method = if val_ty.len() == 1 {
+                let v0_ty = &val_ty[0];
+                let v0 = &val[0];
+                quote! {
+                    #[allow(dead_code)]
+                    #[inline]
+                    pub fn get(&self, key: (#(#key_ty,)*)) -> Option<#v0_ty> {
+                        self.#iter_all_ident(key).next().map(|(#v0,)| #v0)
+                    }
+                }
+            } else {
+                quote! {
+                    #[allow(dead_code)]
+                    #[inline]
+                    pub fn get(&self, key: (#(#key_ty,)*)) -> Option<(#(#val_ty,)*)> {
+                        self.#iter_all_ident(key).next()
+                    }
+                }
+            };
+
             quote! {
+                #get_method
+                #[allow(dead_code)]
+                #[inline]
+                pub(crate) fn get_raw(&self, (#(#key,)*): (#(#key_ty,)*)) -> Option<(#(#val_ty,)*)> {
+                    #get_raw_body
+                }
+                #[allow(dead_code)]
+                #[inline]
                 fn #iter_all_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
                     #iter_all_body
                 }
+                #[allow(dead_code)]
+                #[inline]
                 fn #iter_old_ident(&self, (#(#key,)*): (#(#key_ty,)*), since: TimeStamp) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
                     #iter_old_body
                 }
                 #entry_impl
+                #[allow(dead_code)]
+                #[inline]
                 fn #check_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> bool {
                     self.#iter_all_ident((#(#key,)*)).next().is_some()
+                }
+                #[allow(dead_code)]
+                #[inline]
+                fn #check_old_ident(&self, (#(#key,)*): (#(#key_ty,)*), since: TimeStamp) -> bool {
+                    self.#iter_old_ident((#(#key,)*), since).next().is_some()
                 }
                 #(#check_fns)*
             }
@@ -1412,21 +2002,101 @@ fn per_index(
                 })
                 .collect_vecs();
 
-            let index_field = ident::index_field(index);
             let iter_all_ident = ident::index(ident::Q::IterAll, index);
             let iter_old_ident = ident::index(ident::Q::IterOld, index);
             let check_ident = ident::index_check(key_columns);
+            let check_old_ident = ident::index_check_old(key_columns);
+
+            // Primary full-row membership index on non-FD relations uses the primary storage directly
+            // (no secondary IndexedSortedList is allocated when value_columns.is_empty()).
+            if value_columns.is_empty() {
+                match primary {
+                    PrimaryKind::UnarySymbolicRel { primary_index } if primary_index == idx_id => {
+                        let k0 = &key[0];
+                        return quote! {
+                            #[allow(dead_code)]
+                            #[inline]
+                            pub fn contains(&self, (#k0,): (#(#key_ty,)*)) -> bool {
+                                self.present.get(#k0.0 as usize).is_some_and(|ts| ts.0 != 0)
+                            }
+                            #[allow(dead_code)]
+                            #[inline]
+                            fn #check_ident(&self, (#k0,): (#(#key_ty,)*)) -> bool {
+                                self.present.get(#k0.0 as usize).is_some_and(|ts| ts.0 != 0)
+                            }
+                            #[allow(dead_code)]
+                            #[inline]
+                            fn #check_old_ident(&self, (#k0,): (#(#key_ty,)*), since: TimeStamp) -> bool {
+                                self.present.get(#k0.0 as usize).is_some_and(|&ts| ts.0 != 0 && ts <= since)
+                            }
+                            #[allow(dead_code)]
+                            #[inline]
+                            fn #iter_all_ident(&self, (#k0,): (#(#key_ty,)*)) -> impl Iterator<Item = ()> + use<'_> {
+                                self.#check_ident((#k0,)).then_some(()).into_iter()
+                            }
+                            #[allow(dead_code)]
+                            #[inline]
+                            fn #iter_old_ident(&self, (#k0,): (#(#key_ty,)*), since: TimeStamp) -> impl Iterator<Item = ()> + use<'_> {
+                                self.#check_old_ident((#k0,), since).then_some(()).into_iter()
+                            }
+                        };
+                    }
+                    PrimaryKind::HashMapRel { primary_index, .. } if primary_index == idx_id => {
+                        return quote! {
+                            #[allow(dead_code)]
+                            #[inline]
+                            pub fn contains(&self, key: (#(#key_ty,)*)) -> bool {
+                                self.primary_set.contains_key(&key)
+                            }
+                            #[allow(dead_code)]
+                            #[inline]
+                            fn #check_ident(&self, key: (#(#key_ty,)*)) -> bool {
+                                self.primary_set.contains_key(&key)
+                            }
+                            #[allow(dead_code)]
+                            #[inline]
+                            fn #check_old_ident(&self, key: (#(#key_ty,)*), since: TimeStamp) -> bool {
+                                self.primary_set.get(&key).is_some_and(|&ts| ts <= since)
+                            }
+                            #[allow(dead_code)]
+                            #[inline]
+                            fn #iter_all_ident(&self, key: (#(#key_ty,)*)) -> impl Iterator<Item = ()> + use<'_> {
+                                self.#check_ident(key).then_some(()).into_iter()
+                            }
+                            #[allow(dead_code)]
+                            #[inline]
+                            fn #iter_old_ident(&self, key: (#(#key_ty,)*), since: TimeStamp) -> impl Iterator<Item = ()> + use<'_> {
+                                self.#check_old_ident(key, since).then_some(()).into_iter()
+                            }
+                        };
+                    }
+                    _ => {}
+                }
+            }
+
+            let index_field = ident::index_field(index);
             quote! {
+                #[allow(dead_code)]
+                #[inline]
                 fn #iter_all_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
                     self.#index_field.iter((#(#key,)*))
-                        .map(|(#(#val,)* _timestamp)| (#(#val,)*))
+                        .map(|(#(#val,)* _timestamp,)| (#(#val,)*))
                 }
+                #[allow(dead_code)]
+                #[inline]
                 fn #iter_old_ident(&self, (#(#key,)*): (#(#key_ty,)*), since: TimeStamp) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
                     self.#index_field.iter((#(#key,)*))
                         .filter_map(move |(#(#val,)* timestamp,)| (timestamp <= since).then_some((#(#val,)*)))
                 }
+                #[allow(dead_code)]
+                #[inline]
                 fn #check_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> bool {
-                    self.#iter_all_ident((#(#key,)*)).next().is_some()
+                    self.#index_field.contains_key(&(#(#key,)*))
+                }
+                #[allow(dead_code)]
+                #[inline]
+                fn #check_old_ident(&self, (#(#key,)*): (#(#key_ty,)*), since: TimeStamp) -> bool {
+                    self.#iter_old_ident((#(#key,)*), since).next().is_some()
                 }
             }
         }

@@ -119,10 +119,17 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                 let lir_relation = lir::RelationData::new_global(None, ty, *id);
                 lir_relations.push_expected(relation_id, Some(lir_relation));
             }
+            RelationTy::ExternConst { expr } => {
+                let ty = relation.columns[ColumnId(0)];
+                let lir_relation = lir::RelationData::new_extern_const(relation.name, ty, expr);
+                lir_relations.push_expected(relation_id, Some(lir_relation));
+            }
             RelationTy::Primitive {
                 syn,
                 ident,
                 takes_uf,
+                ctx_kind,
+                return_kind,
             } => {
                 let out_col = relation.implicit_rules[ImplicitRuleId(0)]
                     .out
@@ -135,6 +142,8 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                     syn.clone(),
                     out_col,
                     *takes_uf,
+                    *ctx_kind,
+                    *return_kind,
                 );
                 lir_relations.push_expected(relation_id, Some(lir_relation));
             }
@@ -189,7 +198,7 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                 lir::Premise::Relation {
                     relation,
                     kind:
-                        lir::PremiseKind::Join { index, .. } | lir::PremiseKind::SemiJoin { index },
+                        lir::PremiseKind::Join { index, .. } | lir::PremiseKind::SemiJoin { index, .. },
                     ..
                 } if *index != IndexId::bogus() => *index = remap[*relation][index.unbase()],
                 _ => {}
@@ -220,9 +229,10 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
         .iter()
         .map(|x| match x.kind {
             hir::TypeKind::Symbolic => lir::TypeData::new_symbolic(x.name),
-            hir::TypeKind::Primitive { type_path } => {
-                lir::TypeData::new_primitive(x.name, type_path)
-            }
+            hir::TypeKind::Primitive {
+                type_path,
+                repr_u32,
+            } => lir::TypeData::new_primitive(x.name, type_path, repr_u32),
         })
         .collect();
 
@@ -240,6 +250,9 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
         containers: theory.containers.clone(),
         relations: lir_relations,
         global_variable_types: theory.global_types.clone(),
+        named_globals: theory.named_globals.clone(),
+        named_schedules: theory.named_schedules.clone(),
+        context_ty: theory.context_ty,
         rule_variables: lir_variables,
         rule_tries: tries,
         named_rulesets,

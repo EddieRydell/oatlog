@@ -7,7 +7,7 @@ edition = "2024"
 serde = ["oatlog/serde"]
 
 [dependencies]
-oatlog.workspace = true
+oatlog = { workspace = true, features = ["debug-invariants", "stats"] }
 
 [dev-dependencies]
 expect-test.workspace = true

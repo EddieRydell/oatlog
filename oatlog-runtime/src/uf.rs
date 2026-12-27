@@ -1,4 +1,4 @@
-use crate::runtime::EclassRepr;
+use crate::EclassRepr;
 
 // TODO: consider multi-subscriber queue
 // - for `new` when adding rule scheduling
@@ -89,6 +89,12 @@ impl<T: EclassRepr> UnionFind<T> {
             i = parent;
         }
     }
+    /// Alias for [`UnionFind::find_const`].
+    #[inline]
+    #[must_use]
+    pub fn find_imm(&self, t: T) -> T {
+        self.find_const(t)
+    }
     /// Sugar
     #[inline]
     #[allow(unsafe_code)]
@@ -174,5 +180,12 @@ impl<T: EclassRepr> UnionFind<T> {
     #[inline]
     pub fn reset_num_uprooted(&mut self) {
         self.num_uprooted = 0;
+    }
+    #[inline]
+    pub fn clear(&mut self) {
+        self.repr.clear();
+        self.new.clear();
+        self.num_uprooted = 0;
+        self.num_roots = 0;
     }
 }

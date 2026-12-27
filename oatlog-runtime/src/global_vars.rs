@@ -1,4 +1,4 @@
-use crate::runtime::{EclassRepr, RelationElement, TimeStamp, UnionFind};
+use crate::{EclassRepr, RelationElement, TimeStamp, UnionFind};
 
 #[derive(Clone, Default, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -32,10 +32,7 @@ impl<T: RelationElement> GlobalVars<T> {
     }
     #[must_use]
     pub fn has_pending(&self) -> bool {
-        self.0
-            .iter()
-            .flatten()
-            .any(|x| x.next.is_some())
+        self.0.iter().flatten().any(|x| x.next.is_some())
     }
     pub fn update_finalize(&mut self, latest_timestamp: TimeStamp) -> bool {
         let mut changed = false;
@@ -61,6 +58,10 @@ impl<T: RelationElement> GlobalVars<T> {
     pub fn get_old(&self, id: usize, since: TimeStamp) -> Option<T> {
         let x = self.0.get(id).copied().flatten()?;
         (x.ts <= since).then_some(x.val)
+    }
+    #[inline]
+    pub fn clear(&mut self) {
+        self.0.clear();
     }
 }
 impl<T: EclassRepr> GlobalVars<T> {

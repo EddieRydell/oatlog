@@ -30,9 +30,25 @@ impl RelationElement for i64 {
     const MIN_ID: Self = i64::MIN;
     const MAX_ID: Self = i64::MAX;
 }
+impl RelationElement for u32 {
+    const MIN_ID: Self = 0;
+    const MAX_ID: Self = u32::MAX;
+}
+impl ReprU32 for u32 {
+    #[inline(always)]
+    fn into_u32(self) -> u32 {
+        self
+    }
+}
 impl RelationElement for bool {
     const MIN_ID: Self = false;
     const MAX_ID: Self = true;
+}
+impl ReprU32 for bool {
+    #[inline(always)]
+    fn into_u32(self) -> u32 {
+        u32::from(self)
+    }
 }
 
 /// To avoid many functions with a type suffix: `make_math`, `make_data`, ...

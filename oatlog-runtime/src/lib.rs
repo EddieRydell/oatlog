@@ -1,4 +1,4 @@
-//! "runtime" functions and types to be used by generated code.
+//! Minimal, WASM-clean runtime library used by AOT-compiled `oatlog` theories.
 #![allow(unsafe_code)]
 
 pub mod containers;
@@ -10,24 +10,23 @@ mod row;
 mod uf;
 
 pub use crate::{
-    eclass_wrapper_ty, log_duration, relation_element_wrapper_ty,
-    runtime::{
-        containers::{MapArena, MapCanonOp, MapCanonOut, SetArena, VecArena},
-        explain::{ExplainForest, Explanation, ProofStep, ProofStepReason, RawReason, TaggedId},
-        generic::{EclassProvider, EclassRepr, RelationElement, ReprU32},
-        global_vars::GlobalVars,
-        index::dedup_suffix,
-        row::{
-            IndexRow, RadixSortable, SimdRow,
-            mk_rowsort::{
-                RowSort001, RowSort01, RowSort1, RowSort010, RowSort10, RowSort011, RowSort11,
-                RowSort100, RowSort101, RowSort110, RowSort111,
-            },
+    containers::{MapArena, MapCanonOp, MapCanonOut, SetArena, VecArena},
+    explain::{ExplainForest, Explanation, ProofStep, ProofStepReason, RawReason, TaggedId},
+    generic::{EclassProvider, EclassRepr, RelationElement, ReprU32},
+    global_vars::GlobalVars,
+    index::dedup_suffix,
+    row::{
+        IndexRow, RadixSortable, SimdRow,
+        mk_rowsort::{
+            RowSort0001, RowSort001, RowSort01, RowSort1, RowSort0010, RowSort010, RowSort10,
+            RowSort0011, RowSort011, RowSort11, RowSort0100, RowSort100, RowSort0101, RowSort101,
+            RowSort0110, RowSort110, RowSort0111, RowSort111, RowSort1000, RowSort1001,
+            RowSort1010, RowSort1011, RowSort1100, RowSort1101, RowSort1110, RowSort1111,
         },
-        uf::UnionFind,
     },
+    uf::UnionFind,
 };
-pub use hashbrown_14::{HashMap, hash_map::Entry as HashMapEntry};
+pub use hashbrown::hash_map::Entry as HashMapEntry;
 #[cfg(feature = "serde")]
 pub use serde;
 pub use std::{
@@ -39,13 +38,111 @@ pub use std::{
 };
 pub use voracious_radix_sort::{RadixSort, Radixable};
 
-use std::{fmt::Debug, hash::Hasher};
+use std::{
+    fmt::Debug,
+    hash::{BuildHasher, Hasher},
+};
 
-/// Serialize/deserialize a `hashbrown_14::HashMap<K, V>` as a sequence of `(K, V)` pairs
+/// Whether expensive internal relation consistency assertions run during `update_finalize`.
+pub const DEBUG_INVARIANTS: bool = cfg!(feature = "debug-invariants");
+
+/// Whether generated theories record per-ruleset step/canonicalize counters.
+pub const STATS_ENABLED: bool = cfg!(feature = "stats");
+
+/// Fast, deterministic non-cryptographic hasher (FxHash) with zero `getrandom` dependency.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct FxHasher {
+    hash: u64,
+}
+
+const FX_K: u64 = 0x517cc1b727220a95;
+
+impl FxHasher {
+    #[inline(always)]
+    fn add_to_hash(&mut self, i: u64) {
+        self.hash = self.hash.rotate_left(5).bitxor(i).wrapping_mul(FX_K);
+    }
+}
+
+trait BitXorExt {
+    fn bitxor(self, rhs: Self) -> Self;
+}
+impl BitXorExt for u64 {
+    #[inline(always)]
+    fn bitxor(self, rhs: Self) -> Self {
+        self ^ rhs
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let chunk = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.add_to_hash(chunk);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let chunk = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            self.add_to_hash(u64::from(chunk));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let chunk = u16::from_ne_bytes([bytes[0], bytes[1]]);
+            self.add_to_hash(u64::from(chunk));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_to_hash(u64::from(b));
+        }
+    }
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.add_to_hash(u64::from(i));
+    }
+    #[inline(always)]
+    fn write_u16(&mut self, i: u16) {
+        self.add_to_hash(u64::from(i));
+    }
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.add_to_hash(u64::from(i));
+    }
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i as u64);
+    }
+}
+
+/// Deterministic `BuildHasher` constructing [`FxHasher`].
+#[derive(Copy, Clone, Debug, Default)]
+pub struct FxBuildHasher;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    #[inline(always)]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher { hash: 0 }
+    }
+}
+
+pub type HashMap<K, V> = hashbrown::HashMap<K, V, FxBuildHasher>;
+
+/// Serialize/deserialize a [`HashMap<K, V>`] as a sequence of `(K, V)` pairs
 /// so formats that restrict map keys (such as JSON) work with tuple keys.
 #[cfg(feature = "serde")]
 pub mod serde_map {
-    use hashbrown_14::HashMap;
+    use crate::HashMap;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::hash::Hash;
 
@@ -103,7 +200,7 @@ impl RelationElement for OrdF64 {
 
 #[inline]
 pub fn retain_hashmap<Key: Hash + Copy, Val: Copy, Row: Copy>(
-    map: &mut hashbrown_14::HashMap<Key, Val>,
+    map: &mut HashMap<Key, Val>,
     out: &mut Vec<Row>,
     pack_key_val: impl Fn(Key, Val) -> Row,
     mut row_is_root: impl FnMut(Row) -> bool,
@@ -138,6 +235,12 @@ pub struct IndexedSortedList<Key, Value> {
     list: Vec<Value>,
 }
 impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
+    #[inline]
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.list.clear();
+    }
+
     /// Reconstruct from `all_rows` sorted by `extract_key(row)`.
     pub fn reconstruct<Row: Copy>(
         &mut self,
@@ -244,12 +347,14 @@ impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
 pub trait Relation {
     type Row;
     type Unification;
+    type Context;
     type Enode;
     type Eclass;
 
     const COST: u32;
 
     fn new() -> Self;
+    fn clear(&mut self);
     fn has_new(&self) -> bool;
     fn clear_new(&mut self);
     fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row>;
@@ -264,18 +369,21 @@ pub trait Relation {
         &mut self,
         insertions: &[Self::Row],
         uf: &mut Self::Unification,
+        ctx: &mut Self::Context,
         latest_timestamp: TimeStamp,
     );
     fn update(
         &mut self,
         insertions: &mut Vec<Self::Row>,
         uf: &mut Self::Unification,
+        ctx: &mut Self::Context,
         latest_timestamp: TimeStamp,
     ) -> bool;
     fn update_finalize(
         &mut self,
         insertions: &mut Vec<Self::Row>,
         uf: &mut Self::Unification,
+        ctx: &mut Self::Context,
         latest_timestamp: TimeStamp,
     );
 
@@ -349,6 +457,51 @@ impl StringIntern {
     pub fn is_empty(&self) -> bool {
         self.to_string.is_empty()
     }
+    pub fn clear(&mut self) {
+        self.to_id.clear();
+        self.to_string.clear();
+    }
+}
+
+/// Fast flat `Vec`-indexed Bellman-Ford bottom-up extractor for any `EclassRepr` sort.
+///
+/// `enode_cost` receives `(eclass, enode, &current_best_costs)` and returns `Some(cost)` if all
+/// required children already have a known cost in `current_best_costs` (or `None` otherwise).
+/// Ties are broken by `(cost, enode)` using `Ord`.
+pub fn extract_bellman_ford<E, N, C>(
+    num_eclasses: usize,
+    enodes: &[(N, E)],
+    mut enode_cost: impl FnMut(E, N, &[Option<C>]) -> Option<C>,
+) -> Vec<Option<(C, N)>>
+where
+    E: EclassRepr,
+    N: Copy + Ord,
+    C: Copy + Ord,
+{
+    let mut costs: Vec<Option<C>> = vec![None; num_eclasses];
+    let mut best: Vec<Option<(C, N)>> = vec![None; num_eclasses];
+    loop {
+        let mut changed = false;
+        for &(node, eclass) in enodes {
+            let Some(cost) = enode_cost(eclass, node, &costs) else {
+                continue;
+            };
+            let idx = eclass.inner() as usize;
+            let better = match best[idx] {
+                None => true,
+                Some((cur_cost, cur_node)) => (cost, node) < (cur_cost, cur_node),
+            };
+            if better {
+                costs[idx] = Some(cost);
+                best[idx] = Some((cost, node));
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    best
 }
 
 pub trait EnodeInputs<Eclass> {
@@ -380,8 +533,8 @@ pub trait CostFunction<Enode, Eclass> {
 #[derive(Copy, Clone, Debug, Default)]
 pub struct DefaultCost;
 
-impl<Enode: EnodeInputs<Eclass> + EnodeDefaultCost + Copy, Eclass: Copy>
-    CostFunction<Enode, Eclass> for DefaultCost
+impl<Enode: EnodeInputs<Eclass> + EnodeDefaultCost + Copy, Eclass: Copy> CostFunction<Enode, Eclass>
+    for DefaultCost
 {
     type Cost = u64;
 
@@ -601,11 +754,7 @@ pub fn extract_many_dag_with_cost<
     let mut visiting: BTreeSet<Eclass> = BTreeSet::new();
     let mut nodes: Vec<DagNode<Enode>> = Vec::new();
 
-    fn build<
-        Enode: EnodeInputs<Eclass> + Copy,
-        Eclass: Copy + Ord,
-        Cost,
-    >(
+    fn build<Enode: EnodeInputs<Eclass> + Copy, Eclass: Copy + Ord, Cost>(
         ec: Eclass,
         best: &BTreeMap<Eclass, (Cost, Enode)>,
         visited: &mut BTreeMap<Eclass, usize>,
@@ -790,7 +939,7 @@ impl MatchBudget {
     }
 }
 
-/// Execution telemetry collected during `step_with_stats` / `run_with_budget`.
+/// Execution telemetry collected during `step_with_stats` / `run_with_budget` / `stats` feature.
 #[derive(Clone, Debug, Default)]
 pub struct TheoryStats {
     pub steps: usize,
@@ -798,6 +947,9 @@ pub struct TheoryStats {
     pub apply_time: std::time::Duration,
     pub canonicalize_time: std::time::Duration,
     pub rule_matches: std::collections::BTreeMap<&'static str, usize>,
+    pub canonicalize_calls: usize,
+    pub canonicalize_changed: usize,
+    pub ruleset_steps: std::collections::BTreeMap<&'static str, usize>,
 }
 
 impl TheoryStats {
@@ -816,6 +968,12 @@ impl TheoryStats {
         self.apply_time = std::time::Duration::ZERO;
         self.canonicalize_time = std::time::Duration::ZERO;
         self.rule_matches.clear();
+        self.canonicalize_calls = 0;
+        self.canonicalize_changed = 0;
+        self.ruleset_steps.clear();
+    }
+    pub fn clear(&mut self) {
+        self.reset();
     }
 }
 
@@ -861,22 +1019,28 @@ impl BackoffScheduler {
     }
     /// Check whether `ruleset` is allowed to run on the current iteration.
     pub fn should_run(&mut self, ruleset: &'static str) -> bool {
-        let entry = self.rulesets.entry(ruleset).or_insert_with(|| BackoffEntry {
-            match_limit: self.default_match_limit,
-            ban_length: self.default_ban_length,
-            banned_until: 0,
-            times_banned: 0,
-        });
+        let entry = self
+            .rulesets
+            .entry(ruleset)
+            .or_insert_with(|| BackoffEntry {
+                match_limit: self.default_match_limit,
+                ban_length: self.default_ban_length,
+                banned_until: 0,
+                times_banned: 0,
+            });
         self.iteration >= entry.banned_until
     }
     /// Record how many matches `ruleset` produced on the current iteration and apply exponential backoff if it exceeded its limit.
     pub fn record_matches(&mut self, ruleset: &'static str, matches: usize) {
-        let entry = self.rulesets.entry(ruleset).or_insert_with(|| BackoffEntry {
-            match_limit: self.default_match_limit,
-            ban_length: self.default_ban_length,
-            banned_until: 0,
-            times_banned: 0,
-        });
+        let entry = self
+            .rulesets
+            .entry(ruleset)
+            .or_insert_with(|| BackoffEntry {
+                match_limit: self.default_match_limit,
+                ban_length: self.default_ban_length,
+                banned_until: 0,
+                times_banned: 0,
+            });
         let shift = u32::try_from(entry.times_banned.min(30)).unwrap();
         let factor = 1usize << shift;
         let threshold = entry.match_limit.saturating_mul(factor);

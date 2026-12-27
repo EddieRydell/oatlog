@@ -38,6 +38,31 @@ pub(crate) struct PrimFunc {
     pub(crate) indexes: TVec<ImplicitRuleId, PrimIndex>,
 }
 
+/// Whether a `#[prim_func]` accepts the user's `(extern-context "...")` as its first parameter.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
+pub(crate) enum PrimCtxKind {
+    #[default]
+    None,
+    Ref,
+    MutRef,
+}
+
+/// Return shape of a `#[prim_func]`.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
+pub(crate) enum PrimReturnKind {
+    /// `-> impl Iterator<Item = (T,)>` or `-> impl Iterator<Item = ()>`
+    #[default]
+    Iter,
+    /// `-> bool` (0-output predicate)
+    BoolPred,
+    /// `-> Option<T>` (0 or 1 output value)
+    OptionVal,
+    /// `-> T` (1 infallible output value)
+    DirectVal,
+    /// `-> (T,)` (1 infallible output value in a 1-tuple)
+    TupleVal,
+}
+
 #[derive(Clone)]
 pub(crate) struct PrimIndex {
     // out does not imply fd.
@@ -47,6 +72,8 @@ pub(crate) struct PrimIndex {
     pub(crate) syn: syn::ItemFn,
     pub(crate) ident: String,
     pub(crate) takes_uf: bool,
+    pub(crate) ctx_kind: PrimCtxKind,
+    pub(crate) return_kind: PrimReturnKind,
 }
 impl std::fmt::Debug for PrimIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
@@ -57,6 +84,8 @@ impl std::fmt::Debug for PrimIndex {
             syn,
             ident,
             takes_uf: _,
+            ctx_kind: _,
+            return_kind: _,
         } = self;
         f.debug_struct("PrimIndex")
             .field("out", out)
@@ -98,8 +127,8 @@ pub(crate) fn parse_prim_funcs(
             let indexes: TVec<ImplicitRuleId, PrimIndex> = attr
                 .into_iter()
                 .map(|(meta, item, span)| {
-                    let inputs = parse_input_ty(&item);
-                    let outputs = parse_output_ty(&item);
+                    let (ctx_kind, inputs) = parse_input_ty(&item);
+                    let (return_kind, outputs) = parse_output_ty(&item);
 
                     let index_to_main: TVec<ColumnId, ColumnId> = match &meta.index_to_main {
                         Some(idx) => idx.iter().map(|x| ColumnId(*x)).collect(),
@@ -145,6 +174,8 @@ pub(crate) fn parse_prim_funcs(
                         syn: item,
                         ident,
                         takes_uf: false,
+                        ctx_kind,
+                        return_kind,
                     }
                 })
                 .collect();
@@ -165,29 +196,65 @@ pub(crate) fn parse_prim_funcs(
         .collect()
 }
 
-fn parse_output_ty(item: &syn::ItemFn) -> Vec<Str> {
-    letexp! {
-        syn::ReturnType::Type(_, x) = &item.sig.output;
-        syn::Type::ImplTrait(x) = &**x;
-        syn::TypeParamBound::Trait(syn::TraitBound { path: x, .. }) = &x.bounds[0];
-        syn::PathSegment { arguments: syn::PathArguments::AngleBracketed(x), .. } = &x.segments[0];
-        syn::GenericArgument::AssocType(syn::AssocType { ty: x, .. }) = &x.args[0];
-        syn::Type::Tuple(syn::TypeTuple { elems: x, .. }) = x;
+fn parse_output_ty(item: &syn::ItemFn) -> (PrimReturnKind, Vec<Str>) {
+    let syn::ReturnType::Type(_, ret_ty) = &item.sig.output else {
+        panic!("prim_func must declare a return type");
+    };
+    match &**ret_ty {
+        syn::Type::ImplTrait(it) => {
+            letexp! {
+                syn::TypeParamBound::Trait(syn::TraitBound { path: x, .. }) = &it.bounds[0];
+                syn::PathSegment { arguments: syn::PathArguments::AngleBracketed(x), .. } = &x.segments[0];
+                syn::GenericArgument::AssocType(syn::AssocType { ty: x, .. }) = &x.args[0];
+                syn::Type::Tuple(syn::TypeTuple { elems: x, .. }) = x;
+            }
+            (PrimReturnKind::Iter, x.iter().map(parse_ty).collect())
+        }
+        syn::Type::Tuple(syn::TypeTuple { elems, .. }) => {
+            assert_eq!(elems.len(), 1, "tuple prim_func return must have 1 element");
+            (
+                PrimReturnKind::TupleVal,
+                elems.iter().map(parse_ty).collect(),
+            )
+        }
+        syn::Type::Path(syn::TypePath { path, qself: None }) => {
+            let seg = path.segments.last().unwrap();
+            if seg.ident == "bool" && matches!(seg.arguments, syn::PathArguments::None) {
+                return (PrimReturnKind::BoolPred, vec![]);
+            }
+            if seg.ident == "Option" {
+                if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
+                    if let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
+                        return (PrimReturnKind::OptionVal, vec![parse_ty(inner)]);
+                    }
+                }
+            }
+            (PrimReturnKind::DirectVal, vec![parse_ty(ret_ty)])
+        }
+        _ => panic!("unsupported prim_func return type"),
     }
-    let x: Vec<_> = x.iter().map(parse_ty).collect();
-    x
 }
 
-fn parse_input_ty(item: &syn::ItemFn) -> Vec<Str> {
-    item.sig
-        .inputs
-        .iter()
-        .map(|x| {
-            let syn::FnArg::Typed(x) = x else { panic!() };
-            let x = &*x.ty;
-            parse_ty(x)
-        })
-        .collect()
+fn parse_input_ty(item: &syn::ItemFn) -> (PrimCtxKind, Vec<Str>) {
+    let mut ctx_kind = PrimCtxKind::None;
+    let mut inputs = Vec::new();
+    for (idx, arg) in item.sig.inputs.iter().enumerate() {
+        let syn::FnArg::Typed(pat_ty) = arg else {
+            panic!()
+        };
+        if idx == 0 {
+            if let syn::Type::Reference(ty_ref) = &*pat_ty.ty {
+                ctx_kind = if ty_ref.mutability.is_some() {
+                    PrimCtxKind::MutRef
+                } else {
+                    PrimCtxKind::Ref
+                };
+                continue;
+            }
+        }
+        inputs.push(parse_ty(&pat_ty.ty));
+    }
+    (ctx_kind, inputs)
 }
 
 fn parse_ty(x: &syn::Type) -> Str {
@@ -341,6 +408,40 @@ pub(crate) fn runtime_primitive_functions() -> proc_macro2::TokenStream {
 
         #[prim_func(name = "neg", id = "i64_neg", index = [0, 1], fd = true)]
         fn i64_neg01(a: i64) -> impl Iterator<Item = (i64,)> { a.checked_neg().map(|x| (x,)).into_iter() }
+
+        // --- u32 primitives ---
+        #[prim_func(name = "+", id = "u32_add", index = [0, 1, 2], fd = true)]
+        fn u32_add012(a: u32, b: u32) -> impl Iterator<Item = (u32,)> { a.checked_add(b).map(|x| (x,)).into_iter() }
+
+        #[prim_func(name = "-", id = "u32_sub", index = [0, 1, 2], fd = true)]
+        fn u32_sub012(a: u32, b: u32) -> impl Iterator<Item = (u32,)> { a.checked_sub(b).map(|x| (x,)).into_iter() }
+
+        #[prim_func(name = "*", id = "u32_mul", index = [0, 1, 2], fd = true)]
+        fn u32_mul012(a: u32, b: u32) -> impl Iterator<Item = (u32,)> { a.checked_mul(b).map(|x| (x,)).into_iter() }
+
+        #[prim_func(name = "min", id = "u32_min", index = [0, 1, 2], fd = true)]
+        fn u32_min012(a: u32, b: u32) -> impl Iterator<Item = (u32,)> { std::iter::once((a.min(b),)) }
+
+        #[prim_func(name = "max", id = "u32_max", index = [0, 1, 2], fd = true)]
+        fn u32_max012(a: u32, b: u32) -> impl Iterator<Item = (u32,)> { std::iter::once((a.max(b),)) }
+
+        #[prim_func(name = "<", id = "u32_lt", index = [0, 1], fd = true)]
+        fn u32_lt01(a: u32, b: u32) -> impl Iterator<Item = ()> { (a < b).then_some(()).into_iter() }
+
+        #[prim_func(name = ">", id = "u32_gt", index = [0, 1], fd = true)]
+        fn u32_gt01(a: u32, b: u32) -> impl Iterator<Item = ()> { (a > b).then_some(()).into_iter() }
+
+        #[prim_func(name = "<=", id = "u32_lte", index = [0, 1], fd = true)]
+        fn u32_lte01(a: u32, b: u32) -> impl Iterator<Item = ()> { (a <= b).then_some(()).into_iter() }
+
+        #[prim_func(name = ">=", id = "u32_gte", index = [0, 1], fd = true)]
+        fn u32_gte01(a: u32, b: u32) -> impl Iterator<Item = ()> { (a >= b).then_some(()).into_iter() }
+
+        #[prim_func(name = "to-u32", id = "i64_to_u32", index = [0, 1], fd = true)]
+        fn i64_to_u3201(a: i64) -> impl Iterator<Item = (u32,)> { u32::try_from(a).ok().map(|x| (x,)).into_iter() }
+
+        #[prim_func(name = "to-i64", id = "u32_to_i64", index = [0, 1], fd = true)]
+        fn u32_to_i6401(a: u32) -> impl Iterator<Item = (i64,)> { std::iter::once((i64::from(a),)) }
 
     }
 }

@@ -13,7 +13,7 @@ mod typed_set;
 mod typed_vec;
 mod union_find;
 
-pub mod runtime;
+pub use oatlog_runtime as runtime;
 
 #[cfg(test)]
 mod expect_tests;

@@ -4,7 +4,10 @@
 //! Pre codegen.
 
 use crate::{
-    frontend::sexp::OrdF64,
+    frontend::{
+        primitive::{PrimCtxKind, PrimReturnKind},
+        sexp::OrdF64,
+    },
     ids::{ColumnId, GlobalId, IndexId, RelationId, TypeId, VariableId},
     typed_vec::TVec,
 };
@@ -60,6 +63,9 @@ pub(crate) struct Theory {
     pub(crate) relations: TVec<RelationId, Option<RelationData>>,
     pub(crate) rule_variables: TVec<VariableId, VariableData>,
     pub(crate) global_variable_types: TVec<GlobalId, TypeId>,
+    pub(crate) named_globals: Vec<(&'static str, GlobalId)>,
+    pub(crate) named_schedules: Vec<(&'static str, Schedule)>,
+    pub(crate) context_ty: Option<&'static str>,
     pub(crate) rule_tries: Vec<RuleTrie>,
     pub(crate) named_rulesets: Vec<RulesetPlan>,
     pub(crate) check_plans: Vec<CheckPlan>,
@@ -129,22 +135,36 @@ impl TypeData {
             kind: TypeKind::Symbolic,
         }
     }
-    pub(crate) fn new_primitive(name: &'static str, type_path: &'static str) -> Self {
+    pub(crate) fn new_primitive(
+        name: &'static str,
+        type_path: &'static str,
+        repr_u32: bool,
+    ) -> Self {
         match name {
             "()" => Self {
                 name: "unit",
                 kind: TypeKind::Primitive {
                     type_path: "THIS_STRING_SHOULD_NOT_APPEAR_IN_GENERATED_CODE",
+                    repr_u32: false,
                 },
             },
             _ => Self {
                 name,
-                kind: TypeKind::Primitive { type_path },
+                kind: TypeKind::Primitive {
+                    type_path,
+                    repr_u32,
+                },
             },
         }
     }
     pub(crate) fn is_zero_sized(&self) -> bool {
         self.name == "unit"
+    }
+    pub(crate) fn is_repr_u32(&self) -> bool {
+        match self.kind {
+            TypeKind::Symbolic => true,
+            TypeKind::Primitive { repr_u32, .. } => repr_u32,
+        }
     }
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -152,7 +172,10 @@ pub(crate) enum TypeKind {
     /// Has union-find
     Symbolic,
     /// Does not have union-find
-    Primitive { type_path: &'static str },
+    Primitive {
+        type_path: &'static str,
+        repr_u32: bool,
+    },
 }
 
 /// General over all relations
@@ -191,12 +214,21 @@ impl RelationData {
             kind: RelationKind::Global { id },
         }
     }
+    pub(crate) fn new_extern_const(name: &'static str, ty: TypeId, expr: &'static str) -> Self {
+        Self {
+            name,
+            columns: iter::once(ty).collect(),
+            kind: RelationKind::ExternConst { expr },
+        }
+    }
     pub(crate) fn new_primitive(
         ident: &'static str,
         columns: TVec<ColumnId, TypeId>,
         codegen: proc_macro2::TokenStream,
         out_col: Option<ColumnId>,
         takes_uf: bool,
+        ctx_kind: PrimCtxKind,
+        return_kind: PrimReturnKind,
     ) -> Self {
         Self {
             name: ident,
@@ -205,16 +237,14 @@ impl RelationData {
                 codegen,
                 out_col,
                 takes_uf,
+                ctx_kind,
+                return_kind,
             },
         }
     }
 
     pub(crate) fn can_radix_sort_new(&self, types: &TVec<TypeId, TypeData>) -> bool {
-        self.columns
-            .iter()
-            .copied()
-            .all(|x| types[x].kind == TypeKind::Symbolic)
-            && self.columns.len() <= 4
+        self.columns.iter().copied().all(|x| types[x].is_repr_u32()) && self.columns.len() <= 4
     }
 }
 
@@ -235,10 +265,15 @@ pub enum RelationKind {
     Global {
         id: GlobalId,
     },
+    ExternConst {
+        expr: &'static str,
+    },
     Primitive {
         codegen: proc_macro2::TokenStream,
         out_col: Option<ColumnId>,
         takes_uf: bool,
+        ctx_kind: PrimCtxKind,
+        return_kind: PrimReturnKind,
     },
 }
 
@@ -332,7 +367,7 @@ impl VariableData {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Inclusion {
     All,
     Old,
@@ -383,7 +418,8 @@ pub(crate) enum PremiseKind {
     /// AKA semi-join.
     /// if relation.check(a, b) { .. }
     SemiJoin {
-        index: IndexId, // TODO: PERF: semi-joins should have inclusion
+        index: IndexId,
+        inclusion: Inclusion,
     },
 }
 
@@ -446,6 +482,9 @@ impl Theory {
                     relations,
                     rule_variables,
                     global_variable_types,
+                    named_globals: _,
+                    named_schedules: _,
+                    context_ty: _,
                     rule_tries,
                     named_rulesets,
                     check_plans: _,
@@ -461,7 +500,7 @@ impl Theory {
                             .map(|(type_id, &TypeData { name, ref kind })| {
                                 let kind = match kind {
                                     TypeKind::Symbolic => "[symbolic]",
-                                    TypeKind::Primitive { type_path } => type_path,
+                                    TypeKind::Primitive { type_path, .. } => type_path,
                                 };
                                 (
                                     DbgStr([type_id.to_string(), name.to_string()]),
@@ -583,10 +622,19 @@ impl Theory {
                     RelationKind::Global { id } => {
                         write!(f, "{:?}", DbgStr(["Global".to_string(), id.to_string()]))
                     }
+                    RelationKind::ExternConst { expr } => {
+                        write!(
+                            f,
+                            "{:?}",
+                            DbgStr(["ExternConst".to_string(), (*expr).to_string()])
+                        )
+                    }
                     RelationKind::Primitive {
                         codegen: _,
                         out_col: _,
                         takes_uf: _,
+                        ctx_kind: _,
+                        return_kind: _,
                     } => {
                         write!(f, "{:?}", DbgStr(["Primitive".to_string()]))
                     }
@@ -656,7 +704,11 @@ impl Theory {
                     Premise::Relation {
                         relation,
                         args,
-                        kind: PremiseKind::SemiJoin { index },
+                        kind:
+                            PremiseKind::SemiJoin {
+                                index,
+                                inclusion: _,
+                            },
                     } => {
                         write!(
                             f,

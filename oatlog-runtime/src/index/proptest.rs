@@ -1,5 +1,4 @@
-use crate::runtime::{HashMap, IndexedSortedList};
-use itertools::Itertools as _;
+use crate::{HashMap, IndexedSortedList};
 use proptest::prelude::*;
 use std::{fmt::Debug, hash::Hash};
 
@@ -26,9 +25,11 @@ proptest! {
             v
         };
         let expected = {
-            let prefix = &v[0..idx];
-            let suffix = &v[idx..];
-            prefix.iter().copied().chain(suffix.iter().copied().dedup()).collect_vec()
+            let mut suffix = v[idx..].to_vec();
+            suffix.dedup();
+            let mut out = v[0..idx].to_vec();
+            out.extend(suffix);
+            out
         };
         assert_eq!(expected, current);
     }
@@ -55,11 +56,6 @@ where
     Key: Debug + Clone + 'static + Ord,
     Value: Debug + Clone + 'static + Ord,
 {
-    // let action: BoxedStrategy<Action<Key, Value>> =
-    //     proptest::sample::select(vec![iter, reconstruct, iter_all])
-    //         .prop_flat_map(std::convert::identity)
-    //         .boxed();
-
     proptest::collection::vec(
         proptest::prop_oneof![
             key.clone().prop_map(Action::Iter),
@@ -78,18 +74,9 @@ where
 
 #[rustfmt::skip]
 proptest! {
-    // #![proptest_config(ProptestConfig::with_cases(1000))]
     #[test] fn test_index_1_0(actions in actions_strategy(0..ELEM, Just(()))) { index_test(actions); }
     #[test] fn test_index_0_1(actions in actions_strategy(Just(()), 0..ELEM)) { index_test(actions); }
     #[test] fn test_index_1_1(actions in actions_strategy(0..ELEM, 0..ELEM)) { index_test(actions); }
-    // #[test] fn test_index_1_2(actions in actions_strategy((0..ELEM), (0..ELEM, 0..ELEM))) { index_test(actions); }
-    // #[test] fn test_index_1_3(actions in actions_strategy((0..ELEM), (0..ELEM, 0..ELEM, 0..ELEM))) { index_test(actions); }
-    // #[test] fn test_index_2_1(actions in actions_strategy((0..ELEM, 0..ELEM), (0..ELEM))) { index_test(actions); }
-    // #[test] fn test_index_2_2(actions in actions_strategy((0..ELEM, 0..ELEM), (0..ELEM, 0..ELEM))) { index_test(actions); }
-    // #[test] fn test_index_2_3(actions in actions_strategy((0..ELEM, 0..ELEM), (0..ELEM, 0..ELEM, 0..ELEM))) { index_test(actions); }
-    // #[test] fn test_index_3_1(actions in actions_strategy((0..ELEM, 0..ELEM, 0..ELEM), (0..ELEM))) { index_test(actions); }
-    // #[test] fn test_index_3_2(actions in actions_strategy((0..ELEM, 0..ELEM, 0..ELEM), (0..ELEM, 0..ELEM))) { index_test(actions); }
-    // #[test] fn test_index_3_3(actions in actions_strategy((0..ELEM, 0..ELEM, 0..ELEM), (0..ELEM, 0..ELEM, 0..ELEM))) { index_test(actions); }
 }
 
 fn index_test<

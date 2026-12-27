@@ -134,6 +134,7 @@ struct TypeData {
     collection: Option<Vec<Str>>,
     /// `i64 -> std::primitive::i64`
     primitive: Option<&'static str>,
+    repr_u32: bool,
 }
 impl TypeData {
     fn can_unify(&self) -> bool {
@@ -239,17 +240,19 @@ const BUILTIN_I64: &str = "i64";
 const BUILTIN_F64: &str = "f64";
 const BUILTIN_STRING: &str = "String";
 const BUILTIN_BOOL: &str = "bool";
+const BUILTIN_U32: &str = "u32";
 const BUILTIN_UNIT: &str = "()"; // TODO: "()" -> "unit" to avoid fixup in backend.
 
 pub(crate) const TYPE_UNIT: TypeId = TypeId(0);
 
-const BUILTIN_SORTS: [(&str, &str, TypeId); 5] = [
-    (BUILTIN_UNIT, "std::primitive::unit", TYPE_UNIT),
-    (BUILTIN_I64, "std::primitive::i64", TypeId(1)),
-    (BUILTIN_F64, "OrdF64", TypeId(2)),
+const BUILTIN_SORTS: [(&str, &str, bool, TypeId); 6] = [
+    (BUILTIN_UNIT, "std::primitive::unit", false, TYPE_UNIT),
+    (BUILTIN_I64, "std::primitive::i64", false, TypeId(1)),
+    (BUILTIN_F64, "OrdF64", false, TypeId(2)),
     // TODO: bool seems to work fine in tests.
-    (BUILTIN_BOOL, "std::primitive::bool", TypeId(3)),
-    (BUILTIN_STRING, "runtime::IString", TypeId(4)),
+    (BUILTIN_BOOL, "std::primitive::bool", true, TypeId(3)),
+    (BUILTIN_STRING, "runtime::IString", true, TypeId(4)),
+    (BUILTIN_U32, "std::primitive::u32", true, TypeId(5)),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -367,6 +370,12 @@ pub(crate) struct Parser {
     global_variable_names: BTreeMap<Str, GlobalId>,
     /// Global variables are merged if they are computed identically.
     compute_to_global: BTreeMap<ComputeMethod, GlobalId>,
+    /// Compile-time inline Rust constants (`extern-const`).
+    extern_consts: BTreeMap<Str, (TypeId, RelationId)>,
+    /// Named compiled schedules (`(schedule <name> <schedule>+)`).
+    named_schedules: Vec<(&'static str, lir::Schedule)>,
+    /// Optional user context type (`extern-context`).
+    context_ty: Option<&'static str>,
     /// Instructions to execute upon theory creation.
     initial: Vec<lir::Initial>,
 
@@ -382,6 +391,9 @@ impl Parser {
     pub(crate) fn new() -> Self {
         let mut parser = Parser {
             compute_to_global: BTreeMap::new(),
+            extern_consts: BTreeMap::new(),
+            named_schedules: Vec::new(),
+            context_ty: None,
             function_possible_ids: BTreeMap::new(),
             global_variable_names: BTreeMap::new(),
             global_variables: TVec::new(),
@@ -397,9 +409,9 @@ impl Parser {
             interner: crate::runtime::StringIntern::new(),
             lang_relations: BTreeMap::new(),
         };
-        for (builtin, path, expected_id) in BUILTIN_SORTS {
+        for (builtin, path, repr_u32, expected_id) in BUILTIN_SORTS {
             let id: TypeId = parser
-                .add_sort(Spanned::new(builtin, None), None, Some(path))
+                .add_sort(Spanned::new(builtin, None), None, Some(path), repr_u32)
                 .unwrap();
             assert_eq!(id, expected_id);
         }
@@ -430,7 +442,7 @@ impl Parser {
             .types
             .iter()
             .map(|t| match t.primitive {
-                Some(primitive) => hir::Type::new_primitive(*t.name, primitive),
+                Some(primitive) => hir::Type::new_primitive(*t.name, primitive, t.repr_u32),
                 None => hir::Type::new_symbolic(*t.name),
             })
             .collect();
@@ -448,6 +460,13 @@ impl Parser {
                 .iter()
                 .map(|i| i.relation_id)
                 .collect(),
+            named_globals: self
+                .global_variable_names
+                .iter()
+                .map(|(k, &v)| (**k, v))
+                .collect(),
+            named_schedules: self.named_schedules.clone(),
+            context_ty: self.context_ty,
             initial: self.initial.clone(),
             interner: self.interner.clone(),
         }
@@ -492,14 +511,39 @@ impl Parser {
                 if let Some((container, args)) = primitive {
                     let _: TypeId = self.add_container_sort(name, container, args)?;
                 } else {
-                    let _: TypeId = self.add_sort(name, None, None)?;
+                    let _: TypeId = self.add_sort(name, None, None, true)?;
                 }
             }
-            egglog_ast::Statement::ExternSort { name, type_path } => {
-                let _: TypeId = self.add_sort(name, None, Some(*type_path))?;
+            egglog_ast::Statement::ExternSort {
+                name,
+                type_path,
+                repr_u32,
+            } => {
+                let _: TypeId = self.add_sort(name, None, Some(*type_path), repr_u32)?;
+            }
+            egglog_ast::Statement::ExternConst { name, ty, expr } => {
+                let ty_id = self.type_ids.lookup(ty)?;
+                if self.types[ty_id].can_unify() {
+                    return err!("extern-const type must be a primitive or extern-sort");
+                }
+                if self.extern_consts.contains_key(&name)
+                    || self.global_variable_names.contains_key(&name)
+                {
+                    return err!("constant or global `{name}` already defined");
+                }
+                let rel_id = self
+                    .hir_relations
+                    .push(hir::Relation::extern_const(*name, ty_id, *expr));
+                self.extern_consts.insert(name, (ty_id, rel_id));
+            }
+            egglog_ast::Statement::ExternContext { type_path } => {
+                if self.context_ty.is_some() {
+                    return err!("extern-context already defined");
+                }
+                self.context_ty = Some(*type_path);
             }
             egglog_ast::Statement::Datatype { name, variants } => {
-                let output = self.add_sort(name, None, None)?;
+                let output = self.add_sort(name, None, None, true)?;
                 for egglog_ast::Variant { name, types, cost } in variants.into_iter().map(|x| x.x) {
                     self.add_function(FunctionKind::Egg {
                         name,
@@ -513,7 +557,7 @@ impl Parser {
                 for item in &datatypes {
                     let (name, sub) = &item.x;
                     if matches!(sub, egglog_ast::SubDatatypes::Variants(_)) {
-                        let _: TypeId = self.add_sort(*name, None, None)?;
+                        let _: TypeId = self.add_sort(*name, None, None, true)?;
                     }
                 }
                 // Pass 1b: register any nested sort declarations (e.g., containers) that may reference the sorts above.
@@ -598,7 +642,16 @@ impl Parser {
                 rule,
             } => {
                 let egglog_ast::Rule { facts, actions } = rule;
-                compile_rule::add_rule(self, name, ruleset, facts, actions, span!())?;
+                for expanded in expand_any_of(facts) {
+                    compile_rule::add_rule(
+                        self,
+                        name,
+                        ruleset,
+                        expanded,
+                        actions.clone(),
+                        span!(),
+                    )?;
+                }
             }
             egglog_ast::Statement::Rewrite {
                 ruleset,
@@ -637,7 +690,16 @@ impl Parser {
                         lhs.span,
                     ));
                 }
-                compile_rule::add_rule(self, None, ruleset, facts, actions, span!())?;
+                for expanded in expand_any_of(facts) {
+                    compile_rule::add_rule(
+                        self,
+                        None,
+                        ruleset,
+                        expanded,
+                        actions.clone(),
+                        span!(),
+                    )?;
+                }
             }
             egglog_ast::Statement::BiRewrite { ruleset, rewrite } => {
                 let egglog_ast::Rewrite {
@@ -662,84 +724,90 @@ impl Parser {
                         },
                         rhs.span,
                     )];
-                    compile_rule::add_rule(self, None, ruleset, facts, actions, span!())?;
+                    for expanded in expand_any_of(facts) {
+                        compile_rule::add_rule(
+                            self,
+                            None,
+                            ruleset,
+                            expanded,
+                            actions.clone(),
+                            span!(),
+                        )?;
+                    }
                 }
             }
-            egglog_ast::Statement::Action(action) => {
-                match action.x {
-                    egglog_ast::Action::Let { name, expr } => {
-                        self.add_toplevel_binding(Some(name), expr)?;
-                    }
-                    egglog_ast::Action::Set {
-                        table,
-                        args,
-                        result,
-                    } => {
-                        let (rel_id, mut arg_globals) =
-                            self.resolve_toplevel_table_call(table, args)?;
-                        let expected_out = self.lang_relations[&rel_id].output;
-                        let (res_id, res_ty) =
-                            self.eval_toplevel_expr_typed(result, Some(expected_out))?;
-                        if expected_out != res_ty {
-                            return err!("set value type mismatch");
-                        }
-                        arg_globals.push(res_id);
-                        self.initial.push(lir::Initial::Set {
-                            relation: rel_id,
-                            args: arg_globals,
-                        });
-                    }
-                    egglog_ast::Action::Panic { message } => {
-                        self.initial.push(lir::Initial::Panic(*message));
-                    }
-                    egglog_ast::Action::Union { lhs, rhs } => {
-                        let (lhs_id, lhs_ty) = self.eval_toplevel_expr(lhs)?;
-                        let (rhs_id, rhs_ty) = self.eval_toplevel_expr(rhs)?;
-                        if lhs_ty != rhs_ty || !self.types[lhs_ty].can_unify() {
-                            return err!("union requires two expressions of the same symbolic sort");
-                        }
-                        self.initial.push(lir::Initial::Union(lhs_id, rhs_id));
-                    }
-                    egglog_ast::Action::Expr(expr) => {
-                        self.add_toplevel_binding(None, expr)?;
-                    }
-                    egglog_ast::Action::Change {
-                        table,
-                        args,
-                        change,
-                    } => {
-                        let (rel_id, arg_globals) =
-                            self.resolve_toplevel_table_call(table, args)?;
-                        match change {
-                            egglog_ast::Change::Subsume => {
-                                let rel = &self.hir_relations[rel_id];
-                                if !matches!(rel.kind, hir::RelationTy::Table)
-                                    || rel.implicit_rules.len() == 0
-                                {
-                                    return err!(
-                                        "subsume is only supported on constructors and functions"
-                                    );
-                                }
-                                self.initial.push(lir::Initial::Subsume {
-                                    relation: rel_id,
-                                    args: arg_globals,
-                                });
-                            }
-                            egglog_ast::Change::Delete => {
-                                let rel = &self.hir_relations[rel_id];
-                                if !matches!(rel.kind, hir::RelationTy::Table) {
-                                    return err!("delete is only supported on table relations");
-                                }
-                                self.initial.push(lir::Initial::Delete {
-                                    relation: rel_id,
-                                    args: arg_globals,
-                                });
-                            }
-                        }
-                    }
-                    egglog_ast::Action::Extract { .. } => return refuse_msg,
+            egglog_ast::Statement::Action(action) => match action.x {
+                egglog_ast::Action::Let { name, expr } => {
+                    self.add_toplevel_binding(Some(name), expr)?;
                 }
-            }
+                egglog_ast::Action::Set {
+                    table,
+                    args,
+                    result,
+                } => {
+                    let (rel_id, mut arg_globals) =
+                        self.resolve_toplevel_table_call(table, args)?;
+                    let expected_out = self.lang_relations[&rel_id].output;
+                    let (res_id, res_ty) =
+                        self.eval_toplevel_expr_typed(result, Some(expected_out))?;
+                    if expected_out != res_ty {
+                        return err!("set value type mismatch");
+                    }
+                    arg_globals.push(res_id);
+                    self.initial.push(lir::Initial::Set {
+                        relation: rel_id,
+                        args: arg_globals,
+                    });
+                }
+                egglog_ast::Action::Panic { message } => {
+                    self.initial.push(lir::Initial::Panic(*message));
+                }
+                egglog_ast::Action::Union { lhs, rhs } => {
+                    let (lhs_id, lhs_ty) = self.eval_toplevel_expr(lhs)?;
+                    let (rhs_id, rhs_ty) = self.eval_toplevel_expr(rhs)?;
+                    if lhs_ty != rhs_ty || !self.types[lhs_ty].can_unify() {
+                        return err!("union requires two expressions of the same symbolic sort");
+                    }
+                    self.initial.push(lir::Initial::Union(lhs_id, rhs_id));
+                }
+                egglog_ast::Action::Expr(expr) => {
+                    self.add_toplevel_binding(None, expr)?;
+                }
+                egglog_ast::Action::Change {
+                    table,
+                    args,
+                    change,
+                } => {
+                    let (rel_id, arg_globals) = self.resolve_toplevel_table_call(table, args)?;
+                    match change {
+                        egglog_ast::Change::Subsume => {
+                            let rel = &self.hir_relations[rel_id];
+                            if !matches!(rel.kind, hir::RelationTy::Table)
+                                || rel.implicit_rules.len() == 0
+                            {
+                                return err!(
+                                    "subsume is only supported on constructors and functions"
+                                );
+                            }
+                            self.initial.push(lir::Initial::Subsume {
+                                relation: rel_id,
+                                args: arg_globals,
+                            });
+                        }
+                        egglog_ast::Change::Delete => {
+                            let rel = &self.hir_relations[rel_id];
+                            if !matches!(rel.kind, hir::RelationTy::Table) {
+                                return err!("delete is only supported on table relations");
+                            }
+                            self.initial.push(lir::Initial::Delete {
+                                relation: rel_id,
+                                args: arg_globals,
+                            });
+                        }
+                    }
+                }
+                egglog_ast::Action::Extract { .. } => return refuse_msg,
+            },
             egglog_ast::Statement::RunSchedule(schedule) => match schedule.x {
                 egglog_ast::Schedule::Repeat(repeat, ref inner)
                     if matches!(
@@ -769,6 +837,13 @@ impl Parser {
                     self.initial.push(lir::Initial::RunSchedule(lowered));
                 }
             },
+            egglog_ast::Statement::NamedSchedule { name, schedule } => {
+                if self.named_schedules.iter().any(|(n, _)| *n == *name) {
+                    return err!("schedule `{name}` already defined");
+                }
+                let lowered = self.lower_schedule(schedule.x, schedule.span)?;
+                self.named_schedules.push((*name, lowered));
+            }
             egglog_ast::Statement::PrintOverallStatistics => {
                 // ignored
             }
@@ -853,6 +928,7 @@ impl Parser {
         name: Str,
         collection: Option<Vec<Str>>,
         primitive: Option<&'static str>,
+        repr_u32: bool,
     ) -> MResult<TypeId> {
         let type_id = self.type_ids.add_unique(name)?;
         self.types.push_expected(
@@ -861,6 +937,7 @@ impl Parser {
                 name,
                 collection: collection.clone(),
                 primitive,
+                repr_u32,
             },
         );
         // Auto-register `!=` for every sort except `()` and `i64` (which defines `!=` in runtime primitives).
@@ -878,8 +955,8 @@ impl Parser {
                 quote::format_ident!("oatlog_ne_{}", name.to_snake_case())
             };
             let item_fn: syn::ItemFn = syn::parse2(quote::quote! {
-                fn #fn_ident(a: #rust_ty, b: #rust_ty) -> impl Iterator<Item = ()> {
-                    (a != b).then_some(()).into_iter()
+                fn #fn_ident(a: #rust_ty, b: #rust_ty) -> bool {
+                    a != b
                 }
             })
             .unwrap();
@@ -893,6 +970,8 @@ impl Parser {
                     syn: item_fn,
                     ident: fn_ident.to_string(),
                     takes_uf: false,
+                    ctx_kind: primitive::PrimCtxKind::None,
+                    return_kind: primitive::PrimReturnKind::BoolPred,
                 }]
                 .into_iter()
                 .collect(),
@@ -955,6 +1034,8 @@ impl Parser {
                 syn: item_fn,
                 ident,
                 takes_uf: true,
+                ctx_kind: primitive::PrimCtxKind::None,
+                return_kind: primitive::PrimReturnKind::Iter,
             }]
             .into_iter()
             .collect(),
@@ -1020,7 +1101,7 @@ impl Parser {
         let pascal_name: &'static str = name.to_pascal_case().leak();
         let snake_name = name.to_snake_case();
         let prim_path = if is_symbolic { None } else { Some(pascal_name) };
-        let sort_ty_id = self.add_sort(name, Some(vec![container]), prim_path)?;
+        let sort_ty_id = self.add_sort(name, Some(vec![container]), prim_path, true)?;
         self.containers.push(lir::ContainerSpec {
             ty: sort_ty_id,
             kind: kind.clone(),
@@ -1685,8 +1766,7 @@ impl Parser {
 
                 let extract_cost = match &kind {
                     EggFunctionKind::Constructor { cost, .. } => *cost,
-                    EggFunctionKind::Function { .. } => Some(1),
-                    EggFunctionKind::Relation => None,
+                    EggFunctionKind::Function { .. } | EggFunctionKind::Relation => None,
                 };
                 let mut insert_only = false;
                 let relation_id = self.hir_relations.push(hir::Relation::table(
@@ -1830,6 +1910,8 @@ impl Parser {
                     syn,
                     ident,
                     takes_uf,
+                    ctx_kind,
+                    return_kind,
                 } = indexes[ImplicitRuleId(0)].clone();
 
                 assert!(
@@ -1847,7 +1929,14 @@ impl Parser {
                         let ident = ident.leak();
 
                         let relation_id = self.hir_relations.push(hir::Relation::primitive(
-                            columns, *name, None, syn, ident, takes_uf,
+                            columns,
+                            *name,
+                            None,
+                            syn,
+                            ident,
+                            takes_uf,
+                            ctx_kind,
+                            return_kind,
                         ));
 
                         self.lang_relations.insert(relation_id, lang_function);
@@ -1875,6 +1964,8 @@ impl Parser {
                             syn,
                             ident,
                             takes_uf,
+                            ctx_kind,
+                            return_kind,
                         ));
 
                         self.lang_relations.insert(relation_id, lang_function);
@@ -2077,8 +2168,19 @@ impl Parser {
                 (self.add_global(ty, compute), ty)
             }
             Expr::Var(x) => {
-                let id = self.global_variable_names.lookup(x, "global variable")?;
-                (id, self.global_variables[id].ty)
+                if let Some(&(ty, rel_id)) = self.extern_consts.get(&x) {
+                    let id = self.add_global(
+                        ty,
+                        ComputeMethod::Function {
+                            function: rel_id,
+                            args: vec![],
+                        },
+                    );
+                    (id, ty)
+                } else {
+                    let id = self.global_variable_names.lookup(x, "global variable")?;
+                    (id, self.global_variables[id].ty)
+                }
             }
             Expr::Call(name, args) => {
                 let possible_ids = self.function_possible_ids.lookup(name, "function")?;
@@ -2270,6 +2372,36 @@ impl Parser {
     }
 }
 
+fn expand_any_of(facts: Vec<Spanned<egglog_ast::Fact>>) -> Vec<Vec<Spanned<egglog_ast::Fact>>> {
+    let mut acc: Vec<Vec<Spanned<egglog_ast::Fact>>> = vec![vec![]];
+    for fact in facts {
+        match fact.x {
+            egglog_ast::Fact::AnyOf(branches) => {
+                let mut expanded_branches: Vec<Vec<Spanned<egglog_ast::Fact>>> = Vec::new();
+                for branch in branches {
+                    expanded_branches.extend(expand_any_of(branch));
+                }
+                let mut next = Vec::with_capacity(acc.len() * expanded_branches.len());
+                for prefix in &acc {
+                    for branch in &expanded_branches {
+                        let mut combined = Vec::with_capacity(prefix.len() + branch.len());
+                        combined.extend(prefix.iter().cloned());
+                        combined.extend(branch.iter().cloned());
+                        next.push(combined);
+                    }
+                }
+                acc = next;
+            }
+            _ => {
+                for prefix in &mut acc {
+                    prefix.push(fact.clone());
+                }
+            }
+        }
+    }
+    acc
+}
+
 mod compile_rule {
     use super::{
         ComputeMethod, Expr, MError, MResult, MapExt as _, Parser, QSpan, Spanned, Str, TYPE_UNIT,
@@ -2377,7 +2509,16 @@ mod compile_rule {
                     ))
                 }
                 Expr::Var(s) => {
-                    if let Some(&global_id) = self.parser.global_variable_names.get(s) {
+                    if let Some(&(ty, relation_id)) = self.parser.extern_consts.get(s) {
+                        let _: VariableId = self.type_uf.0.push(Some(ty));
+                        let _: VariableId = self.spans.push(span);
+                        let _: VariableId = self.labels.push(**s);
+                        self.flattened.push(FlatExpr::Possible(
+                            Spanned::new("extern-const", span),
+                            vec![relation_id],
+                            vec![],
+                        ))
+                    } else if let Some(&global_id) = self.parser.global_variable_names.get(s) {
                         let global = &self.parser.global_variables[&global_id];
                         let relation_id = global.relation_id;
                         let ty = global.ty;
@@ -2510,6 +2651,9 @@ mod compile_rule {
                 egglog_ast::Fact::Expr(expr) => {
                     let _: VariableId = flat.flatten(&expr);
                 }
+                egglog_ast::Fact::AnyOf(_) => {
+                    unreachable!("any-of facts are expanded before build_rule_inner");
+                }
             }
         }
         let n_fact = flat.flattened.len();
@@ -2554,8 +2698,7 @@ mod compile_rule {
                     args,
                     change,
                 } => {
-                    let id: VariableId =
-                        flat.flatten(&spanned!(Expr::Call(table, args.clone())));
+                    let id: VariableId = flat.flatten(&spanned!(Expr::Call(table, args.clone())));
                     match change {
                         egglog_ast::Change::Subsume => {
                             subsume_actions.insert(id);
@@ -2661,10 +2804,7 @@ mod compile_rule {
         for &(relation, _, span) in &action_deletes {
             let rel = &parser.hir_relations[relation];
             if !matches!(rel.kind, hir::RelationTy::Table) {
-                return Err(bare_!(
-                    span,
-                    "delete is only supported on table relations"
-                ));
+                return Err(bare_!(span, "delete is only supported on table relations"));
             }
         }
 

@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 egglog.workspace = true
 expect-test.workspace = true
-oatlog.workspace = true
+oatlog = { workspace = true, features = ["compiler", "debug-invariants"] }
 paste.workspace = true
 regex.workspace = true
 

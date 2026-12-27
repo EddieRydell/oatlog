@@ -1,0 +1,21 @@
+[package]
+name = "oatlog-runtime"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+debug-invariants = []
+stats = []
+serde = ["dep:serde"]
+
+[dependencies]
+hashbrown = { version = "0.15", default-features = false, features = ["inline-more"] }
+serde = { workspace = true, optional = true }
+voracious_radix_sort.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
