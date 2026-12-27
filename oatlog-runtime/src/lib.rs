@@ -356,6 +356,7 @@ pub trait Relation {
     fn new() -> Self;
     fn clear(&mut self);
     fn has_new(&self) -> bool;
+    fn last_modified(&self) -> TimeStamp;
     fn clear_new(&mut self);
     fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row>;
     fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row>;

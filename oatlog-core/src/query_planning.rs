@@ -88,6 +88,14 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
 
     let mut table_can_subsume: TVec<RelationId, bool> = tvec![false; non_new_relations];
     let mut table_can_delete: TVec<RelationId, bool> = tvec![false; non_new_relations];
+    let mut table_is_analysis_target: TVec<RelationId, bool> = tvec![false; non_new_relations];
+    let mut table_is_analysis_source: TVec<RelationId, bool> = tvec![false; non_new_relations];
+    for analysis in &theory.analyses {
+        table_is_analysis_target[analysis.analysis_rel] = true;
+        for hook in &analysis.hooks {
+            table_is_analysis_source[hook.ctor_rel] = true;
+        }
+    }
     for rule in &theory.symbolic_rules {
         for &(rel, _) in &rule.subsume {
             table_can_subsume[rel] = true;
@@ -180,6 +188,8 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                     table_can_subsume[relation_id],
                     table_can_delete[relation_id],
                     relation.extract_cost,
+                    table_is_analysis_target[relation_id],
+                    table_is_analysis_source[relation_id],
                 );
                 lir_relations.push_expected(relation_id, Some(lir_relation));
 
@@ -248,6 +258,7 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
         name: theory.name,
         types,
         containers: theory.containers.clone(),
+        analyses: theory.analyses.clone(),
         relations: lir_relations,
         global_variable_types: theory.global_types.clone(),
         named_globals: theory.named_globals.clone(),

@@ -163,6 +163,12 @@ impl<T: EclassRepr> UnionFind<T> {
         self.num_roots += 1;
         T::new(id)
     }
+    /// Returns true if any new e-classes have been added since the last `take_new`.
+    #[inline]
+    #[must_use]
+    pub fn has_new(&self) -> bool {
+        !self.new.is_empty()
+    }
     /// Called within rule matching. Since query planning constructs at most one `forall x` of a
     /// given type, clearing `new` here is correct.
     #[inline]

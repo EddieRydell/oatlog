@@ -269,6 +269,19 @@ mod ast {
             output: Str,
             merge: Option<Spanned<Expr>>,
         },
+        /// Declare an eager e-class analysis populated automatically during `canonicalize`.
+        /// ```egglog
+        /// (analysis meta (Term) Meta
+        ///     :merge (merge-meta old new)
+        ///     :on-insert ((Const make-const) (Add make-add)))
+        /// ```
+        Analysis {
+            name: Str,
+            sort: Str,
+            output: Str,
+            merge: Option<Spanned<Expr>>,
+            on_insert: Vec<(Str, Str)>,
+        },
         /// Declare a ruleset.
         /// ```egglog
         /// (ruleset foo)
@@ -642,6 +655,42 @@ mod parse {
                         input,
                         output,
                         merge,
+                    }
+                }
+            ),
+            "analysis" => usage!(
+                "(analysis <name> (<sort>) <output sort> :merge <expr> :on-insert ((<ctor> <make-fn>)*))",
+                "(analysis <name> (<sort>) <output sort> :no-merge :on-insert ((<ctor> <make-fn>)*))",
+                {
+                    pattern!(args, [(Atom name), (List input (|x| x.atom("sort"))), (Atom output), (options @ ..)]);
+                    let [sort] = input.as_slice() else {
+                        return err!("analysis expects exactly one input sort");
+                    };
+                    let sort = *sort;
+                    let mut merge = None;
+                    let mut on_insert = Vec::new();
+                    options!(options,
+                        (":merge", [x]) => { merge = Some(parse_expr(*x)?); }
+                        (":no-merge", []) => {}
+                        (":on-insert", [x]) => {
+                            let Sexp::List(pairs) = **x else {
+                                return err_!(x.span, "expected list of (<ctor> <make-fn>) pairs for :on-insert");
+                            };
+                            for pair in pairs {
+                                let Sexp::List(items) = **pair else {
+                                    return err_!(pair.span, "expected (<ctor> <make-fn>) pair");
+                                };
+                                pattern!(items, [(Atom ctor), (Atom make_fn)]);
+                                on_insert.push((ctor, make_fn));
+                            }
+                        }
+                    );
+                    Statement::Analysis {
+                        name,
+                        sort,
+                        output,
+                        merge,
+                        on_insert,
                     }
                 }
             ),
@@ -1200,6 +1249,26 @@ mod roundtrip {
                     let input = comma(input);
                     write!(f, "(function {name} ({input}) {output} {merge})")
                 }
+                Statement::Analysis {
+                    name,
+                    sort,
+                    output,
+                    merge,
+                    on_insert,
+                } => {
+                    let merge = match merge {
+                        Some(expr) => format!(":merge {expr}"),
+                        None => ":no-merge".to_string(),
+                    };
+                    let hooks = on_insert
+                        .iter()
+                        .map(|(ctor, make_fn)| format!("({ctor} {make_fn})"))
+                        .join(" ");
+                    write!(
+                        f,
+                        "(analysis {name} ({sort}) {output} {merge} :on-insert ({hooks}))"
+                    )
+                }
                 Statement::AddRuleSet(name) => write!(f, "(ruleset {name:?})"),
                 Statement::UnstableCombinedRuleset(spanned, vec) => {
                     let vec = comma(vec);
@@ -1473,6 +1542,13 @@ mod shrink {
                     input: _,
                     output: _,
                     merge: _,
+                }
+                | Statement::Analysis {
+                    name: _,
+                    sort: _,
+                    output: _,
+                    merge: _,
+                    on_insert: _,
                 } => none,
                 Statement::AddRuleSet(_name) => none,
                 Statement::UnstableCombinedRuleset(_name, _vec) => none,

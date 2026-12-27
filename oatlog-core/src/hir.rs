@@ -28,6 +28,7 @@ pub(crate) struct Theory {
     pub(crate) name: Option<&'static str>,
     pub(crate) types: TVec<TypeId, Type>,
     pub(crate) containers: Vec<lir::ContainerSpec>,
+    pub(crate) analyses: Vec<lir::AnalysisSpec>,
 
     pub(crate) symbolic_rules: Vec<SymbolicRule>,
     pub(crate) rulesets: Vec<&'static str>,
@@ -1676,6 +1677,15 @@ impl Theory {
         for container in &self.containers {
             types_to_keep[container.ty] = true;
         }
+        for analysis in &self.analyses {
+            relations_to_keep[analysis.analysis_rel] = true;
+            types_to_keep[analysis.sort] = true;
+            types_to_keep[analysis.val_ty] = true;
+            for hook in &analysis.hooks {
+                relations_to_keep[hook.ctor_rel] = true;
+                relations_to_keep[hook.make_rel] = true;
+            }
+        }
         let mut fixpoint = false;
         while !fixpoint {
             fixpoint = true;
@@ -1784,6 +1794,23 @@ impl Theory {
                 Some(lir::ContainerSpec { ty, kind })
             })
             .collect();
+        self.analyses = mem::take(&mut self.analyses)
+            .into_iter()
+            .map(|a| lir::AnalysisSpec {
+                analysis_rel: remap_relations[a.analysis_rel].unwrap(),
+                sort: remap_types[a.sort].unwrap(),
+                val_ty: remap_types[a.val_ty].unwrap(),
+                hooks: a
+                    .hooks
+                    .into_iter()
+                    .map(|h| lir::AnalysisHook {
+                        ctor_rel: remap_relations[h.ctor_rel].unwrap(),
+                        make_rel: remap_relations[h.make_rel].unwrap(),
+                        pass_child_ids: h.pass_child_ids,
+                    })
+                    .collect(),
+            })
+            .collect();
         self.relations = TVec::from_iter_ordered(self.relations.into_iter_enumerate().filter_map(
             |(relation_id, mut relation)| {
                 remap_relations[relation_id].map(|new_relation_id| {
@@ -1856,6 +1883,7 @@ mod debug_print {
                     name,
                     types,
                     containers: _,
+                    analyses: _,
                     symbolic_rules,
                     rulesets,
                     check_rules: _,

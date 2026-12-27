@@ -51,11 +51,29 @@ pub(crate) struct ContainerSpec {
     pub(crate) kind: ContainerKind,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct AnalysisHook {
+    pub(crate) ctor_rel: RelationId,
+    pub(crate) make_rel: RelationId,
+    /// When true, `make_rel` receives `(child_id, child_meta)` for each `sort`-typed key column;
+    /// when false, it receives only `child_meta`.
+    pub(crate) pass_child_ids: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AnalysisSpec {
+    pub(crate) analysis_rel: RelationId,
+    pub(crate) sort: TypeId,
+    pub(crate) val_ty: TypeId,
+    pub(crate) hooks: Vec<AnalysisHook>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Theory {
     pub(crate) name: Option<&'static str>,
     pub(crate) types: TVec<TypeId, TypeData>,
     pub(crate) containers: Vec<ContainerSpec>,
+    pub(crate) analyses: Vec<AnalysisSpec>,
     // TODO loke: not all HIR relations become LIR relations, so the `RelationId` keyspace changes
     // between HIR and LIR. We should actually implement this, not do this `Option` hack.
     // TODO erik: is it actually critical that we have a contagious keyspace? We can just use a
@@ -194,6 +212,8 @@ impl RelationData {
         can_subsume: bool,
         can_delete: bool,
         extract_cost: Option<u64>,
+        is_analysis_target: bool,
+        is_analysis_source: bool,
     ) -> Self {
         Self {
             name,
@@ -203,6 +223,8 @@ impl RelationData {
                 can_subsume,
                 can_delete,
                 extract_cost,
+                is_analysis_target,
+                is_analysis_source,
             },
         }
     }
@@ -261,6 +283,10 @@ pub enum RelationKind {
         can_delete: bool,
         /// Extraction cost (`None` means `:unextractable`).
         extract_cost: Option<u64>,
+        /// True if this unary FD table is the target of an `(analysis ...)` declaration.
+        is_analysis_target: bool,
+        /// True if inserts/merges on this table trigger one or more `(analysis ...)` hooks.
+        is_analysis_source: bool,
     },
     Global {
         id: GlobalId,
@@ -479,6 +505,7 @@ impl Theory {
                     name,
                     types,
                     containers: _,
+                    analyses: _,
                     relations,
                     rule_variables,
                     global_variable_types,
@@ -559,6 +586,8 @@ impl Theory {
                         can_subsume: _,
                         can_delete: _,
                         extract_cost: _,
+                        is_analysis_target: _,
+                        is_analysis_source: _,
                     } => f
                         .debug_struct("Table")
                         .field(

@@ -105,6 +105,7 @@ fn classify_primary<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn codegen_table_relation(
     rel: &RelationData,
     theory: &Theory,
@@ -112,12 +113,29 @@ pub(crate) fn codegen_table_relation(
     can_subsume: bool,
     can_delete: bool,
     extractable: bool,
+    is_analysis_target: bool,
+    is_analysis_source: bool,
 ) -> TokenStream {
     assert!(matches!(rel.kind, RelationKind::Table { .. }));
 
     let rel_ty = ident::rel_ty(rel);
     let cost = u32::try_from(index_to_info.len() * rel.columns.len()).unwrap();
     let primary = classify_primary(rel, theory, index_to_info);
+    if is_analysis_target {
+        assert!(
+            matches!(primary, PrimaryKind::UnarySymbolicFd { .. }),
+            "analysis target must be a unary symbolic FD table"
+        );
+    }
+    if is_analysis_source {
+        assert!(
+            matches!(
+                primary,
+                PrimaryKind::UnarySymbolicFd { .. } | PrimaryKind::HashMapFd { .. }
+            ),
+            "analysis source must be an FD table"
+        );
+    }
     let ctx_ty: TokenStream = match theory.context_ty {
         Some(path) => path.parse().unwrap(),
         None => quote! { () },
@@ -280,6 +298,8 @@ pub(crate) fn codegen_table_relation(
             primary,
             can_subsume,
             can_delete,
+            is_analysis_target,
+            is_analysis_source,
             &ctx_ty,
             &secondary_deferred_flags,
             &secondary_deferred_fns,
@@ -310,6 +330,32 @@ pub(crate) fn codegen_table_relation(
     };
 
     let serde_attr = crate::codegen::serde_derive();
+    let serde_skip = crate::codegen::serde_skip();
+
+    let (analysis_target_field, clear_analysis_target) = if is_analysis_target {
+        let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+        (
+            quote! {
+                #serde_skip
+                pub(crate) tightened_keys: Vec<#k_ty>,
+            },
+            quote! { self.tightened_keys.clear(); },
+        )
+    } else {
+        (quote! {}, quote! {})
+    };
+
+    let (analysis_source_field, clear_analysis_source) = if is_analysis_source {
+        (
+            quote! {
+                #serde_skip
+                pub(crate) analysis_new: Vec<<Self as Relation>::Row>,
+            },
+            quote! { self.analysis_new.clear(); },
+        )
+    } else {
+        (quote! {}, quote! {})
+    };
 
     quote! {
         #[allow(unreachable_pub, unnameable_types)]
@@ -319,10 +365,13 @@ pub(crate) fn codegen_table_relation(
             new: Vec<<Self as Relation>::Row>,
             all: Vec<(#(#col_ty,)* TimeStamp,)>,
             by_ts: Vec<(TimeStamp, <Self as Relation>::Row)>,
+            last_modified: TimeStamp,
             #primary_fields
             #(#secondary_fields)*
             #subsume_field
             #delete_field
+            #analysis_target_field
+            #analysis_source_field
             #(#uf_num_uprooted_at_latest_retain: usize,)*
             dirty: bool,
             all_needs_rebuild: bool,
@@ -343,11 +392,14 @@ pub(crate) fn codegen_table_relation(
                 self.new.clear();
                 self.all.clear();
                 self.by_ts.clear();
+                self.last_modified = TimeStamp(0);
                 #primary_clear
                 #(self.#secondary_field_idents.clear();)*
                 #(self.#secondary_deferred_flags = false;)*
                 #clear_pending_subsumes
                 #clear_pending_deletes
+                #clear_analysis_target
+                #clear_analysis_source
                 #(self.#uf_num_uprooted_at_latest_retain = 0;)*
                 self.dirty = false;
                 self.all_needs_rebuild = false;
@@ -355,8 +407,13 @@ pub(crate) fn codegen_table_relation(
             fn has_new(&self) -> bool {
                 !self.new.is_empty()
             }
+            fn last_modified(&self) -> TimeStamp {
+                self.last_modified
+            }
             fn clear_new(&mut self) {
                 self.new.clear();
+                #clear_analysis_target
+                #clear_analysis_source
                 self.all_needs_rebuild = false;
             }
             fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> {
@@ -708,6 +765,8 @@ fn codegen_update_and_extras(
     primary: PrimaryKind<'_>,
     can_subsume: bool,
     can_delete: bool,
+    is_analysis_target: bool,
+    is_analysis_source: bool,
     ctx_ty: &TokenStream,
     secondary_deferred_flags: &[syn::Ident],
     secondary_deferred_fns: &[syn::Ident],
@@ -842,6 +901,22 @@ fn codegen_update_and_extras(
                 quote! {}
             };
 
+            let push_tightened_on_merge = if is_analysis_target {
+                quote! { self.tightened_keys.push(k); }
+            } else {
+                quote! {}
+            };
+            let push_source_occupied = if is_analysis_source {
+                quote! { self.analysis_new.push((k, x1)); }
+            } else {
+                quote! {}
+            };
+            let push_source_vacant = if is_analysis_source {
+                quote! { self.analysis_new.push((k, v)); }
+            } else {
+                quote! {}
+            };
+
             let update_begin = quote! {
                 for &(x0, mut x1) in insertions {
                     let k = uf.#k_uf.find(x0);
@@ -857,6 +932,8 @@ fn codegen_update_and_extras(
                             *timestamp = latest_timestamp;
                             self.dirty = true;
                             self.all_needs_rebuild = true;
+                            #push_tightened_on_merge
+                            #push_source_occupied
                         }
                     } else {
                         let v = #find_v;
@@ -866,6 +943,7 @@ fn codegen_update_and_extras(
                         if !self.all_needs_rebuild {
                             self.new.push((k, v));
                         }
+                        #push_source_vacant
                         self.dirty = true;
                     }
                 }
@@ -938,6 +1016,19 @@ fn codegen_update_and_extras(
                 }
             };
 
+            let record_uproot_new_root = if is_analysis_target {
+                quote! {
+                    for &(k_uproot, _) in &insertions[offset..] {
+                        let k_root = uf.#k_uf.find(k_uproot);
+                        if self.fd_vec.get(k_root.0 as usize).copied().flatten().is_none() {
+                            self.tightened_keys.push(k_root);
+                        }
+                    }
+                }
+            } else {
+                quote! {}
+            };
+
             let update = quote! {
                 if #no_fresh_uprooted {
                     return false;
@@ -948,6 +1039,7 @@ fn codegen_update_and_extras(
                 if insertions.len() > offset {
                     self.dirty = true;
                     self.all_needs_rebuild = true;
+                    #record_uproot_new_root
                     self.update_begin(&insertions[offset..], uf, ctx, latest_timestamp);
                     #clear_staged_explain
                     true
@@ -1000,6 +1092,9 @@ fn codegen_update_and_extras(
                     #sort_new_impl
                     self.all.extend(self.new.iter().copied().map(|(x0, x1)| (x0, x1, latest_timestamp,)));
                     self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
+                }
+                if !self.new.is_empty() {
+                    self.last_modified = latest_timestamp;
                 }
                 insertions.clear();
                 #debug_invariants
@@ -1066,6 +1161,83 @@ fn codegen_update_and_extras(
                 (quote!(), quote!())
             };
 
+            let mut extras = TokenStream::new();
+            if is_analysis_target {
+                let v_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(1)]]);
+                extras.extend(quote! {
+                    #[allow(dead_code)]
+                    #[inline]
+                    pub fn get_analysis(&self, k: #k_ty) -> Option<#v_ty> {
+                        self.fd_vec
+                            .get(k.0 as usize)
+                            .copied()
+                            .flatten()
+                            .map(|(v, ..)| v)
+                    }
+                    #[allow(dead_code, unused_variables, clippy::panic, clippy::unwrap_used)]
+                    #[inline]
+                    pub(crate) fn set_analysis(
+                        &mut self,
+                        k: #k_ty,
+                        mut x1: #v_ty,
+                        uf: &mut Unification,
+                        ctx: &mut #ctx_ty,
+                        latest_timestamp: TimeStamp,
+                    ) -> (bool, bool) {
+                        let __canon_key = (k,);
+                        let k_idx = k.0 as usize;
+                        if k_idx >= self.fd_vec.len() {
+                            self.fd_vec.resize(k_idx + 1, None);
+                        }
+                        if let Some(#occ_pat) = &mut self.fd_vec[k_idx] {
+                            let changed = false;
+                            #merge_stmt
+                            if changed {
+                                *timestamp = latest_timestamp;
+                                self.dirty = true;
+                                self.all_needs_rebuild = true;
+                                (true, true)
+                            } else {
+                                (false, false)
+                            }
+                        } else {
+                            let v = #find_v;
+                            #register_vacant_explain
+                            self.fd_vec[k_idx] = Some(#vac_val);
+                            self.live_keys.push(k);
+                            if !self.all_needs_rebuild {
+                                self.new.push((k, v));
+                            }
+                            self.dirty = true;
+                            (true, false)
+                        }
+                    }
+                });
+            }
+            if is_analysis_source {
+                if can_subsume {
+                    extras.extend(quote! {
+                        #[allow(dead_code)]
+                        pub(crate) fn iter_live_rows(&self) -> impl Iterator<Item = <Self as Relation>::Row> + '_ {
+                            self.live_keys.iter().copied().filter_map(|x0| {
+                                let (x1, _ts, subsumed,) = self.fd_vec[x0.0 as usize]?;
+                                (!subsumed).then_some((x0, x1))
+                            })
+                        }
+                    });
+                } else {
+                    extras.extend(quote! {
+                        #[allow(dead_code)]
+                        pub(crate) fn iter_live_rows(&self) -> impl Iterator<Item = <Self as Relation>::Row> + '_ {
+                            self.live_keys.iter().copied().filter_map(|x0| {
+                                let (x1, _ts,) = self.fd_vec[x0.0 as usize]?;
+                                Some((x0, x1))
+                            })
+                        }
+                    });
+                }
+            }
+
             (
                 update_begin,
                 update,
@@ -1074,7 +1246,7 @@ fn codegen_update_and_extras(
                 s_method,
                 d_field,
                 d_method,
-                quote!(),
+                extras,
             )
         }
         PrimaryKind::HashMapFd {
@@ -1153,6 +1325,17 @@ fn codegen_update_and_extras(
                 quote! {}
             };
 
+            let push_source_occupied = if is_analysis_source {
+                quote! { self.analysis_new.push((#(#columns,)*)); }
+            } else {
+                quote! {}
+            };
+            let push_source_vacant = if is_analysis_source {
+                quote! { self.analysis_new.push((#(#columns,)*)); }
+            } else {
+                quote! {}
+            };
+
             let update_begin = quote! {
                 for &(#(mut #columns,)*) in insertions {
                     let (#(#key_ident,)*) = (#(#find_keys,)*);
@@ -1166,6 +1349,7 @@ fn codegen_update_and_extras(
                                 *timestamp = latest_timestamp;
                                 self.dirty = true;
                                 self.all_needs_rebuild = true;
+                                #push_source_occupied
                             }
                         }
                         runtime::HashMapEntry::Vacant(entry) => {
@@ -1175,6 +1359,7 @@ fn codegen_update_and_extras(
                             if !self.all_needs_rebuild {
                                 self.new.push((#(#columns,)*));
                             }
+                            #push_source_vacant
                             self.dirty = true;
                         }
                     }
@@ -1319,6 +1504,9 @@ fn codegen_update_and_extras(
                     self.all.extend(self.new.iter().copied().map(|(#(#columns,)*)| (#(#columns,)* latest_timestamp,)));
                     self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
                 }
+                if !self.new.is_empty() {
+                    self.last_modified = latest_timestamp;
+                }
                 insertions.clear();
                 #debug_invariants
                 #(self.#secondary_deferred_flags = true;)*
@@ -1385,6 +1573,30 @@ fn codegen_update_and_extras(
                 (quote!(), quote!())
             };
 
+            let extras = if is_analysis_source {
+                if can_subsume {
+                    quote! {
+                        #[allow(dead_code)]
+                        pub(crate) fn iter_live_rows(&self) -> impl Iterator<Item = <Self as Relation>::Row> + '_ {
+                            self.#field_ident.iter().filter_map(|(&(#(#key_ident,)*), &(#(#value_ident,)* _timestamp, subsumed,))| {
+                                (!subsumed).then_some((#(#columns,)*))
+                            })
+                        }
+                    }
+                } else {
+                    quote! {
+                        #[allow(dead_code)]
+                        pub(crate) fn iter_live_rows(&self) -> impl Iterator<Item = <Self as Relation>::Row> + '_ {
+                            self.#field_ident.iter().map(|(&(#(#key_ident,)*), &(#(#value_ident,)* _timestamp,))| {
+                                (#(#columns,)*)
+                            })
+                        }
+                    }
+                }
+            } else {
+                quote!()
+            };
+
             (
                 update_begin,
                 update,
@@ -1393,7 +1605,7 @@ fn codegen_update_and_extras(
                 s_method,
                 d_field,
                 d_method,
-                quote!(),
+                extras,
             )
         }
         PrimaryKind::UnarySymbolicRel { .. } => {
@@ -1485,6 +1697,9 @@ fn codegen_update_and_extras(
                     self.all.extend(self.new.iter().copied().map(|(x0,)| (x0, latest_timestamp,)));
                     self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
                 }
+                if !self.new.is_empty() {
+                    self.last_modified = latest_timestamp;
+                }
                 #debug_invariants
                 #(self.#secondary_deferred_flags = true;)*
                 #reset_num_uprooted
@@ -1519,6 +1734,7 @@ fn codegen_update_and_extras(
                     self.new.clear();
                     self.all.clear();
                     self.by_ts.clear();
+                    self.last_modified = TimeStamp(0);
                     #(self.#secondary_deferred_flags = true;)*
                 }
                 #[allow(dead_code)]
@@ -1661,6 +1877,9 @@ fn codegen_update_and_extras(
                     self.all.extend(self.new.iter().copied().map(|(#(#columns,)*)| (#(#columns,)* latest_timestamp,)));
                     self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
                 }
+                if !self.new.is_empty() {
+                    self.last_modified = latest_timestamp;
+                }
                 #debug_invariants
                 #(self.#secondary_deferred_flags = true;)*
                 #reset_num_uprooted
@@ -1701,6 +1920,7 @@ fn codegen_update_and_extras(
                     self.new.clear();
                     self.all.clear();
                     self.by_ts.clear();
+                    self.last_modified = TimeStamp(0);
                     #(self.#secondary_deferred_flags = true;)*
                 }
                 #[allow(dead_code)]

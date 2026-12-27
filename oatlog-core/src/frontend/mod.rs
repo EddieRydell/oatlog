@@ -360,6 +360,8 @@ pub(crate) struct Parser {
     type_ids: StringIds<TypeId>,
     /// Declared container sorts (`Vec`, `Set`, `Map`).
     containers: Vec<lir::ContainerSpec>,
+    /// Declared eager e-class analyses (`(analysis ...)`).
+    analyses: Vec<lir::AnalysisSpec>,
 
     /// Every type has a forall relation containing all its instances.
     type_to_forall: BTreeMap<TypeId, RelationId>,
@@ -406,6 +408,7 @@ impl Parser {
             type_to_forall: BTreeMap::new(),
             types: TVec::new(),
             containers: Vec::new(),
+            analyses: Vec::new(),
             interner: crate::runtime::StringIntern::new(),
             lang_relations: BTreeMap::new(),
         };
@@ -454,6 +457,7 @@ impl Parser {
             name: None,
             types,
             containers: self.containers.clone(),
+            analyses: self.analyses.clone(),
             global_types: self.global_variables.iter().map(|i| i.ty).collect(),
             global_to_relation: self
                 .global_variables
@@ -629,6 +633,15 @@ impl Parser {
                         merge,
                     },
                 })?;
+            }
+            egglog_ast::Statement::Analysis {
+                name,
+                sort,
+                output,
+                merge,
+                on_insert,
+            } => {
+                self.add_analysis(name, sort, output, merge, on_insert)?;
             }
             egglog_ast::Statement::AddRuleSet(spanned) => {
                 self.rulesets.insert_unique(spanned, (), "ruleset")?;
@@ -1979,6 +1992,149 @@ impl Parser {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn add_analysis(
+        &mut self,
+        name: Str,
+        sort: Str,
+        output: Str,
+        merge: Option<Spanned<Expr>>,
+        on_insert: Vec<(Str, Str)>,
+    ) -> MResult<()> {
+        let sort_ty = self.type_ids.lookup(sort)?;
+        if !self.types[sort_ty].can_unify() {
+            return err_!(sort.span, "analysis sort `{sort}` must be a symbolic sort");
+        }
+        let val_ty = self.type_ids.lookup(output)?;
+        self.add_function(FunctionKind::Egg {
+            name,
+            inputs: vec![sort_ty],
+            kind: EggFunctionKind::Function {
+                output: val_ty,
+                merge,
+            },
+        })?;
+        let analysis_rel = *self
+            .function_possible_ids
+            .get(&name)
+            .and_then(|ids| ids.last())
+            .expect("analysis function just inserted");
+
+        let mut hooks = Vec::with_capacity(on_insert.len());
+        let mut seen_ctors = std::collections::BTreeSet::new();
+        for (ctor_name, make_name) in on_insert {
+            let ctor_candidates = self
+                .function_possible_ids
+                .lookup(ctor_name, "constructor")?;
+            let matching_ctors: Vec<RelationId> = ctor_candidates
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let rel = &self.hir_relations[id];
+                    if !matches!(rel.kind, hir::RelationTy::Table) {
+                        return false;
+                    }
+                    if rel.implicit_rules.len() != 1 {
+                        return false;
+                    }
+                    let im = &rel.implicit_rules[ImplicitRuleId(0)];
+                    if im.out.len() != 1 {
+                        return false;
+                    }
+                    let (&out_col, _) = im.out.iter().next().unwrap();
+                    rel.columns[out_col] == sort_ty
+                })
+                .collect();
+            let ctor_rel = match matching_ctors.as_slice() {
+                [id] => *id,
+                [] => {
+                    return err_!(
+                        ctor_name.span,
+                        "constructor `{ctor_name}` outputting `{sort}` not found"
+                    );
+                }
+                _ => {
+                    return err_!(
+                        ctor_name.span,
+                        "ambiguous constructor `{ctor_name}` outputting `{sort}`"
+                    );
+                }
+            };
+            if ctor_rel == analysis_rel {
+                return err_!(ctor_name.span, "analysis cannot hook itself");
+            }
+            if !seen_ctors.insert(ctor_rel) {
+                return err_!(
+                    ctor_name.span,
+                    "duplicate `:on-insert` hook for constructor `{ctor_name}`"
+                );
+            }
+
+            let key_cols =
+                self.hir_relations[ctor_rel].implicit_rules[ImplicitRuleId(0)].key_columns();
+            let mut meta_only_inputs: Vec<Option<TypeId>> = Vec::new();
+            let mut with_ids_inputs: Vec<Option<TypeId>> = Vec::new();
+            let mut has_sort_key = false;
+            for col in key_cols {
+                let col_ty = self.hir_relations[ctor_rel].columns[col];
+                if col_ty == sort_ty {
+                    has_sort_key = true;
+                    meta_only_inputs.push(Some(val_ty));
+                    with_ids_inputs.push(Some(sort_ty));
+                    with_ids_inputs.push(Some(val_ty));
+                } else {
+                    meta_only_inputs.push(Some(col_ty));
+                    with_ids_inputs.push(Some(col_ty));
+                }
+            }
+
+            let make_candidates = self.function_possible_ids.lookup(make_name, "function")?;
+            let mut matches: Vec<(RelationId, bool)> = Vec::new();
+            for &id in &make_candidates {
+                let rel = &self.hir_relations[id];
+                let hir::RelationTy::Primitive { return_kind, .. } = rel.kind else {
+                    continue;
+                };
+                if matches!(return_kind, primitive::PrimReturnKind::BoolPred) {
+                    continue;
+                }
+                let lang = &self.lang_relations[&id];
+                if lang.check_compatible(&meta_only_inputs, Some(val_ty)) {
+                    matches.push((id, false));
+                } else if has_sort_key && lang.check_compatible(&with_ids_inputs, Some(val_ty)) {
+                    matches.push((id, true));
+                }
+            }
+            let (make_rel, pass_child_ids) = match matches.as_slice() {
+                [m] => *m,
+                [] => {
+                    return err_!(
+                        make_name.span,
+                        "primitive `{make_name}` does not match signature required by `:on-insert` for `{ctor_name}`"
+                    );
+                }
+                _ => {
+                    return err_!(
+                        make_name.span,
+                        "ambiguous primitive `{make_name}` for `:on-insert` of `{ctor_name}`"
+                    );
+                }
+            };
+            hooks.push(lir::AnalysisHook {
+                ctor_rel,
+                make_rel,
+                pass_child_ids,
+            });
+        }
+
+        self.analyses.push(lir::AnalysisSpec {
+            analysis_rel,
+            sort: sort_ty,
+            val_ty,
+            hooks,
+        });
         Ok(())
     }
 

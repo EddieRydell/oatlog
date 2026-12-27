@@ -1301,5 +1301,197 @@ mod test {
                 assert_eq!(t.get_expr_vec(v_after), &[]);
             }
         }
+
+        mod phase5_analysis_and_early_skip {
+            use super::Bounds;
+            use oatlog::runtime::EclassProvider;
+
+            #[derive(Default)]
+            pub struct Ctx {
+                pub param_bounds: Vec<Bounds>,
+            }
+
+            oatlog::compile_egraph_strict!(
+                (
+                    (extern-context "Ctx")
+                    (extern-sort Bounds "super::Bounds")
+                    (datatype Expr
+                        (Num i64)
+                        (Param i64)
+                        (Add Expr Expr)
+                        (Mul Expr Expr)
+                        (Opaque i64)
+                    )
+                )
+                {
+                    #[prim_func(name = "bounds-meet")]
+                    fn bounds_meet(a: Bounds, b: Bounds) -> Bounds {
+                        Bounds {
+                            lo: a.lo.max(b.lo),
+                            hi: a.hi.min(b.hi),
+                        }
+                    }
+
+                    #[prim_func(name = "make-num")]
+                    fn make_num(n: i64) -> Bounds {
+                        let v = n as i32;
+                        Bounds { lo: v, hi: v }
+                    }
+
+                    #[prim_func(name = "make-param")]
+                    fn make_param(ctx: &Ctx, slot: i64) -> Option<Bounds> {
+                        ctx.param_bounds.get(slot as usize).copied()
+                    }
+
+                    #[prim_func(name = "make-add")]
+                    fn make_add(a: Bounds, b: Bounds) -> Bounds {
+                        Bounds {
+                            lo: a.lo.saturating_add(b.lo),
+                            hi: a.hi.saturating_add(b.hi),
+                        }
+                    }
+
+                    #[prim_func(name = "make-mul")]
+                    fn make_mul(_aid: Expr, a: Bounds, _bid: Expr, b: Bounds) -> Bounds {
+                        let p1 = a.lo.saturating_mul(b.lo);
+                        let p2 = a.lo.saturating_mul(b.hi);
+                        let p3 = a.hi.saturating_mul(b.lo);
+                        let p4 = a.hi.saturating_mul(b.hi);
+                        Bounds {
+                            lo: p1.min(p2).min(p3).min(p4),
+                            hi: p1.max(p2).max(p3).max(p4),
+                        }
+                    }
+
+                    #[prim_func(name = "is-const-zero")]
+                    fn is_const_zero(b: Bounds) -> bool {
+                        b.lo == 0 && b.hi == 0
+                    }
+
+                    #[prim_func(name = "exact-val")]
+                    fn exact_val(b: Bounds) -> Option<i64> {
+                        (b.lo == b.hi).then_some(i64::from(b.lo))
+                    }
+                }
+                (
+                    (analysis bounds (Expr) Bounds
+                        :merge (bounds-meet old new)
+                        :on-insert (
+                            (Num make-num)
+                            (Param make-param)
+                            (Add make-add)
+                            (Mul make-mul)
+                        ))
+
+                    (relation tag (Expr))
+                    (relation tagged-zero (Expr))
+
+                    (ruleset simplify)
+                    (ruleset tagger)
+
+                    // Uses analysis table in semi-naive rule: x + 0 -> x
+                    (rule ((= e (Add a b)) (= bb (bounds b)) (is-const-zero bb))
+                          ((union e a))
+                          :ruleset simplify)
+
+                    // Constant fold any expression whose analysis bounds collapse to a point
+                    (rule ((= e (Add a b)) (= be (bounds e)) (= c (exact-val be)))
+                          ((union e (Num c)))
+                          :ruleset simplify)
+
+                    // Disjoint ruleset that only watches `tag` (exercises dirty-table early skip)
+                    (rule ((tag e) (= be (bounds e)) (is-const-zero be))
+                          ((tagged-zero e))
+                          :ruleset tagger)
+                )
+            );
+
+            #[test]
+            fn test_eager_analysis_union_tightening_and_early_skip() {
+                let mut ctx = Ctx {
+                    param_bounds: vec![Bounds { lo: -10, hi: 10 }],
+                };
+                let mut t = Theory::new(&mut ctx);
+
+                // Build nested expression: Mul(Add(Param(0), Num(0)), Num(3))
+                let p0 = t.make_param(0);
+                let z = t.make_num(0);
+                let n3 = t.make_num(3);
+                let sum = t.make_add(p0, z);
+                let prod = t.make_mul(sum, n3);
+                assert!(t.canonicalize(&mut ctx));
+
+                // Eager analysis populated all nodes in one canonicalize() with zero rule steps!
+                assert_eq!(
+                    t.bounds_.get_analysis(t.uf.expr_.find_imm(p0)),
+                    Some(Bounds { lo: -10, hi: 10 })
+                );
+                assert_eq!(
+                    t.bounds_.get_analysis(t.uf.expr_.find_imm(z)),
+                    Some(Bounds { lo: 0, hi: 0 })
+                );
+                assert_eq!(
+                    t.bounds_.get_analysis(t.uf.expr_.find_imm(sum)),
+                    Some(Bounds { lo: -10, hi: 10 })
+                );
+                assert_eq!(
+                    t.bounds_.get_analysis(t.uf.expr_.find_imm(prod)),
+                    Some(Bounds { lo: -30, hi: 30 })
+                );
+
+                // `tagger` ruleset only watches `tag` and `bounds`; `tag` is empty so step_tagger returns false.
+                assert!(!t.step_tagger(&mut ctx));
+                // Calling step_tagger again when nothing changed hits dirty-table early skip.
+                assert!(!t.step_tagger(&mut ctx));
+
+                // Simplify collapses Add(p0, 0) -> p0.
+                assert!(t.step_simplify(&mut ctx));
+                assert_eq!(t.find(sum), t.find(p0));
+
+                // Now union Param(0) with Num(2): tightening must propagate upward to `prod` = 6!
+                let n2 = t.make_num(2);
+                t.union(p0, n2);
+                assert!(t.canonicalize(&mut ctx));
+                assert_eq!(
+                    t.bounds_.get_analysis(t.uf.expr_.find_imm(p0)),
+                    Some(Bounds { lo: 2, hi: 2 })
+                );
+                assert_eq!(
+                    t.bounds_.get_analysis(t.uf.expr_.find_imm(prod)),
+                    Some(Bounds { lo: 6, hi: 6 })
+                );
+
+                // Test unhooked constructor `Opaque` later unioned with `Num(0)` propagates to parent `Add(Opaque, Num(0))`
+                let op = t.make_opaque(99);
+                let op_sum = t.make_add(op, z);
+                assert!(t.canonicalize(&mut ctx));
+                assert_eq!(t.bounds_.get_analysis(t.uf.expr_.find_imm(op)), None);
+                assert_eq!(t.bounds_.get_analysis(t.uf.expr_.find_imm(op_sum)), None);
+
+                t.union(op, z);
+                assert!(t.canonicalize(&mut ctx));
+                assert_eq!(
+                    t.bounds_.get_analysis(t.uf.expr_.find_imm(op)),
+                    Some(Bounds { lo: 0, hi: 0 })
+                );
+                assert_eq!(
+                    t.bounds_.get_analysis(t.uf.expr_.find_imm(op_sum)),
+                    Some(Bounds { lo: 0, hi: 0 })
+                );
+
+                // Now insert into `tag` -> dirty-table check sees `tag` modified and fires `tagger`!
+                let op_sum_root = t.find(op_sum);
+                t.insert_tag((op_sum_root,));
+                assert!(t.canonicalize(&mut ctx));
+                assert!(t.step_tagger(&mut ctx));
+                assert!(t.tagged_zero_.contains((t.uf.expr_.find_imm(op_sum),)));
+
+                // Reset cleanly clears analysis + timestamps
+                t.reset(&mut ctx);
+                assert_eq!(t.bounds_.get_analysis(p0), None);
+                assert!(!t.step_simplify(&mut ctx));
+                assert!(!t.step_tagger(&mut ctx));
+            }
+        }
     }
 }

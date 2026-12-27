@@ -60,6 +60,15 @@ impl<T: RelationElement> GlobalVars<T> {
         (x.ts <= since).then_some(x.val)
     }
     #[inline]
+    #[must_use]
+    pub fn last_modified(&self, id: usize) -> TimeStamp {
+        self.0
+            .get(id)
+            .copied()
+            .flatten()
+            .map_or(TimeStamp(0), |x| x.ts)
+    }
+    #[inline]
     pub fn clear(&mut self) {
         self.0.clear();
     }

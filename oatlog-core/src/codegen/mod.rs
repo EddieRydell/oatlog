@@ -100,6 +100,345 @@ fn deferred_index_calls(
         .collect()
 }
 
+#[derive(Default)]
+struct TriggerSet {
+    relations: BTreeSet<crate::ids::RelationId>,
+    uf_types: BTreeSet<TypeId>,
+}
+
+fn collect_trie_triggers(
+    trie: &crate::lir::RuleTrie,
+    variables: &TVec<crate::ids::VariableId, crate::lir::VariableData>,
+    out: &mut TriggerSet,
+) -> bool {
+    use crate::lir::{Premise, PremiseKind};
+    match &trie.premise {
+        Premise::Relation {
+            relation,
+            kind: PremiseKind::IterNew,
+            ..
+        } => {
+            out.relations.insert(*relation);
+            true
+        }
+        Premise::Forall {
+            variable,
+            new: true,
+        } => {
+            out.uf_types.insert(variables[*variable].type_);
+            true
+        }
+        _ => {
+            if !trie.actions.is_empty() {
+                return false;
+            }
+            for child in &trie.then {
+                if !collect_trie_triggers(child, variables, out) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+fn trigger_condition(
+    tries: &[crate::lir::RuleTrie],
+    variables: &TVec<crate::ids::VariableId, crate::lir::VariableData>,
+    theory: &Theory,
+    global_idx: &TVec<GlobalId, usize>,
+) -> Option<TokenStream> {
+    let mut set = TriggerSet::default();
+    for trie in tries {
+        if !collect_trie_triggers(trie, variables, &mut set) {
+            return None;
+        }
+    }
+    let mut checks = Vec::new();
+    for rel_id in set.relations {
+        let Some(rel) = theory.relations[rel_id].as_ref() else {
+            continue;
+        };
+        match &rel.kind {
+            RelationKind::Table { .. } => {
+                let rel_var = ident::rel_var(rel);
+                checks.push(quote! { self.#rel_var.last_modified() > since });
+            }
+            RelationKind::Global { id } => {
+                let ty = &theory.types[theory.global_variable_types[*id]];
+                let g_field = ident::type_global(ty);
+                let idx = global_idx[*id];
+                checks.push(quote! { self.#g_field.last_modified(#idx) > since });
+            }
+            RelationKind::ExternConst { .. } | RelationKind::Primitive { .. } => {}
+        }
+    }
+    for ty_id in set.uf_types {
+        let uf = ident::type_uf(&theory.types[ty_id]);
+        checks.push(quote! { self.uf.#uf.has_new() });
+    }
+    Some(quote! { false #(|| #checks)* })
+}
+
+fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
+    if theory.analyses.is_empty() {
+        return quote! {};
+    }
+    let multi_analysis = theory.analyses.len() > 1;
+    let mut blocks = TokenStream::new();
+    let mut all_source_vars = Vec::new();
+    let mut seen_sources = BTreeSet::new();
+
+    for (a_idx, analysis) in theory.analyses.iter().enumerate() {
+        let analysis_rel = theory.relations[analysis.analysis_rel]
+            .as_ref()
+            .expect("analysis relation must exist in LIR");
+        let analysis_var = ident::rel_var(analysis_rel);
+        let sort_type = &theory.types[analysis.sort];
+        let sort_ty = ident::type_ty(sort_type);
+        let sort_uf = ident::type_uf(sort_type);
+
+        let mut pending_inits = Vec::new();
+        let mut pass1_hooks = Vec::new();
+        let mut pass2_hooks = Vec::new();
+
+        for (h_idx, hook) in analysis.hooks.iter().enumerate() {
+            let ctor_rel = theory.relations[hook.ctor_rel]
+                .as_ref()
+                .expect("analysis hook ctor must exist in LIR");
+            let ctor_var = ident::rel_var(ctor_rel);
+            if seen_sources.insert(hook.ctor_rel) {
+                all_source_vars.push(ctor_var.clone());
+            }
+
+            let RelationKind::Table { index_to_info, .. } = &ctor_rel.kind else {
+                panic!("analysis hook ctor must be a table");
+            };
+            let (key_columns, out_col) = index_to_info
+                .iter()
+                .find_map(|info| match info {
+                    IndexInfo::Fd {
+                        key_columns,
+                        value_columns,
+                        ..
+                    } if value_columns.len() == 1 => {
+                        Some((key_columns, *value_columns.keys().next().unwrap()))
+                    }
+                    _ => None,
+                })
+                .expect("analysis hook ctor must have a single-output FD");
+
+            let make_rel = theory.relations[hook.make_rel]
+                .as_ref()
+                .expect("analysis make primitive must exist in LIR");
+            let RelationKind::Primitive {
+                takes_uf,
+                ctx_kind,
+                return_kind,
+                ..
+            } = make_rel.kind
+            else {
+                panic!("analysis make_rel must be a primitive");
+            };
+            let make_fn = format_ident!("{}", make_rel.name);
+            let uf_arg = takes_uf.then(|| quote!(&mut self.uf));
+
+            let all_cols = ctor_rel
+                .columns
+                .enumerate()
+                .map(ident::column)
+                .collect_vec();
+            let out_ident = ident::column(out_col);
+
+            let canon_cols: Vec<TokenStream> = ctor_rel
+                .columns
+                .iter_enumerate()
+                .filter_map(|(c, ty_id)| {
+                    let ty = &theory.types[ty_id];
+                    (ty.kind == TypeKind::Symbolic).then(|| {
+                        let col_ident = ident::column(c);
+                        let col_uf = ident::type_uf(ty);
+                        quote! { let #col_ident = self.uf.#col_uf.find(#col_ident); }
+                    })
+                })
+                .collect();
+
+            let mut pass1_fetch_metas = Vec::new();
+            let mut pass2_fetch_metas = Vec::new();
+            let mut make_inputs = Vec::new();
+            let mut sort_key_idents = Vec::new();
+
+            for &c in key_columns {
+                let col_ident = ident::column(c);
+                if ctor_rel.columns[c] == analysis.sort {
+                    let meta_ident = format_ident!("__meta_{}", c.0);
+                    sort_key_idents.push(col_ident.clone());
+                    pass1_fetch_metas.push(quote! {
+                        let Some(#meta_ident) = self.#analysis_var.get_analysis(#col_ident) else {
+                            __deferred.push((#(#all_cols,)*));
+                            continue;
+                        };
+                    });
+                    pass2_fetch_metas.push(quote! {
+                        let Some(#meta_ident) = self.#analysis_var.get_analysis(#col_ident) else {
+                            continue;
+                        };
+                    });
+                    if hook.pass_child_ids {
+                        make_inputs.push(quote!(#col_ident));
+                    }
+                    make_inputs.push(quote!(#meta_ident));
+                } else {
+                    make_inputs.push(quote!(#col_ident));
+                }
+            }
+
+            let call = query::prim_call_expr(&make_fn, uf_arg, ctx_kind, &make_inputs);
+
+            let wrap_call = |apply_body: TokenStream| match return_kind {
+                PrimReturnKind::DirectVal => quote! {
+                    let __val = #call;
+                    #apply_body
+                },
+                PrimReturnKind::OptionVal => quote! {
+                    if let Some(__val) = #call {
+                        #apply_body
+                    }
+                },
+                PrimReturnKind::TupleVal => quote! {
+                    let (__val,) = #call;
+                    #apply_body
+                },
+                PrimReturnKind::Iter => quote! {
+                    if let Some((__val,)) = #call.next() {
+                        #apply_body
+                    }
+                },
+                PrimReturnKind::BoolPred => {
+                    panic!("predicate primitive cannot be used as analysis make function")
+                }
+            };
+
+            let pass1_apply = wrap_call(quote! {
+                let (__changed, __tightened) = self.#analysis_var.set_analysis(
+                    #out_ident,
+                    __val,
+                    &mut self.uf,
+                    ctx,
+                    self.latest_timestamp,
+                );
+                if __changed {
+                    __pass1_progress = true;
+                }
+                if __tightened {
+                    self.#analysis_var.tightened_keys.push(#out_ident);
+                }
+            });
+
+            let pending_var = format_ident!("__analysis_pending_{a_idx}_{h_idx}");
+            if multi_analysis {
+                pending_inits.push(quote! {
+                    let mut #pending_var = self.#ctor_var.analysis_new.clone();
+                });
+            } else {
+                pending_inits.push(quote! {
+                    let mut #pending_var = std::mem::take(&mut self.#ctor_var.analysis_new);
+                });
+            }
+
+            pass1_hooks.push(quote! {
+                if !#pending_var.is_empty() {
+                    let mut __deferred = Vec::new();
+                    for (#(#all_cols,)*) in #pending_var.drain(..) {
+                        #(#canon_cols)*
+                        #(#pass1_fetch_metas)*
+                        #pass1_apply
+                    }
+                    if !__deferred.is_empty() {
+                        __any_deferred = true;
+                    }
+                    #pending_var = __deferred;
+                }
+            });
+
+            if !sort_key_idents.is_empty() {
+                let pass2_apply = wrap_call(quote! {
+                    let (_, __tightened) = self.#analysis_var.set_analysis(
+                        #out_ident,
+                        __val,
+                        &mut self.uf,
+                        ctx,
+                        self.latest_timestamp,
+                    );
+                    if __tightened {
+                        self.#analysis_var.tightened_keys.push(#out_ident);
+                    }
+                });
+                pass2_hooks.push(quote! {
+                    for (#(#all_cols,)*) in self.#ctor_var.iter_live_rows() {
+                        let __touches = false #(|| __tightened_contains(&__tightened, #sort_key_idents))*;
+                        if !__touches {
+                            continue;
+                        }
+                        #(#pass2_fetch_metas)*
+                        #pass2_apply
+                    }
+                });
+            }
+        }
+
+        let pass2_block = if pass2_hooks.is_empty() {
+            quote! { self.#analysis_var.tightened_keys.clear(); }
+        } else {
+            quote! {
+                let __tightened_contains = |keys: &[#sort_ty], target: #sort_ty| -> bool {
+                    if keys.len() <= 8 {
+                        keys.contains(&target)
+                    } else {
+                        keys.binary_search(&target).is_ok()
+                    }
+                };
+                for _ in 0..16 {
+                    if self.#analysis_var.tightened_keys.is_empty() {
+                        break;
+                    }
+                    let mut __tightened = std::mem::take(&mut self.#analysis_var.tightened_keys);
+                    for __k in &mut __tightened {
+                        *__k = self.uf.#sort_uf.find(*__k);
+                    }
+                    __tightened.sort_unstable();
+                    __tightened.dedup();
+                    #(#pass2_hooks)*
+                }
+                self.#analysis_var.tightened_keys.clear();
+            }
+        };
+
+        blocks.extend(quote! {
+            {
+                #(#pending_inits)*
+                loop {
+                    let mut __pass1_progress = false;
+                    let mut __any_deferred = false;
+                    #(#pass1_hooks)*
+                    if !__any_deferred || !__pass1_progress {
+                        break;
+                    }
+                }
+                #pass2_block
+            }
+        });
+    }
+
+    if multi_analysis {
+        blocks.extend(quote! {
+            #(self.#all_source_vars.analysis_new.clear();)*
+        });
+    }
+
+    blocks
+}
+
 pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     let (uf_ident, uf_ty, uf_ty_names) = theory
         .types
@@ -150,6 +489,24 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         .filter_map(|rel| Some(codegen_relation(rel.as_ref()?, theory)))
         .collect_vec();
 
+    let default_ruleset_early_skip = trigger_condition(
+        &theory.rule_tries,
+        &theory.rule_variables,
+        theory,
+        &global_variables_map,
+    )
+    .map_or_else(
+        || quote! {},
+        |cond| {
+            quote! {
+                if !(#cond) {
+                    self.last_run = self.latest_timestamp;
+                    return self.canonicalize(#ctx_arg_sole);
+                }
+            }
+        },
+    );
+
     let (rule_helper_methods, rule_helper_calls): (Vec<TokenStream>, Vec<TokenStream>) = theory
         .rule_tries
         .iter()
@@ -168,6 +525,25 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             }
             .codegen(trie);
             let helper = format_ident!("apply_rules_branch_{idx}");
+            let branch_deferred =
+                deferred_index_calls(std::slice::from_ref(trie), &theory.relations);
+            let call = match trigger_condition(
+                std::slice::from_ref(trie),
+                &theory.rule_variables,
+                theory,
+                &global_variables_map,
+            ) {
+                Some(cond) => quote! {
+                    if #cond {
+                        #(#branch_deferred)*
+                        self.#helper(since #ctx_arg_pass);
+                    }
+                },
+                None => quote! {
+                    #(#branch_deferred)*
+                    self.#helper(since #ctx_arg_pass);
+                },
+            };
             (
                 quote! {
                     #[allow(unused_variables, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
@@ -176,7 +552,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         #body
                     }
                 },
-                quote! { self.#helper(since #ctx_arg_pass); },
+                call,
             )
         })
         .unzip();
@@ -216,6 +592,23 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             let apply_fn = ident::ruleset_apply(plan.name);
             let apply_budgeted_fn = ident::ruleset_apply_budgeted(plan.name);
             let ruleset_name = plan.name;
+            let ruleset_early_skip = trigger_condition(
+                &plan.rule_tries,
+                &plan.rule_variables,
+                theory,
+                &global_variables_map,
+            )
+            .map_or_else(
+                || quote! {},
+                |cond| {
+                    quote! {
+                        if !(#cond) {
+                            self.#last_run_field = self.latest_timestamp;
+                            return self.canonicalize(#ctx_arg_sole);
+                        }
+                    }
+                },
+            );
             let (branch_methods, branch_calls): (Vec<TokenStream>, Vec<TokenStream>) = plan
                 .rule_tries
                 .iter()
@@ -234,6 +627,25 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     }
                     .codegen(trie);
                     let helper = format_ident!("{apply_fn}_branch_{idx}");
+                    let branch_deferred =
+                        deferred_index_calls(std::slice::from_ref(trie), &theory.relations);
+                    let call = match trigger_condition(
+                        std::slice::from_ref(trie),
+                        &plan.rule_variables,
+                        theory,
+                        &global_variables_map,
+                    ) {
+                        Some(cond) => quote! {
+                            if #cond {
+                                #(#branch_deferred)*
+                                self.#helper(since #ctx_arg_pass);
+                            }
+                        },
+                        None => quote! {
+                            #(#branch_deferred)*
+                            self.#helper(since #ctx_arg_pass);
+                        },
+                    };
                     (
                         quote! {
                             #[allow(unused_variables, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
@@ -242,7 +654,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                                 #body
                             }
                         },
-                        quote! { self.#helper(since #ctx_arg_pass); },
+                        call,
                     )
                 })
                 .unzip();
@@ -279,8 +691,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         *self.stats.ruleset_steps.entry(#ruleset_name).or_insert(0) += 1;
                     }
                     let since = self.#last_run_field;
+                    #ruleset_early_skip
                     self.#last_run_field = self.latest_timestamp;
-                    #(#deferred_calls)*
                     self.#apply_fn(since #ctx_arg_pass);
                     self.canonicalize(#ctx_arg_sole)
                 }
@@ -585,6 +997,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             .map(|ty| ident::type_global(ty))
             .collect_vec();
 
+        let analysis_propagate = codegen_analysis_propagate(theory);
+
         quote! {
             #[allow(unused_mut, unused_variables)]
             #[inline(never)]
@@ -617,6 +1031,9 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 #(self.#subsumable_rel_ident.apply_subsumes(&mut self.delta.#subsumable_delta_field, &mut self.uf);)*
                 let mut any_deleted = false;
                 #(any_deleted |= self.#deletable_rel_ident.apply_deletes(&mut self.delta.#deletable_delta_field, &mut self.uf);)*
+
+                // eager e-class analyses
+                #analysis_propagate
 
                 // finalize
                 #(self.#relation_ident.update_finalize(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
@@ -915,8 +1332,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     *self.stats.ruleset_steps.entry("").or_insert(0) += 1;
                 }
                 let since = self.last_run;
+                #default_ruleset_early_skip
                 self.last_run = self.latest_timestamp;
-                self.deferred_update();
                 self.apply_rules(since #ctx_arg_pass);
                 self.canonicalize(#ctx_arg_sole)
             }
@@ -1805,6 +2222,8 @@ fn codegen_relation(rel: &RelationData, theory: &Theory) -> TokenStream {
             can_subsume,
             can_delete,
             extract_cost,
+            is_analysis_target,
+            is_analysis_source,
         } => table_relation::codegen_table_relation(
             rel,
             theory,
@@ -1812,6 +2231,8 @@ fn codegen_relation(rel: &RelationData, theory: &Theory) -> TokenStream {
             *can_subsume,
             *can_delete,
             extract_cost.is_some(),
+            *is_analysis_target,
+            *is_analysis_source,
         ),
         RelationKind::Primitive { codegen, .. } => codegen.clone(),
     }
