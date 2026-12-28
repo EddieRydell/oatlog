@@ -7,12 +7,76 @@ interpreting the rules at runtime. Its original design targets efficient
 relational equality saturation, including use cases such as optimizing
 compilers, symbolic computation and program synthesis.
 
+**This fork integrates eager normalization, semantic analysis, relational
+reasoning and exploratory equality saturation in one compiled engine.**
+Rather than running normalization and analysis as separate compiler passes,
+applications can declare them alongside their exploratory rewrite rules.
+As the e-graph changes, simplifications and analysis facts can expose further
+rewrite opportunities before extraction.
+
 This is an extended fork of [upstream Oatlog](https://github.com/oatlog/oatlog).
 The original design and evaluation are described in:
 
 - [Master's thesis](https://github.com/oatlog/oatlog/releases/download/masters-thesis/oatlog_thesis.pdf)
 - [Master's thesis presentation](https://www.youtube.com/watch?v=hWBs1nQXGXg)
 - [E-graphs workshop video](https://www.youtube.com/watch?v=Me-sxQcfnQQ)
+
+## Integrated optimization
+
+A conventional equality-saturation rule adds an equivalent alternative to the
+e-graph, leaving extraction to choose between alternatives. Not every
+transformation needs that treatment: a compiler may prefer to eliminate
+redundant forms immediately, or compute an analysis fact as soon as a term
+becomes available.
+
+This fork provides complementary mechanisms within the same theory:
+
+- **Eager e-class analysis** (`analysis`): compute and merge metadata during
+  canonicalization, such as constant values, types, ranges or other semantic
+  properties, and make it available to subsequent rules.
+- **Eager simplification hooks** (`confluent`): use constructor-specific
+  functions and analysis metadata to simplify terms during canonicalization.
+- **Confluent rulesets** (`:confluent`): automatically settle designated
+  structural simplifications during canonicalization, with subsumption for
+  rewrites, rather than scheduling a separate normalization pass.
+- **Commutative constructors** (`:commutative`): canonicalize operand ordering
+  without generating both permutations as distinct alternatives.
+- **Exploratory rules**: retain competing implementations for cost-based
+  extraction, with relational premises that can use the same analysis facts.
+
+For example, the following declarations define commutative arithmetic
+constructors and a ruleset that settles identities during canonicalization:
+
+```lisp
+(datatype Expr
+    (Num i64)
+    (Var i64)
+    (Add Expr Expr :commutative)
+    (Mul Expr Expr :commutative)
+    (Neg Expr))
+
+(let $zero (Num 0))
+(let $one (Num 1))
+
+(ruleset simplify :confluent)
+
+(rewrite (Add a $zero) a :ruleset simplify)
+(rewrite (Add $zero a) a :ruleset simplify)
+(rewrite (Mul a $one) a :ruleset simplify)
+(rewrite (Mul $one a) a :ruleset simplify)
+(rewrite (Neg (Neg a)) a :ruleset simplify)
+```
+
+These rules can run alongside ordinary exploratory rules in the same generated
+theory. The [engine tests](oatlog-test/src/lib.rs) include this example and
+examples of eager metadata propagation and analysis-driven simplification.
+
+The engine does not prove that a declared normalization ruleset is confluent
+or terminating. Subsuming an expression can also hide a pattern from other
+rules, so the theory author should reserve these mechanisms for forms that
+can be safely discarded relative to the intended optimization search. The
+goal is to reduce unnecessary search and phase boundaries, not to guarantee
+exhaustive exploration under arbitrary rules or finite budgets.
 
 ## Extensions in this fork
 
@@ -21,13 +85,14 @@ generated Rust API, extraction and execution control.
 
 | Area | Extensions |
 | --- | --- |
-| Language and host integration | External sorts (`extern-sort`), external constants (`extern-const`), host context, named rulesets, subsumption, and `any-of` |
+| Integrated optimization | Eager e-class analysis, confluent simplification hooks and rulesets, commutative constructors |
+| Language and host integration | External sorts (`extern-sort`), external constants (`extern-const`), host context, and `any-of` |
 | Generated API | Typed e-nodes and relation access, snapshots, cloning, and optional Serde support |
 | Extraction | Custom costs, expression and DAG extraction, and support for unextractable alternatives |
 | Execution control | Schedules, budgets, checks, deletion, and rule execution statistics |
 | Explanations | Equality explanations including transitive and congruence steps |
 | Containers | Vector, set, and map arenas with e-class canonicalization |
-| Engine | Separate runtime crate, lazy secondary-index maintenance, and indexing/dispatch optimizations |
+| Engine | Separate runtime crate, dirty-table rule skipping, lazy secondary-index maintenance, and indexing/dispatch optimizations |
 
 These extensions are exercised in the
 [engine tests](oatlog-test/src/lib.rs). They are not a claim of full egglog
@@ -45,6 +110,8 @@ Egglog-style declarations and rules
     Facts / terms supplied at runtime
                 |
       Rule execution and congruence
+        (analysis, normalization,
+         exploratory rewriting)
                 |
        Queries / extraction
 ```
