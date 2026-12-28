@@ -217,7 +217,8 @@ pub fn retain_hashmap<Key: Hash + Copy, Val: Copy, Row: Copy>(
     });
 }
 
-/// semantically a `HashMap<Key, Vec<Value>>`
+/// Append-only chained hash multi-map (`Key -> [Value]`), supporting `O(1)` incremental
+/// appends (`push` / `extend_rows`) without cloning or sorting.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(
@@ -228,108 +229,95 @@ pub fn retain_hashmap<Key: Hash + Copy, Val: Copy, Row: Copy>(
     ))
 )]
 pub struct IndexedSortedList<Key, Value> {
-    // (start, end), exclusive range
-    // TODO erik: we would want to replace this with a hashmap that is "insert only", which in
-    // practice means that we don't check for tombstones anymore.
     #[cfg_attr(feature = "serde", serde(with = "serde_map"))]
-    map: HashMap<Key, (u32, u32)>,
-    list: Vec<Value>,
+    map: HashMap<Key, u32>,
+    entries: Vec<(Value, u32)>,
 }
 impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
     #[inline]
     pub fn clear(&mut self) {
         self.map.clear();
-        self.list.clear();
+        self.entries.clear();
     }
 
-    /// Reconstruct from `all_rows` sorted by `extract_key(row)`.
+    /// Clear all entries and release backing heap allocations.
+    #[inline]
+    pub fn release(&mut self) {
+        self.map = HashMap::default();
+        self.entries = Vec::new();
+    }
+
+    /// Append a single `(key, value)` entry in `O(1)` amortized time.
+    #[inline]
+    pub fn push(&mut self, key: Key, value: Value) {
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "we OOM before exhausting u32 ids"
+        )]
+        let idx = self.entries.len() as u32;
+        let prev = match self.map.entry(key) {
+            HashMapEntry::Occupied(mut e) => std::mem::replace(e.get_mut(), idx),
+            HashMapEntry::Vacant(e) => {
+                e.insert(idx);
+                u32::MAX
+            }
+        };
+        self.entries.push((value, prev));
+    }
+
+    /// Incrementally append all rows from `rows` without clearing existing entries.
+    #[inline]
+    pub fn extend_rows<Row: Copy>(
+        &mut self,
+        rows: &[Row],
+        extract_key: impl Fn(Row) -> Key,
+        extract_value: impl Fn(Row) -> Value,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        self.entries.reserve(rows.len());
+        for &row in rows {
+            self.push(extract_key(row), extract_value(row));
+        }
+    }
+
+    /// Reconstruct from `all_rows` in a single `O(n)` pass (sorting is not required).
     pub fn reconstruct<Row: Copy>(
         &mut self,
         all_rows: &mut [Row],
         extract_key: impl Fn(Row) -> Key,
         extract_value: impl Fn(Row) -> Value,
     ) {
-        let n = all_rows.len();
-        self.map.clear();
-        self.list.clear();
-        if n == 0 {
-            return;
-        }
-        if std::mem::size_of::<Key>() == 0 {
-            self.map.reserve(1);
-        } else {
-            self.map.reserve(n);
-        }
-        self.list.reserve(n);
-
-        // TODO erik: can we radix sort by hash?
-        // let h = self.map.hasher();
-        // let m = ((n * 8) / 7).next_power_of_two() as u64 - 1;
-
-        // log_duration!("reconstruct sort: {}", {
-        //     all_rows.sort_unstable_by_key(|row| {
-        //         let key = extract_key(*row);
-        //         let value = extract_value(*row);
-        //         (key, value)
-        //     });
-        // });
-
-        log_duration!("reconstruct copy list: {}", {
-            // about 5 ms
-            self.list
-                .extend(all_rows.iter().copied().map(extract_value));
-        });
-
-        log_duration!("reconstruct insert: {}", {
-            // about 10 ms
-            let mut i = 0;
-            while i < n {
-                let key_i = extract_key(all_rows[i]);
-                let mut j = i + 1;
-                while j < n && extract_key(all_rows[j]) == key_i {
-                    j += 1;
-                }
-                debug_assert!(!self.map.contains_key(&key_i));
-                // self.map.insert(key_i, (i as u32, j as u32));
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    reason = "we OOM before exhausting u32 ids"
-                )]
-                self.map.insert(key_i, (i as u32, j as u32));
-                i = j;
-            }
-        });
+        self.clear();
+        self.extend_rows(all_rows, extract_key, extract_value);
     }
-    pub fn iter_key_value(&self) -> impl Iterator<Item = (Key, Value)> {
-        self.map.iter().flat_map(|(key, &(start, end))| {
-            debug_assert!(start <= end);
-            debug_assert!((start as usize) < self.list.len());
-            debug_assert!((end as usize) <= self.list.len());
-            // self.list[start as usize..end as usize]
-            // SAFETY:
-            // * the map indexes are in-bounds.
-            unsafe { self.list.get_unchecked(start as usize..end as usize) }
-                .iter()
-                .copied()
-                .map(|value| (*key, value))
+    pub fn iter_key_value(&self) -> impl Iterator<Item = (Key, Value)> + '_ {
+        self.map.iter().flat_map(move |(&key, &head)| {
+            let mut cur = head;
+            std::iter::from_fn(move || {
+                if cur == u32::MAX {
+                    return None;
+                }
+                // SAFETY: every index inserted into `map` and `entries` is `< entries.len()`.
+                let (value, next) = unsafe { *self.entries.get_unchecked(cur as usize) };
+                cur = next;
+                Some((key, value))
+            })
         })
     }
-    pub fn iter(&self, key: Key) -> impl Iterator<Item = Value> {
-        self.map
-            .get(&key)
-            .copied()
-            .into_iter()
-            .flat_map(|(start, end)| {
-                debug_assert!(start <= end);
-                debug_assert!((start as usize) < self.list.len());
-                debug_assert!((end as usize) <= self.list.len());
-                // self.list[start as usize..end as usize].iter().copied()
-                // SAFETY:
-                // * the map indexes are in-bounds.
-                unsafe { self.list.get_unchecked(start as usize..end as usize) }
-                    .iter()
-                    .copied()
-            })
+    #[inline]
+    pub fn iter(&self, key: Key) -> impl Iterator<Item = Value> + '_ {
+        let mut cur = self.map.get(&key).copied().unwrap_or(u32::MAX);
+        std::iter::from_fn(move || {
+            if cur == u32::MAX {
+                return None;
+            }
+            // SAFETY: every index inserted into `map` and `entries` is `< entries.len()`.
+            let (value, next) = unsafe { *self.entries.get_unchecked(cur as usize) };
+            cur = next;
+            Some(value)
+        })
     }
     #[must_use]
     pub fn contains_key(&self, key: &Key) -> bool {
@@ -337,11 +325,11 @@ impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
     }
     #[must_use]
     pub fn len(&self) -> usize {
-        self.list.len()
+        self.entries.len()
     }
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len() != 0
+        self.entries.is_empty()
     }
 }
 
@@ -356,6 +344,10 @@ pub trait Relation {
 
     fn new() -> Self;
     fn clear(&mut self);
+    /// Clear all rows and release backing heap allocations.
+    fn release(&mut self) {
+        self.clear();
+    }
     fn has_new(&self) -> bool;
     fn last_modified(&self) -> TimeStamp;
     fn clear_new(&mut self);

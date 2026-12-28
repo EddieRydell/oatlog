@@ -2691,6 +2691,26 @@ impl Parser {
                 }
                 lir::Schedule::Seq(seq)
             }
+            egglog_ast::Schedule::Clear(names) => {
+                let mut rels = Vec::with_capacity(names.len());
+                for name in names {
+                    let Some(cands) = self.function_possible_ids.get(&name) else {
+                        return err_!(name.span, "unknown relation {name} in clear");
+                    };
+                    let mut table_ids = cands.iter().copied().filter(|&id| {
+                        matches!(self.hir_relations[id].kind, hir::RelationTy::Table)
+                    });
+                    let Some(rel_id) = table_ids.next() else {
+                        return err_!(name.span, "{name} is not a table relation");
+                    };
+                    if table_ids.next().is_some() {
+                        return err_!(name.span, "ambiguous relation {name} in clear");
+                    }
+                    let _ = rel_id;
+                    rels.push(*name);
+                }
+                lir::Schedule::Clear(rels)
+            }
         })
     }
     fn add_check_query(

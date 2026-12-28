@@ -3,7 +3,7 @@ use crate::{
     frontend::primitive::PrimReturnKind,
     ids::{ColumnId, IndexId},
     lir::{IndexInfo, MergeTy, RelationData, RelationKind, Theory, TypeKind},
-    typed_vec::{TVec, tvec},
+    typed_vec::TVec,
 };
 use itertools::Itertools as _;
 use proc_macro2::TokenStream;
@@ -179,7 +179,7 @@ pub(crate) fn codegen_table_relation(
             let flag = ident::deferred_flag_index(info);
             quote! {
                 #field: runtime::IndexedSortedList<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp,)>,
-                #flag: bool,
+                #flag: usize,
             }
         })
         .collect();
@@ -297,6 +297,17 @@ pub(crate) fn codegen_table_relation(
         .unique()
         .collect_vec();
 
+    let max_sym_fields = rel
+        .columns
+        .iter()
+        .unique()
+        .filter_map(|ty| {
+            let type_ = &theory.types[ty];
+            (type_.kind == TypeKind::Symbolic)
+                .then(|| format_ident!("max_sym_{}_plus1", ident::type_uf(type_)))
+        })
+        .collect_vec();
+
     let query_functions: TokenStream = index_to_info
         .iter_enumerate()
         .map(|(idx_id, index)| {
@@ -315,14 +326,7 @@ pub(crate) fn codegen_table_relation(
     let secondary_deferred_methods: TokenStream = secondary_non_fds
         .iter()
         .map(|(_, key_columns, value_columns, info)| {
-            codegen_secondary_deferred_method(
-                rel,
-                theory,
-                key_columns,
-                value_columns,
-                info,
-                commutative,
-            )
+            codegen_secondary_deferred_method(rel, key_columns, value_columns, info, commutative)
         })
         .collect();
 
@@ -411,7 +415,6 @@ pub(crate) fn codegen_table_relation(
         pub struct #rel_ty {
             new: Vec<<Self as Relation>::Row>,
             all: Vec<(#(#col_ty,)* TimeStamp,)>,
-            by_ts: Vec<(TimeStamp, <Self as Relation>::Row)>,
             last_modified: TimeStamp,
             #primary_fields
             #(#secondary_fields)*
@@ -420,6 +423,7 @@ pub(crate) fn codegen_table_relation(
             #analysis_target_field
             #analysis_source_field
             #(#uf_num_uprooted_at_latest_retain: usize,)*
+            #(#max_sym_fields: u32,)*
             dirty: bool,
             all_needs_rebuild: bool,
         }
@@ -440,7 +444,6 @@ pub(crate) fn codegen_table_relation(
                 Self {
                     new: self.new.clone(),
                     all: self.all.clone(),
-                    by_ts: self.by_ts.clone(),
                     last_modified: self.last_modified,
                     #primary_clone
                     #(#secondary_field_idents: self.#secondary_field_idents.clone(),)*
@@ -450,6 +453,7 @@ pub(crate) fn codegen_table_relation(
                     #clone_analysis_target
                     #clone_analysis_source
                     #(#uf_num_uprooted_at_latest_retain: self.#uf_num_uprooted_at_latest_retain,)*
+                    #(#max_sym_fields: self.#max_sym_fields,)*
                     dirty: self.dirty,
                     all_needs_rebuild: self.all_needs_rebuild,
                 }
@@ -471,18 +475,22 @@ pub(crate) fn codegen_table_relation(
             fn clear(&mut self) {
                 self.new.clear();
                 self.all.clear();
-                self.by_ts.clear();
                 self.last_modified = TimeStamp(0);
                 #primary_clear
                 #(self.#secondary_field_idents.clear();)*
-                #(self.#secondary_deferred_flags = false;)*
+                #(self.#secondary_deferred_flags = 0;)*
                 #clear_pending_subsumes
                 #clear_pending_deletes
                 #clear_analysis_target
                 #clear_analysis_source
                 #(self.#uf_num_uprooted_at_latest_retain = 0;)*
+                #(self.#max_sym_fields = 0;)*
                 self.dirty = false;
                 self.all_needs_rebuild = false;
+            }
+            #[inline(never)]
+            fn release(&mut self) {
+                *self = Self::default();
             }
             fn has_new(&self) -> bool {
                 !self.new.is_empty()
@@ -515,8 +523,13 @@ pub(crate) fn codegen_table_relation(
                 let fast_iter = fast.then(|| self.new.iter().copied()).into_iter().flatten();
                 let slow_iter = (!empty && !fast)
                     .then(|| {
-                        let start = self.by_ts.partition_point(|&(ts, _)| ts <= since);
-                        self.by_ts[start..].iter().copied().map(|(_, row)| row)
+                        let start = self
+                            .all
+                            .partition_point(|&(#(#all_cols,)* ts,)| ts <= since);
+                        self.all[start..]
+                            .iter()
+                            .copied()
+                            .map(|(#(#all_cols,)* _ts,)| (#(#all_cols,)*))
                     })
                     .into_iter()
                     .flatten();
@@ -675,7 +688,6 @@ fn codegen_serialize(
 
 fn codegen_secondary_deferred_method(
     rel: &RelationData,
-    theory: &Theory,
     key_columns: &BTreeSet<ColumnId>,
     value_columns: &BTreeSet<ColumnId>,
     info: &IndexInfo,
@@ -692,6 +704,7 @@ fn codegen_secondary_deferred_method(
     let field = ident::index_field(info);
     let flag = ident::deferred_flag_index(info);
     let fn_ident = ident::deferred_update_index(info);
+    let slow_fn_ident = format_ident!("{fn_ident}_rebuild");
 
     let sym_single_col = commutative
         && rel.columns.len() == 3
@@ -700,69 +713,53 @@ fn codegen_secondary_deferred_method(
     if sym_single_col {
         return quote! {
             #[allow(dead_code)]
+            #[inline]
             pub(crate) fn #fn_ident(&mut self) {
-                if self.#flag {
-                    self.#flag = false;
-                    let mut tmp = Vec::with_capacity(self.all.len() * 2);
-                    for &(x0, x1, x2, ts,) in &self.all {
-                        tmp.push((x0, x1, x2, ts,));
-                        if x0 != x1 {
-                            tmp.push((x1, x0, x2, ts,));
-                        }
+                if self.#flag != self.all.len() {
+                    self.#slow_fn_ident();
+                }
+            }
+            #[allow(dead_code)]
+            #[inline(never)]
+            fn #slow_fn_ident(&mut self) {
+                let start = if self.#flag == usize::MAX {
+                    self.#field.clear();
+                    0
+                } else {
+                    self.#flag
+                };
+                self.#flag = self.all.len();
+                for &(x0, x1, x2, timestamp,) in &self.all[start..] {
+                    self.#field.push((#(#key_ident,)*), (#(#value_ident,)* timestamp,));
+                    if x0 != x1 {
+                        let (x0, x1) = (x1, x0);
+                        self.#field.push((#(#key_ident,)*), (#(#value_ident,)* timestamp,));
                     }
-                    tmp.sort_unstable_by_key(|&(#(#columns,)* _timestamp,)| (#(#key_ident,)*));
-                    self.#field.reconstruct(
-                        &mut tmp,
-                        |(#(#columns,)* _timestamp,)| (#(#key_ident,)*),
-                        |(#(#columns,)* timestamp,)| (#(#value_ident,)* timestamp,),
-                    );
                 }
             }
         };
     }
 
-    let all_repr_u32 = rel.columns.iter().all(|&ty| theory.types[ty].is_repr_u32());
-
-    let sort_impl = if key_columns.is_empty() {
-        quote! {}
-    } else if all_repr_u32 && rel.columns.len() <= 4 {
-        let mut is_key_col = tvec![false; rel.columns.len()];
-        for c in key_columns {
-            is_key_col[*c] = true;
-        }
-        let bit_pattern: String = is_key_col
-            .iter()
-            .copied()
-            .map(|x| if x { '1' } else { '0' })
-            .collect();
-        let row_ident = format_ident!("RowSort{bit_pattern}");
-        if bit_pattern.chars().any(|c| c == '1') {
-            quote! { <#row_ident<()>>::sort(&mut self.all); }
-        } else {
-            quote! {}
-        }
-    } else {
-        quote! {
-            self.all.sort_unstable_by_key(|&(#(#columns,)* _timestamp,)| (#(#key_ident,)*));
-        }
-    };
-
-    let slow_fn_ident = format_ident!("{fn_ident}_rebuild");
     quote! {
         #[allow(dead_code)]
         #[inline]
         pub(crate) fn #fn_ident(&mut self) {
-            if self.#flag {
+            if self.#flag != self.all.len() {
                 self.#slow_fn_ident();
             }
         }
         #[allow(dead_code)]
         #[inline(never)]
         fn #slow_fn_ident(&mut self) {
-            self.#flag = false;
-            #sort_impl
-            self.#field.reconstruct(
-                &mut self.all,
+            let start = if self.#flag == usize::MAX {
+                self.#field.clear();
+                0
+            } else {
+                self.#flag
+            };
+            self.#flag = self.all.len();
+            self.#field.extend_rows(
+                &self.all[start..],
                 |(#(#columns,)* _timestamp,)| (#(#key_ident,)*),
                 |(#(#columns,)* timestamp,)| (#(#value_ident,)* timestamp,),
             );
@@ -941,8 +938,20 @@ fn codegen_update_and_extras(
             all_chk.dedup();
             assert_eq!(all_chk.len(), self.all.len(), "all only has unique elements");
 
-            assert_eq!(self.by_ts.len(), self.all.len(), "by_ts length matches all");
-            assert!(self.by_ts.is_sorted_by_key(|&(ts, _)| ts.0), "by_ts is sorted by timestamp");
+            assert!(
+                self.all.is_sorted_by_key(|&(#(#columns,)* ts,)| ts.0),
+                "all is sorted by timestamp"
+            );
+        }
+    };
+
+    let bump_sym = |c: ColumnId, expr: TokenStream| -> TokenStream {
+        let type_ = &theory.types[rel.columns[c]];
+        if type_.kind == TypeKind::Symbolic {
+            let max_sym = format_ident!("max_sym_{}_plus1", ident::type_uf(type_));
+            quote! { self.#max_sym = self.#max_sym.max(#expr.0 + 1); }
+        } else {
+            quote! {}
         }
     };
 
@@ -955,8 +964,9 @@ fn codegen_update_and_extras(
             (type_.kind == TypeKind::Symbolic).then(|| {
                 let latest = ident::type_num_uprooted_at_latest_retain(type_);
                 let uf = ident::type_uf(type_);
+                let max_sym = format_ident!("max_sym_{}_plus1", uf);
                 (
-                    quote!(self.#latest == uf.#uf.num_uprooted()),
+                    quote!((self.#latest == uf.#uf.num_uprooted() || uf.#uf.min_uprooted() >= self.#max_sym)),
                     quote!(self.#latest = uf.#uf.num_uprooted();),
                 )
             })
@@ -1034,6 +1044,10 @@ fn codegen_update_and_extras(
                 quote! {}
             };
 
+            let bump_k = bump_sym(ColumnId(0), quote!(k));
+            let bump_v = bump_sym(ColumnId(1), quote!(v));
+            let bump_y1 = bump_sym(ColumnId(1), quote!((*y1)));
+
             let update_begin = quote! {
                 for &(x0, mut x1) in insertions {
                     let k = uf.#k_uf.find(x0);
@@ -1046,6 +1060,7 @@ fn codegen_update_and_extras(
                         let changed = false;
                         #merge_stmt
                         if changed {
+                            #bump_y1
                             *timestamp = latest_timestamp;
                             self.dirty = true;
                             self.all_needs_rebuild = true;
@@ -1055,6 +1070,8 @@ fn codegen_update_and_extras(
                     } else {
                         let v = #find_v;
                         #register_vacant_explain
+                        #bump_k
+                        #bump_v
                         self.fd_vec[k_idx] = Some(#vac_val);
                         self.live_keys.push(k);
                         if !self.all_needs_rebuild {
@@ -1202,21 +1219,18 @@ fn codegen_update_and_extras(
                     self.all.clear();
                     #rebuild_body
                     #sort_new_impl
-                    self.by_ts.clear();
-                    self.by_ts.extend(self.all.iter().copied().map(|(x0, x1, ts,)| (ts, (x0, x1))));
-                    self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
-                    self.last_modified = self.by_ts.last().map_or(TimeStamp(0), |&(ts, _)| ts);
+                    self.all.sort_unstable_by_key(|&(_, _, ts,)| ts.0);
+                    self.last_modified = self.all.last().map_or(TimeStamp(0), |&(_, _, ts,)| ts);
+                    #(self.#secondary_deferred_flags = usize::MAX;)*
                 } else {
                     #sort_new_impl
                     self.all.extend(self.new.iter().copied().map(|(x0, x1)| (x0, x1, latest_timestamp,)));
-                    self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
                     if !self.new.is_empty() {
                         self.last_modified = latest_timestamp;
                     }
                 }
                 insertions.clear();
                 #debug_invariants
-                #(self.#secondary_deferred_flags = true;)*
                 #reset_num_uprooted
             };
 
@@ -1313,6 +1327,7 @@ fn codegen_update_and_extras(
                             let changed = false;
                             #merge_stmt
                             if changed {
+                                #bump_y1
                                 *timestamp = latest_timestamp;
                                 self.dirty = true;
                                 self.all_needs_rebuild = true;
@@ -1323,6 +1338,8 @@ fn codegen_update_and_extras(
                         } else {
                             let v = #find_v;
                             #register_vacant_explain
+                            #bump_k
+                            #bump_v
                             self.fd_vec[k_idx] = Some(#vac_val);
                             self.live_keys.push(k);
                             if !self.all_needs_rebuild {
@@ -1464,6 +1481,23 @@ fn codegen_update_and_extras(
                 quote! {}
             };
 
+            let bump_vacant_all: TokenStream = rel
+                .columns
+                .enumerate()
+                .map(|c| {
+                    let id = ident::column(c);
+                    bump_sym(c, quote!(#id))
+                })
+                .collect();
+            let bump_occupied_vals: TokenStream = value_columns
+                .keys()
+                .copied()
+                .map(|c| {
+                    let y = ident::column_alt(c);
+                    bump_sym(c, quote!((*#y)))
+                })
+                .collect();
+
             let update_begin = quote! {
                 for &(#(mut #columns,)*) in insertions {
                     let (#(#key_ident,)*) = (#(#find_keys,)*);
@@ -1475,6 +1509,7 @@ fn codegen_update_and_extras(
                             let changed = false;
                             #merge_stmts
                             if changed {
+                                #bump_occupied_vals
                                 *timestamp = latest_timestamp;
                                 self.dirty = true;
                                 self.all_needs_rebuild = true;
@@ -1485,6 +1520,7 @@ fn codegen_update_and_extras(
                             let (#(#value_ident,)*) = (#(#find_values,)*);
                             #register_vacant_explain
                             entry.insert(#vacant_val);
+                            #bump_vacant_all
                             if !self.all_needs_rebuild {
                                 self.new.push((#(#columns,)*));
                             }
@@ -1625,21 +1661,18 @@ fn codegen_update_and_extras(
                     self.all.clear();
                     #rebuild_body
                     #sort_new_impl
-                    self.by_ts.clear();
-                    self.by_ts.extend(self.all.iter().copied().map(|(#(#columns,)* ts,)| (ts, (#(#columns,)*))));
-                    self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
-                    self.last_modified = self.by_ts.last().map_or(TimeStamp(0), |&(ts, _)| ts);
+                    self.all.sort_unstable_by_key(|&(#(#columns,)* ts,)| ts.0);
+                    self.last_modified = self.all.last().map_or(TimeStamp(0), |&(#(#columns,)* ts,)| ts);
+                    #(self.#secondary_deferred_flags = usize::MAX;)*
                 } else {
                     #sort_new_impl
                     self.all.extend(self.new.iter().copied().map(|(#(#columns,)*)| (#(#columns,)* latest_timestamp,)));
-                    self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
                     if !self.new.is_empty() {
                         self.last_modified = latest_timestamp;
                     }
                 }
                 insertions.clear();
                 #debug_invariants
-                #(self.#secondary_deferred_flags = true;)*
                 #reset_num_uprooted
             };
 
@@ -1747,6 +1780,7 @@ fn codegen_update_and_extras(
         PrimaryKind::UnarySymbolicRel { .. } => {
             let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
             let k_uf = ident::type_uf(&theory.types[rel.columns[ColumnId(0)]]);
+            let k_max_sym = format_ident!("max_sym_{}_plus1", k_uf);
             let guard = if can_delete {
                 quote! {
                     if insertions.is_empty() && !has_uproots && self.pending_deletes.is_empty() {
@@ -1786,7 +1820,7 @@ fn codegen_update_and_extras(
             };
             let update_finalize = quote! {
                 assert!(self.new.is_empty());
-                let has_uproots = uf.#k_uf.num_uprooted() > 0;
+                let has_uproots = uf.#k_uf.num_uprooted() > 0 && uf.#k_uf.min_uprooted() < self.#k_max_sym;
                 #guard
                 let mut any_uprooted = false;
                 if has_uproots {
@@ -1812,6 +1846,7 @@ fn codegen_update_and_extras(
                         self.present[k_idx] = latest_timestamp;
                         self.live_keys.push(k);
                         self.new.push((k,));
+                        self.#k_max_sym = self.#k_max_sym.max(k.0 + 1);
                     }
                 }
                 #apply_deletes_block
@@ -1822,23 +1857,20 @@ fn codegen_update_and_extras(
                 #sort_new_impl
                 if any_uprooted || any_deleted {
                     self.all.clear();
-                    self.by_ts.clear();
                     for &x0 in &self.live_keys {
                         let ts = self.present[x0.0 as usize];
                         self.all.push((x0, ts,));
-                        self.by_ts.push((ts, (x0,)));
                     }
-                    self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
-                    self.last_modified = self.by_ts.last().map_or(TimeStamp(0), |&(ts, _)| ts);
+                    self.all.sort_unstable_by_key(|&(_, ts,)| ts.0);
+                    self.last_modified = self.all.last().map_or(TimeStamp(0), |&(_, ts,)| ts);
+                    #(self.#secondary_deferred_flags = usize::MAX;)*
                 } else {
                     self.all.extend(self.new.iter().copied().map(|(x0,)| (x0, latest_timestamp,)));
-                    self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
                     if !self.new.is_empty() {
                         self.last_modified = latest_timestamp;
                     }
                 }
                 #debug_invariants
-                #(self.#secondary_deferred_flags = true;)*
                 #reset_num_uprooted
             };
             let (d_field, d_method) = if can_delete {
@@ -1871,9 +1903,9 @@ fn codegen_update_and_extras(
                     self.live_keys.clear();
                     self.new.clear();
                     self.all.clear();
-                    self.by_ts.clear();
                     self.last_modified = TimeStamp(0);
-                    #(self.#secondary_deferred_flags = true;)*
+                    self.#k_max_sym = 0;
+                    #(self.#secondary_deferred_flags = usize::MAX;)*
                 }
                 #[allow(dead_code)]
                 pub fn retain_rows(&mut self, mut keep: impl FnMut(<Self as Relation>::Row) -> bool) {
@@ -1887,15 +1919,13 @@ fn codegen_update_and_extras(
                     });
                     self.new.clear();
                     self.all.clear();
-                    self.by_ts.clear();
                     for &x0 in &self.live_keys {
                         let ts = self.present[x0.0 as usize];
                         self.all.push((x0, ts,));
-                        self.by_ts.push((ts, (x0,)));
                     }
-                    self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
-                    self.last_modified = self.by_ts.last().map_or(TimeStamp(0), |&(ts, _)| ts);
-                    #(self.#secondary_deferred_flags = true;)*
+                    self.all.sort_unstable_by_key(|&(_, ts,)| ts.0);
+                    self.last_modified = self.all.last().map_or(TimeStamp(0), |&(_, ts,)| ts);
+                    #(self.#secondary_deferred_flags = usize::MAX;)*
                 }
             };
             (
@@ -1910,15 +1940,28 @@ fn codegen_update_and_extras(
             )
         }
         PrimaryKind::HashMapRel { has_symbolic, .. } => {
-            let sym_ufs = rel
+            let (sym_ufs, sym_max_syms): (Vec<_>, Vec<_>) = rel
                 .columns
                 .iter()
                 .unique()
                 .filter_map(|ty| {
                     let type_ = &theory.types[ty];
-                    (type_.kind == TypeKind::Symbolic).then(|| ident::type_uf(type_))
+                    (type_.kind == TypeKind::Symbolic).then(|| {
+                        let uf = ident::type_uf(type_);
+                        let max_sym = format_ident!("max_sym_{}_plus1", uf);
+                        (uf, max_sym)
+                    })
                 })
-                .collect_vec();
+                .unzip();
+
+            let bump_canon_syms: TokenStream = rel
+                .columns
+                .enumerate()
+                .map(|c| {
+                    let id = ident::column(c);
+                    bump_sym(c, quote!(#id))
+                })
+                .collect();
 
             let uproot_block = if has_symbolic {
                 let guard = if can_delete {
@@ -1937,7 +1980,7 @@ fn codegen_update_and_extras(
                     }
                 };
                 quote! {
-                    let has_uproots = false #(|| uf.#sym_ufs.num_uprooted() > 0)*;
+                    let has_uproots = false #(|| (uf.#sym_ufs.num_uprooted() > 0 && uf.#sym_ufs.min_uprooted() < self.#sym_max_syms))*;
                     #guard
                     let mut any_uprooted = false;
                     if has_uproots {
@@ -1996,6 +2039,8 @@ fn codegen_update_and_extras(
                     if let runtime::HashMapEntry::Vacant(entry) = self.primary_set.entry(canon) {
                         entry.insert(latest_timestamp);
                         self.new.push(canon);
+                        let (#(#columns,)*) = canon;
+                        #bump_canon_syms
                     }
                 }
                 #apply_deletes_block
@@ -2006,22 +2051,19 @@ fn codegen_update_and_extras(
                 #sort_new_impl
                 if any_uprooted || any_deleted {
                     self.all.clear();
-                    self.by_ts.clear();
                     for (&(#(#columns,)*), &ts) in self.primary_set.iter() {
                         self.all.push((#(#columns,)* ts,));
-                        self.by_ts.push((ts, (#(#columns,)*)));
                     }
-                    self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
-                    self.last_modified = self.by_ts.last().map_or(TimeStamp(0), |&(ts, _)| ts);
+                    self.all.sort_unstable_by_key(|&(#(#columns,)* ts,)| ts.0);
+                    self.last_modified = self.all.last().map_or(TimeStamp(0), |&(#(#columns,)* ts,)| ts);
+                    #(self.#secondary_deferred_flags = usize::MAX;)*
                 } else {
                     self.all.extend(self.new.iter().copied().map(|(#(#columns,)*)| (#(#columns,)* latest_timestamp,)));
-                    self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
                     if !self.new.is_empty() {
                         self.last_modified = latest_timestamp;
                     }
                 }
                 #debug_invariants
-                #(self.#secondary_deferred_flags = true;)*
                 #reset_num_uprooted
             };
 
@@ -2060,23 +2102,21 @@ fn codegen_update_and_extras(
                     self.primary_set.clear();
                     self.new.clear();
                     self.all.clear();
-                    self.by_ts.clear();
                     self.last_modified = TimeStamp(0);
-                    #(self.#secondary_deferred_flags = true;)*
+                    #(self.#sym_max_syms = 0;)*
+                    #(self.#secondary_deferred_flags = usize::MAX;)*
                 }
                 #[allow(dead_code)]
                 pub fn retain_rows(&mut self, mut keep: impl FnMut(<Self as Relation>::Row) -> bool) {
                     self.primary_set.retain(|&row, _| keep(row));
                     self.new.clear();
                     self.all.clear();
-                    self.by_ts.clear();
                     for (&(#(#columns,)*), &ts) in self.primary_set.iter() {
                         self.all.push((#(#columns,)* ts,));
-                        self.by_ts.push((ts, (#(#columns,)*)));
                     }
-                    self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
-                    self.last_modified = self.by_ts.last().map_or(TimeStamp(0), |&(ts, _)| ts);
-                    #(self.#secondary_deferred_flags = true;)*
+                    self.all.sort_unstable_by_key(|&(#(#columns,)* ts,)| ts.0);
+                    self.last_modified = self.all.last().map_or(TimeStamp(0), |&(#(#columns,)* ts,)| ts);
+                    #(self.#secondary_deferred_flags = usize::MAX;)*
                 }
             };
             (

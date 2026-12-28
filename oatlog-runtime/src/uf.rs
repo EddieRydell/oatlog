@@ -6,7 +6,7 @@ use crate::EclassRepr;
 
 /// The main union-find.
 /// Per eclass state.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UnionFind<T> {
     /// `repr[i] == 0` for roots.
@@ -15,7 +15,19 @@ pub struct UnionFind<T> {
     /// Newly created eclasses since last `take_new`
     new: Vec<T>,
     num_uprooted: usize,
+    min_uprooted: u32,
     num_roots: usize,
+}
+impl<T> Default for UnionFind<T> {
+    fn default() -> Self {
+        Self {
+            repr: Vec::new(),
+            new: Vec::new(),
+            num_uprooted: 0,
+            min_uprooted: u32::MAX,
+            num_roots: 0,
+        }
+    }
 }
 impl<T> std::fmt::Debug for UnionFind<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,12 +48,7 @@ impl<T: EclassRepr> UnionFind<T> {
     #[inline]
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            repr: Vec::new(),
-            new: Vec::new(),
-            num_uprooted: 0,
-            num_roots: 0,
-        }
+        Self::default()
     }
     #[inline]
     #[must_use]
@@ -152,6 +159,7 @@ impl<T: EclassRepr> UnionFind<T> {
         let (root, uprooted) = (u32::min(a, b), u32::max(a, b));
         self.repr[uprooted as usize] = root;
         self.num_uprooted += 1;
+        self.min_uprooted = self.min_uprooted.min(uprooted);
         self.num_roots -= 1;
         T::new(root)
     }
@@ -184,14 +192,21 @@ impl<T: EclassRepr> UnionFind<T> {
         self.num_uprooted
     }
     #[inline]
+    #[must_use]
+    pub fn min_uprooted(&self) -> u32 {
+        self.min_uprooted
+    }
+    #[inline]
     pub fn reset_num_uprooted(&mut self) {
         self.num_uprooted = 0;
+        self.min_uprooted = u32::MAX;
     }
     #[inline]
     pub fn clear(&mut self) {
         self.repr.clear();
         self.new.clear();
         self.num_uprooted = 0;
+        self.min_uprooted = u32::MAX;
         self.num_roots = 0;
     }
 }

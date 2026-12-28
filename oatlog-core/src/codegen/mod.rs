@@ -1915,11 +1915,32 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         .iter()
         .map(|(name, sched)| {
             let fn_ident = ident::schedule_run(name);
-            let body = codegen_schedule(sched, &quote!(self), &ctx_arg_sole);
+            let body = codegen_schedule(theory, sched, &quote!(self), &ctx_arg_sole);
             quote! {
                 #[allow(dead_code, unreachable_pub)]
                 pub fn #fn_ident(&mut self #ctx_param_decl) -> bool {
                     #body
+                }
+            }
+        })
+        .collect();
+
+    let rel_release_methods: Vec<TokenStream> = theory
+        .relations
+        .iter()
+        .flatten()
+        .filter(|rel| matches!(rel.kind, RelationKind::Table { .. }))
+        .map(|rel| {
+            use heck::ToSnakeCase as _;
+            let snake = rel.name.to_snake_case();
+            let fn_ident = format_ident!("release_{snake}");
+            let rel_field = ident::rel_var(rel);
+            let delta_field = ident::delta_row(rel);
+            quote! {
+                #[allow(dead_code, unreachable_pub)]
+                pub fn #fn_ident(&mut self) {
+                    self.#rel_field.release();
+                    self.delta.#delta_field.clear();
                 }
             }
         })
@@ -2229,6 +2250,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #default_budget_methods
             #(#named_ruleset_methods)*
             #(#named_schedule_methods)*
+            #(#rel_release_methods)*
             #(#check_methods)*
             #(#named_global_accessors)*
             #per_sort_enode_methods
@@ -2639,6 +2661,7 @@ fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
 }
 
 fn codegen_schedule(
+    theory: &Theory,
     schedule: &crate::lir::Schedule,
     receiver: &TokenStream,
     ctx_arg_sole: &TokenStream,
@@ -2664,7 +2687,7 @@ fn codegen_schedule(
             }
         }
         crate::lir::Schedule::Repeat(count, inner) => {
-            let inner_code = codegen_schedule(inner, receiver, ctx_arg_sole);
+            let inner_code = codegen_schedule(theory, inner, receiver, ctx_arg_sole);
             quote! {
                 {
                     let mut __changed = false;
@@ -2679,7 +2702,7 @@ fn codegen_schedule(
             }
         }
         crate::lir::Schedule::Saturate(inner) => {
-            let inner_code = codegen_schedule(inner, receiver, ctx_arg_sole);
+            let inner_code = codegen_schedule(theory, inner, receiver, ctx_arg_sole);
             quote! {
                 {
                     let mut __changed = false;
@@ -2693,12 +2716,33 @@ fn codegen_schedule(
         crate::lir::Schedule::Seq(items) => {
             let parts = items
                 .iter()
-                .map(|s| codegen_schedule(s, receiver, ctx_arg_sole));
+                .map(|s| codegen_schedule(theory, s, receiver, ctx_arg_sole));
             quote! {
                 {
                     let mut __changed = false;
                     #(__changed |= { #parts };)*
                     __changed
+                }
+            }
+        }
+        crate::lir::Schedule::Clear(rels) => {
+            let clears = rels.iter().filter_map(|&name| {
+                let rel = theory
+                    .relations
+                    .iter()
+                    .flatten()
+                    .find(|r| r.name == name && matches!(r.kind, RelationKind::Table { .. }))?;
+                let rel_field = ident::rel_var(rel);
+                let delta_field = ident::delta_row(rel);
+                Some(quote! {
+                    #receiver.#rel_field.release();
+                    #receiver.delta.#delta_field.clear();
+                })
+            });
+            quote! {
+                {
+                    #(#clears)*
+                    false
                 }
             }
         }
@@ -2875,7 +2919,7 @@ fn codegen_globals_and_initial(
             }
             Initial::RunSchedule(schedule) => {
                 let canonicalize = canonicalization(&mut uncanonicalized_globals);
-                let code = codegen_schedule(schedule, &quote!(theory), ctx_arg_sole);
+                let code = codegen_schedule(theory, schedule, &quote!(theory), ctx_arg_sole);
                 quote! {
                     #canonicalize
                     let _ = { #code };

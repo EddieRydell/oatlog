@@ -1722,5 +1722,59 @@ mod test {
                 assert_eq!(t.add_.len(), 0);
             }
         }
+
+        mod schedule_clear_and_release {
+            use oatlog::runtime::{EclassProvider, Relation};
+
+            oatlog::compile_egraph_strict!((
+                (datatype Expr
+                    (Num i64)
+                    (Add Expr Expr)
+                )
+                (ruleset build)
+                (ruleset read_scratch)
+                (relation Scratch (Expr i64))
+                (function tag-of (Expr) i64 :merge (max old new))
+                (relation Kept (Expr i64))
+
+                (rule ((= e (Num n)))
+                      ((Scratch e n) (set (tag-of e) n))
+                      :ruleset build)
+                (rule ((Scratch e n) (= t (tag-of e)) (= n t))
+                      ((Kept e n))
+                      :ruleset read_scratch)
+
+                (schedule run_and_clear
+                    (saturate build)
+                    (saturate read_scratch)
+                    (clear Scratch tag-of))
+            ));
+
+            #[test]
+            fn test_schedule_clear_and_release() {
+                let mut t = Theory::new();
+                for i in 0..16 {
+                    let _ = t.make_num(i);
+                }
+                t.canonicalize();
+                t.run_run_and_clear();
+                assert_eq!(t.kept_.len(), 16);
+                assert_eq!(t.scratch_.len(), 0);
+                assert_eq!(t.tag_of_.len(), 0);
+
+                // Re-insert into a cleared relation and verify semi-naive picks it up.
+                let e = t.make_num(99);
+                t.canonicalize();
+                t.run_run_and_clear();
+                assert_eq!(t.kept_.len(), 17);
+                assert_eq!(t.scratch_.len(), 0);
+                assert_eq!(t.tag_of_.len(), 0);
+                let _ = t.find(e);
+
+                // Direct release helper works too.
+                t.release_kept();
+                assert_eq!(t.kept_.len(), 0);
+            }
+        }
     }
 }

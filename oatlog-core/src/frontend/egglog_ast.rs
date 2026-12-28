@@ -427,6 +427,8 @@ mod ast {
         Run(RunConfig),
         /// Run a sequence of schedules.
         Sequence(Vec<Spanned<Schedule>>),
+        /// Clear and release heap storage for the named relations/functions.
+        Clear(Vec<Str>),
     }
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub(crate) struct RunConfig {
@@ -1176,6 +1178,22 @@ mod parse {
                             })?
                             .x
                         }
+                        "clear" => {
+                            usage!("(clear <relation>+)", {
+                                if args.is_empty() {
+                                    return err!("clear requires at least one relation name");
+                                }
+                                let mut rels = Vec::with_capacity(args.len());
+                                for arg in args {
+                                    match **arg {
+                                        Sexp::Atom(name) => rels.push(name),
+                                        _ => return err_!(arg.span, "expected relation name"),
+                                    }
+                                }
+                                Schedule::Clear(rels)
+                            })?
+                            .x
+                        }
                         _ => return err!("syntax error"),
                     }
                 }
@@ -1497,6 +1515,10 @@ mod roundtrip {
                         write!(f, "(seq {x})")
                     }
                 },
+                Schedule::Clear(rels) => {
+                    let x = comma(rels);
+                    write!(f, "(clear {x})")
+                }
             }
         }
     }

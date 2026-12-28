@@ -127,6 +127,7 @@ pub(crate) enum Schedule {
     Repeat(u64, Box<Schedule>),
     Saturate(Box<Schedule>),
     Seq(Vec<Schedule>),
+    Clear(Vec<&'static str>),
 }
 
 #[derive(Debug, Clone)]
