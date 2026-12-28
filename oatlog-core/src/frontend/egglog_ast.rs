@@ -228,7 +228,8 @@ mod ast {
         },
         /// Declare a constructor.
         /// ```egglog
-        /// (constructor Add (Math Math))
+        /// (constructor Add (Math Math) Math)
+        /// (constructor Add (Math Math) Math :commutative)
         /// ```
         Constructor {
             name: Str,
@@ -236,6 +237,7 @@ mod ast {
             output: Str,
             /// None => can not extract.
             cost: Option<u64>,
+            commutative: bool,
         },
         /// Declare a relation.
         /// ```egglog
@@ -282,11 +284,26 @@ mod ast {
             merge: Option<Spanned<Expr>>,
             on_insert: Vec<(Str, Str)>,
         },
+        /// Declare eager confluent simplification hooks run inside `canonicalize()`.
+        /// ```egglog
+        /// (confluent Term
+        ///     :analysis term-meta
+        ///     :on-insert (
+        ///         (Binary simplify-binary-term -> id)
+        ///         (Binary simplify-binary-const -> Const)
+        ///     ))
+        /// ```
+        Confluent {
+            sort: Str,
+            analysis: Str,
+            on_insert: Vec<(Str, Str, Option<Str>)>,
+        },
         /// Declare a ruleset.
         /// ```egglog
         /// (ruleset foo)
+        /// (ruleset simplify :confluent)
         /// ```
-        AddRuleSet(Str),
+        AddRuleSet { name: Str, confluent: bool },
         /// Unimplemented
         /// Declare a ruleset as the union of other rulesets.
         /// ```egglog
@@ -451,6 +468,7 @@ mod ast {
         pub(crate) name: Str,
         pub(crate) types: Vec<Str>,
         pub(crate) cost: Option<u64>,
+        pub(crate) commutative: bool,
     }
 }
 
@@ -694,22 +712,61 @@ mod parse {
                     }
                 }
             ),
+            "confluent" => usage!(
+                "(confluent <sort> :analysis <analysis> :on-insert ((<ctor> <fn> -> id|<target-ctor>)*))",
+                {
+                    pattern!(args, [(Atom sort), (options @ ..)]);
+                    let mut analysis = None;
+                    let mut on_insert = Vec::new();
+                    options!(options,
+                        (":analysis", [x]) => { analysis = Some(x.atom("analysis")?); }
+                        (":on-insert", [x]) => {
+                            let Sexp::List(entries) = **x else {
+                                return err_!(x.span, "expected list of (<ctor> <fn> -> id|<target-ctor>) entries for :on-insert");
+                            };
+                            for entry in entries {
+                                let Sexp::List(items) = **entry else {
+                                    return err_!(entry.span, "expected (<ctor> <fn> -> id|<target-ctor>) entry");
+                                };
+                                pattern!(items, [(Atom ctor), (Atom hook_fn), (Atom arrow), (Atom target)]);
+                                if *arrow != "->" {
+                                    return err_!(arrow.span, "expected `->` before confluent target");
+                                }
+                                let target_opt = if *target == "id" { None } else { Some(target) };
+                                on_insert.push((ctor, hook_fn, target_opt));
+                            }
+                        }
+                    );
+                    let Some(analysis) = analysis else {
+                        return err!("confluent requires `:analysis <name>`");
+                    };
+                    Statement::Confluent {
+                        sort,
+                        analysis,
+                        on_insert,
+                    }
+                }
+            ),
             "constructor" => usage!(
                 "(constructor <name> (<input sort>*) <output sort>)",
                 "(constructor <name> (<input sort>*) <output sort> :cost <cost>)",
                 "(constructor <name> (<input sort>*) <output sort> :unextractable)",
+                "(constructor <name> (<input sort>*) <output sort> :commutative)",
                 {
                     pattern!(args, [(Atom name), (List input (|x| x.atom("sort"))), (Atom output), (options @ ..)]);
                     let mut cost = Some(1);
+                    let mut commutative = false;
                     options!(options,
                         (":cost", [x]) => { cost = Some(x.uint("cost")?); }
-                        (":unextractable", []) => { cost = None }
+                        (":unextractable", []) => { cost = None; }
+                        (":commutative", []) => { commutative = true; }
                     );
                     Statement::Constructor {
                         name,
                         input,
                         output,
                         cost,
+                        commutative,
                     }
                 }
             ),
@@ -717,9 +774,13 @@ mod parse {
                 pattern!(args, [(Atom name), (List input (|x| x.atom("sort")))]);
                 Statement::Relation { name, input }
             }),
-            "ruleset" => usage!("(ruleset <name>)", {
-                pattern!(args, [(Atom name)]);
-                Statement::AddRuleSet(name)
+            "ruleset" => usage!("(ruleset <name> <:confluent>?)", {
+                pattern!(args, [(Atom name), (options @ ..)]);
+                let mut confluent = false;
+                options!(options,
+                    (":confluent", []) => { confluent = true; }
+                );
+                Statement::AddRuleSet { name, confluent }
             }),
             "unstable-combined-ruleset" => {
                 usage!("(unstable-combined-ruleset <name> <child ruleset>*)", {
@@ -1012,14 +1073,33 @@ mod parse {
     }
     fn parse_variant(x: SexpSpan) -> MResult<Spanned<Variant>> {
         register_span!(x.span);
-        usage!("(<name> <args>* <:cost <cost>>? <:unextractable>?)", {
-            let (name, tail) = x.call("variant")?;
-            pattern!(tail,
-                [(types @ .. parse_atom), (Atom ":cost"), (Uint cost)] => { Variant { name, types, cost: Some(*cost) } }
-                [(types @ .. parse_atom), (Atom ":unextractable")] => { Variant { name, types, cost: None } }
-                [(types @ .. parse_atom)] => { Variant { name, types, cost: Some(1) } }
-            )
-        })
+        usage!(
+            "(<name> <args>* <:cost <cost>>? <:unextractable>? <:commutative>?)",
+            {
+                let (name, tail) = x.call("variant")?;
+                let opt_start = tail
+                    .iter()
+                    .position(|s| matches!(**s, Sexp::Atom(a) if a.starts_with(':')))
+                    .unwrap_or(tail.len());
+                let types = tail[..opt_start]
+                    .iter()
+                    .map(|s| s.atom("sort"))
+                    .collect::<MResult<Vec<_>>>()?;
+                let mut cost = Some(1);
+                let mut commutative = false;
+                options!(&tail[opt_start..],
+                    (":cost", [c]) => { cost = Some(c.uint("cost")?); }
+                    (":unextractable", []) => { cost = None; }
+                    (":commutative", []) => { commutative = true; }
+                );
+                Variant {
+                    name,
+                    types,
+                    cost,
+                    commutative,
+                }
+            }
+        )
     }
     fn parse_subvariant(x: SexpSpan) -> MResult<Spanned<(Str, SubDatatypes)>> {
         register_span!(x.span);
@@ -1122,14 +1202,6 @@ mod parse {
         );
         Ok(spanned!(schedule))
     }
-    fn parse_atom(x: SexpSpan) -> MResult<Str> {
-        register_span!(x.span);
-        if let Sexp::Atom(x) = *x {
-            Ok(x)
-        } else {
-            err!("expected atom")
-        }
-    }
 }
 use parse::parse_statement;
 
@@ -1226,9 +1298,14 @@ mod roundtrip {
                     input,
                     output,
                     cost: _,
+                    commutative,
                 } => {
                     let input = comma(input);
-                    write!(f, "(constructor {name} ({input}) {output})")
+                    if *commutative {
+                        write!(f, "(constructor {name} ({input}) {output} :commutative)")
+                    } else {
+                        write!(f, "(constructor {name} ({input}) {output})")
+                    }
                 }
                 Statement::Relation { name, input } => {
                     let input = comma(input);
@@ -1269,7 +1346,30 @@ mod roundtrip {
                         "(analysis {name} ({sort}) {output} {merge} :on-insert ({hooks}))"
                     )
                 }
-                Statement::AddRuleSet(name) => write!(f, "(ruleset {name:?})"),
+                Statement::Confluent {
+                    sort,
+                    analysis,
+                    on_insert,
+                } => {
+                    let hooks = on_insert
+                        .iter()
+                        .map(|(ctor, hook_fn, target)| match target {
+                            Some(t) => format!("({ctor} {hook_fn} -> {t})"),
+                            None => format!("({ctor} {hook_fn} -> id)"),
+                        })
+                        .join(" ");
+                    write!(
+                        f,
+                        "(confluent {sort} :analysis {analysis} :on-insert ({hooks}))"
+                    )
+                }
+                Statement::AddRuleSet { name, confluent } => {
+                    if *confluent {
+                        write!(f, "(ruleset {name:?} :confluent)")
+                    } else {
+                        write!(f, "(ruleset {name:?})")
+                    }
+                }
                 Statement::UnstableCombinedRuleset(spanned, vec) => {
                     let vec = comma(vec);
                     write!(f, "(unstable-combined-ruleset {spanned} {vec})")
@@ -1345,9 +1445,14 @@ mod roundtrip {
                 name,
                 types,
                 cost: _,
+                commutative,
             } = self;
             let types = comma(types);
-            write!(f, "({name} {types})")
+            if *commutative {
+                write!(f, "({name} {types} :commutative)")
+            } else {
+                write!(f, "({name} {types})")
+            }
         }
     }
     impl Display for Fact {
@@ -1535,6 +1640,7 @@ mod shrink {
                     input: _,
                     output: _,
                     cost: _,
+                    commutative: _,
                 } => none,
                 Statement::Relation { name: _, input: _ } => none,
                 Statement::Function {
@@ -1549,8 +1655,13 @@ mod shrink {
                     output: _,
                     merge: _,
                     on_insert: _,
+                }
+                | Statement::Confluent {
+                    sort: _,
+                    analysis: _,
+                    on_insert: _,
                 } => none,
-                Statement::AddRuleSet(_name) => none,
+                Statement::AddRuleSet { .. } => none,
                 Statement::UnstableCombinedRuleset(_name, _vec) => none,
                 Statement::Rule {
                     name,

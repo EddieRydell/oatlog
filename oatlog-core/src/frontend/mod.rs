@@ -191,6 +191,7 @@ enum EggFunctionKind {
         // None means it can not be extracted
         #[allow(unused, reason = "fix when implementing extraction.")]
         cost: Option<u64>,
+        commutative: bool,
     },
     Function {
         output: TypeId,
@@ -336,8 +337,8 @@ impl<V: Clone> MapExt<&'static str, Spanned<V>> for BTreeMap<&'static str, Spann
 /// Global parsing state
 #[derive(Debug)]
 pub(crate) struct Parser {
-    /// Not yet implemented, sets of rules executed together.
-    rulesets: BTreeMap<Str, ()>,
+    /// Declared rulesets (`name -> confluent`).
+    rulesets: BTreeMap<Str, bool>,
 
     /// Multiple functions may have identical names. Call-sites are disambiguated
     /// using type information, similar to C++ overloading.
@@ -362,6 +363,8 @@ pub(crate) struct Parser {
     containers: Vec<lir::ContainerSpec>,
     /// Declared eager e-class analyses (`(analysis ...)`).
     analyses: Vec<lir::AnalysisSpec>,
+    /// Declared eager confluent rewrite hooks (`(confluent ...)`).
+    confluents: Vec<lir::ConfluentSpec>,
 
     /// Every type has a forall relation containing all its instances.
     type_to_forall: BTreeMap<TypeId, RelationId>,
@@ -409,6 +412,7 @@ impl Parser {
             types: TVec::new(),
             containers: Vec::new(),
             analyses: Vec::new(),
+            confluents: Vec::new(),
             interner: crate::runtime::StringIntern::new(),
             lang_relations: BTreeMap::new(),
         };
@@ -452,12 +456,18 @@ impl Parser {
         hir::Theory {
             symbolic_rules: self.symbolic_rules.clone(),
             rulesets: self.rulesets.keys().map(|k| **k).collect(),
+            confluent_rulesets: self
+                .rulesets
+                .iter()
+                .filter_map(|(k, &confluent)| confluent.then_some(**k))
+                .collect(),
             check_rules: self.check_rules.clone(),
             relations: self.hir_relations.clone(),
             name: None,
             types,
             containers: self.containers.clone(),
             analyses: self.analyses.clone(),
+            confluents: self.confluents.clone(),
             global_types: self.global_variables.iter().map(|i| i.ty).collect(),
             global_to_relation: self
                 .global_variables
@@ -548,11 +558,21 @@ impl Parser {
             }
             egglog_ast::Statement::Datatype { name, variants } => {
                 let output = self.add_sort(name, None, None, true)?;
-                for egglog_ast::Variant { name, types, cost } in variants.into_iter().map(|x| x.x) {
+                for egglog_ast::Variant {
+                    name,
+                    types,
+                    cost,
+                    commutative,
+                } in variants.into_iter().map(|x| x.x)
+                {
                     self.add_function(FunctionKind::Egg {
                         name,
                         inputs: types.mapf(|x| self.type_ids.lookup(x))?,
-                        kind: EggFunctionKind::Constructor { output, cost },
+                        kind: EggFunctionKind::Constructor {
+                            output,
+                            cost,
+                            commutative,
+                        },
                     })?;
                 }
             }
@@ -585,13 +605,21 @@ impl Parser {
                     let (name, sub) = item.x;
                     if let egglog_ast::SubDatatypes::Variants(variants) = sub {
                         let output = self.type_ids.lookup(name)?;
-                        for egglog_ast::Variant { name, types, cost } in
-                            variants.into_iter().map(|x| x.x)
+                        for egglog_ast::Variant {
+                            name,
+                            types,
+                            cost,
+                            commutative,
+                        } in variants.into_iter().map(|x| x.x)
                         {
                             self.add_function(FunctionKind::Egg {
                                 name,
                                 inputs: types.mapf(|x| self.type_ids.lookup(x))?,
-                                kind: EggFunctionKind::Constructor { output, cost },
+                                kind: EggFunctionKind::Constructor {
+                                    output,
+                                    cost,
+                                    commutative,
+                                },
                             })?;
                         }
                     }
@@ -602,6 +630,7 @@ impl Parser {
                 input,
                 output,
                 cost,
+                commutative,
             } => {
                 self.add_function(FunctionKind::Egg {
                     name,
@@ -609,6 +638,7 @@ impl Parser {
                     kind: EggFunctionKind::Constructor {
                         output: self.type_ids.lookup(output)?,
                         cost,
+                        commutative,
                     },
                 })?;
             }
@@ -643,8 +673,15 @@ impl Parser {
             } => {
                 self.add_analysis(name, sort, output, merge, on_insert)?;
             }
-            egglog_ast::Statement::AddRuleSet(spanned) => {
-                self.rulesets.insert_unique(spanned, (), "ruleset")?;
+            egglog_ast::Statement::Confluent {
+                sort,
+                analysis,
+                on_insert,
+            } => {
+                self.add_confluent(sort, analysis, on_insert)?;
+            }
+            egglog_ast::Statement::AddRuleSet { name, confluent } => {
+                self.rulesets.insert_unique(name, confluent, "ruleset")?;
             }
             egglog_ast::Statement::UnstableCombinedRuleset(..) => {
                 return refuse_msg;
@@ -669,8 +706,13 @@ impl Parser {
             egglog_ast::Statement::Rewrite {
                 ruleset,
                 rewrite,
-                subsume,
+                mut subsume,
             } => {
+                if let Some(rs) = ruleset
+                    && self.rulesets.get(&rs).copied().unwrap_or(false)
+                {
+                    subsume = true;
+                }
                 let egglog_ast::Rewrite {
                     lhs,
                     rhs,
@@ -1767,7 +1809,7 @@ impl Parser {
         match kind {
             FunctionKind::Egg { name, inputs, kind } => {
                 let output = match &kind {
-                    EggFunctionKind::Constructor { output, cost: _ } => Some(*output),
+                    EggFunctionKind::Constructor { output, .. } => Some(*output),
                     EggFunctionKind::Function { output, merge: _ } => Some(*output),
                     EggFunctionKind::Relation => None,
                 };
@@ -1777,16 +1819,26 @@ impl Parser {
                     inputs.iter().copied().chain(output).collect();
                 let num_columns = columns.len();
 
-                let extract_cost = match &kind {
-                    EggFunctionKind::Constructor { cost, .. } => *cost,
-                    EggFunctionKind::Function { .. } | EggFunctionKind::Relation => None,
+                let (extract_cost, commutative) = match &kind {
+                    EggFunctionKind::Constructor {
+                        cost, commutative, ..
+                    } => {
+                        if *commutative && (inputs.len() != 2 || inputs[0] != inputs[1]) {
+                            return err_!(
+                                name.span,
+                                ":commutative requires a constructor with exactly 2 inputs of the same sort"
+                            );
+                        }
+                        (*cost, *commutative)
+                    }
+                    EggFunctionKind::Function { .. } | EggFunctionKind::Relation => (None, false),
                 };
                 let mut insert_only = false;
                 let relation_id = self.hir_relations.push(hir::Relation::table(
                     *name,
                     columns,
                     match kind {
-                        EggFunctionKind::Constructor { output, cost: _ } => {
+                        EggFunctionKind::Constructor { output, .. } => {
                             assert!(self.types[output].can_unify());
                             tvec![hir::ImplicitRule::new_unify(output_column, num_columns)]
                         }
@@ -1892,6 +1944,7 @@ impl Parser {
                         EggFunctionKind::Relation => tvec![],
                     },
                     extract_cost,
+                    commutative,
                 ));
 
                 self.lang_relations.insert(
@@ -2133,6 +2186,163 @@ impl Parser {
             analysis_rel,
             sort: sort_ty,
             val_ty,
+            hooks,
+        });
+        Ok(())
+    }
+
+    fn add_confluent(
+        &mut self,
+        sort: Str,
+        analysis_name: Str,
+        on_insert: Vec<(Str, Str, Option<Str>)>,
+    ) -> MResult<()> {
+        let sort_ty = self.type_ids.lookup(sort)?;
+        if !self.types[sort_ty].can_unify() {
+            return err_!(sort.span, "confluent sort `{sort}` must be a symbolic sort");
+        }
+        let analysis_candidates = self
+            .function_possible_ids
+            .lookup(analysis_name, "analysis")?;
+        let Some(analysis_spec) = self
+            .analyses
+            .iter()
+            .find(|a| a.sort == sort_ty && analysis_candidates.contains(&a.analysis_rel))
+            .cloned()
+        else {
+            return err_!(
+                analysis_name.span,
+                "analysis `{analysis_name}` for sort `{sort}` not found"
+            );
+        };
+        let analysis_rel = analysis_spec.analysis_rel;
+        let val_ty = analysis_spec.val_ty;
+
+        let find_ctor = |ctor_name: Str| -> MResult<RelationId> {
+            let candidates = self
+                .function_possible_ids
+                .lookup(ctor_name, "constructor")?;
+            let matching: Vec<RelationId> = candidates
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    let rel = &self.hir_relations[id];
+                    if !matches!(rel.kind, hir::RelationTy::Table) || rel.implicit_rules.len() != 1
+                    {
+                        return false;
+                    }
+                    let im = &rel.implicit_rules[ImplicitRuleId(0)];
+                    if im.out.len() != 1 {
+                        return false;
+                    }
+                    let (&out_col, _) = im.out.iter().next().unwrap();
+                    rel.columns[out_col] == sort_ty
+                })
+                .collect();
+            match matching.as_slice() {
+                [id] => Ok(*id),
+                [] => err_!(
+                    ctor_name.span,
+                    "constructor `{ctor_name}` outputting `{sort}` not found"
+                ),
+                _ => err_!(
+                    ctor_name.span,
+                    "ambiguous constructor `{ctor_name}` outputting `{sort}`"
+                ),
+            }
+        };
+
+        let mut hooks = Vec::with_capacity(on_insert.len());
+        for (ctor_name, fn_name, target_name) in on_insert {
+            let ctor_rel = find_ctor(ctor_name)?;
+            let (target, expected_ret) = match target_name {
+                None => (lir::ConfluentTarget::Id, sort_ty),
+                Some(t_name) => {
+                    let target_rel = find_ctor(t_name)?;
+                    let t_keys = self.hir_relations[target_rel].implicit_rules[ImplicitRuleId(0)]
+                        .key_columns();
+                    if t_keys.len() != 1 {
+                        return err_!(
+                            t_name.span,
+                            "confluent target constructor `{t_name}` must take exactly 1 argument"
+                        );
+                    }
+                    let key_col = *t_keys.iter().next().unwrap();
+                    let arg_ty = self.hir_relations[target_rel].columns[key_col];
+                    (lir::ConfluentTarget::Ctor(target_rel), arg_ty)
+                }
+            };
+
+            let key_cols =
+                self.hir_relations[ctor_rel].implicit_rules[ImplicitRuleId(0)].key_columns();
+            let mut meta_only: Vec<Option<TypeId>> = Vec::new();
+            let mut with_ids: Vec<Option<TypeId>> = Vec::new();
+            let mut has_sort_key = false;
+            for col in key_cols {
+                let col_ty = self.hir_relations[ctor_rel].columns[col];
+                if col_ty == sort_ty {
+                    has_sort_key = true;
+                    meta_only.push(Some(val_ty));
+                    with_ids.push(Some(sort_ty));
+                    with_ids.push(Some(val_ty));
+                } else {
+                    meta_only.push(Some(col_ty));
+                    with_ids.push(Some(col_ty));
+                }
+            }
+            let mut meta_only_out = meta_only.clone();
+            meta_only_out.push(Some(val_ty));
+            let mut with_ids_out = with_ids.clone();
+            with_ids_out.push(Some(val_ty));
+
+            let fn_candidates = self.function_possible_ids.lookup(fn_name, "function")?;
+            let mut matches: Vec<(RelationId, bool, bool)> = Vec::new();
+            for &id in &fn_candidates {
+                let rel = &self.hir_relations[id];
+                let hir::RelationTy::Primitive { return_kind, .. } = rel.kind else {
+                    continue;
+                };
+                if matches!(return_kind, primitive::PrimReturnKind::BoolPred) {
+                    continue;
+                }
+                let lang = &self.lang_relations[&id];
+                if lang.check_compatible(&meta_only, Some(expected_ret)) {
+                    matches.push((id, false, false));
+                } else if lang.check_compatible(&meta_only_out, Some(expected_ret)) {
+                    matches.push((id, false, true));
+                } else if has_sort_key && lang.check_compatible(&with_ids, Some(expected_ret)) {
+                    matches.push((id, true, false));
+                } else if has_sort_key && lang.check_compatible(&with_ids_out, Some(expected_ret)) {
+                    matches.push((id, true, true));
+                }
+            }
+            let (fn_rel, pass_child_ids, pass_out_meta) = match matches.as_slice() {
+                [m] => *m,
+                [] => {
+                    return err_!(
+                        fn_name.span,
+                        "primitive `{fn_name}` does not match signature required by confluent `:on-insert` for `{ctor_name}`"
+                    );
+                }
+                _ => {
+                    return err_!(
+                        fn_name.span,
+                        "ambiguous primitive `{fn_name}` for confluent `:on-insert` of `{ctor_name}`"
+                    );
+                }
+            };
+            hooks.push(lir::ConfluentHook {
+                ctor_rel,
+                fn_rel,
+                target,
+                pass_child_ids,
+                pass_out_meta,
+            });
+        }
+
+        self.confluents.push(lir::ConfluentSpec {
+            sort: sort_ty,
+            analysis_rel,
             hooks,
         });
         Ok(())

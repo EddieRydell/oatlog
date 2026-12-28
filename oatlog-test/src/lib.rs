@@ -1493,5 +1493,234 @@ mod test {
                 assert!(!t.step_tagger(&mut ctx));
             }
         }
+
+        mod phase6_confluent_and_commutative {
+            use oatlog::compile_egraph_strict;
+
+            compile_egraph_strict!(
+                (
+                    (datatype Expr
+                        (Num i64)
+                        (Var i64)
+                        (Add Expr Expr :commutative)
+                        (Mul Expr Expr :commutative)
+                        (Neg Expr)
+                    )
+
+                    (let $zero (Num 0))
+                    (let $one (Num 1))
+
+                    (ruleset simplify :confluent)
+
+                    // Auto-subsuming rewrites in a :confluent ruleset fire automatically inside canonicalize()
+                    (rewrite (Add a $zero) a :ruleset simplify)
+                    (rewrite (Add $zero a) a :ruleset simplify)
+                    (rewrite (Mul a $one) a :ruleset simplify)
+                    (rewrite (Mul $one a) a :ruleset simplify)
+                    (rewrite (Neg (Neg a)) a :ruleset simplify)
+                    (rule ((= t (Add (Num a) (Num b))))
+                          ((union t (Num (+ a b))) (subsume (Add (Num a) (Num b))))
+                          :ruleset simplify)
+                )
+            );
+
+            #[test]
+            fn test_confluent_auto_settle_and_commutative_canonicalization() {
+                let mut t = Theory::new();
+
+                // Commutative canonicalization: Add(x, y) and Add(y, x) occupy a single canonical row!
+                let x = t.make_var(1);
+                let y = t.make_var(2);
+                let s1 = t.make_add(x, y);
+                let s2 = t.make_add(y, x);
+                assert!(t.canonicalize());
+                assert_eq!(t.find(s1), t.find(s2));
+                assert_eq!(t.add_.len(), 1);
+                // Both operand orders resolve via typed API get_add
+                assert_eq!(t.get_add(x, y), Some(t.find(s1)));
+                assert_eq!(t.get_add(y, x), Some(t.find(s1)));
+
+                // Confluent ruleset settles automatically inside canonicalize() — no step_simplify() needed!
+                // Mul(Add(Neg(Neg(x)), Num(0)), Num(1)) -> x, with every intermediate enode subsumed!
+                let z = t.make_num(0);
+                let one = t.make_num(1);
+                let nn = t.make_neg(x);
+                let nnn = t.make_neg(nn);
+                let sum0 = t.make_add(nnn, z);
+                let prod1 = t.make_mul(sum0, one);
+                assert!(t.canonicalize());
+                assert_eq!(t.find(prod1), t.find(x));
+                // Subsumed Add(x, 0) and Mul(x, 1) were removed from live tables:
+                assert_eq!(t.add_.len(), 1); // only Add(x, y) remains!
+                assert_eq!(t.mul_.len(), 0);
+
+                // Constant folding via confluent rule + union chaining:
+                // Union y with Num(4) and x with Num(3) -> Add(x, y) folds to Num(7) automatically!
+                let n3 = t.make_num(3);
+                let n4 = t.make_num(4);
+                t.union(x, n3);
+                t.union(y, n4);
+                assert!(t.canonicalize());
+                let n7 = t.get_num(7).expect("confluent rule folded 3 + 4 -> 7");
+                assert_eq!(t.find(s1), t.find(n7));
+                // Add(3, 4) was subsumed too!
+                assert_eq!(t.add_.len(), 0);
+                // Calling canonicalize() again does nothing (confluent ruleset skips in O(1))
+                assert!(!t.canonicalize());
+            }
+        }
+
+        mod phase7_eager_confluent_hooks {
+            use oatlog::compile_egraph_strict;
+            use oatlog::runtime::Relation;
+
+            #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+            #[cfg_attr(
+                feature = "serde",
+                derive(oatlog::runtime::serde::Serialize, oatlog::runtime::serde::Deserialize)
+            )]
+            #[cfg_attr(feature = "serde", serde(crate = "oatlog::runtime::serde"))]
+            pub struct ValMeta {
+                const_val: Option<i64>,
+            }
+            impl oatlog::runtime::RelationElement for ValMeta {
+                const MIN_ID: Self = Self { const_val: None };
+                const MAX_ID: Self = Self {
+                    const_val: Some(i64::MAX),
+                };
+            }
+
+            compile_egraph_strict!(
+                (
+                    (extern-sort ValMeta "ValMeta")
+                    (datatype Expr
+                        (Num i64)
+                        (Var i64)
+                        (Add Expr Expr :commutative)
+                        (Mul Expr Expr :commutative)
+                    )
+                )
+                {
+                    #[prim_func(name = "merge-val")]
+                    fn merge_val(a: ValMeta, b: ValMeta) -> ValMeta {
+                        ValMeta {
+                            const_val: a.const_val.or(b.const_val),
+                        }
+                    }
+
+                    #[prim_func(name = "meta-num")]
+                    fn meta_num(v: i64) -> ValMeta {
+                        ValMeta { const_val: Some(v) }
+                    }
+
+                    #[prim_func(name = "meta-var")]
+                    fn meta_var(_v: i64) -> ValMeta {
+                        ValMeta { const_val: None }
+                    }
+
+                    #[prim_func(name = "meta-add")]
+                    fn meta_add(a: ValMeta, b: ValMeta) -> ValMeta {
+                        ValMeta {
+                            const_val: a.const_val.zip(b.const_val).map(|(x, y)| x + y),
+                        }
+                    }
+
+                    #[prim_func(name = "meta-mul")]
+                    fn meta_mul(a: ValMeta, b: ValMeta) -> ValMeta {
+                        ValMeta {
+                            const_val: a.const_val.zip(b.const_val).map(|(x, y)| x * y),
+                        }
+                    }
+
+                    #[prim_func(name = "simp-add-id")]
+                    fn simp_add_id(a: Expr, ma: ValMeta, b: Expr, mb: ValMeta) -> Option<Expr> {
+                        if mb.const_val == Some(0) {
+                            return Some(a);
+                        }
+                        if ma.const_val == Some(0) {
+                            return Some(b);
+                        }
+                        None
+                    }
+
+                    #[prim_func(name = "simp-add-const")]
+                    fn simp_add_const(ma: ValMeta, mb: ValMeta) -> Option<i64> {
+                        ma.const_val.zip(mb.const_val).map(|(x, y)| x + y)
+                    }
+
+                    #[prim_func(name = "simp-mul-id")]
+                    fn simp_mul_id(a: Expr, ma: ValMeta, b: Expr, mb: ValMeta) -> Option<Expr> {
+                        if mb.const_val == Some(1) {
+                            return Some(a);
+                        }
+                        if ma.const_val == Some(1) {
+                            return Some(b);
+                        }
+                        None
+                    }
+
+                    #[prim_func(name = "simp-mul-const")]
+                    fn simp_mul_const(ma: ValMeta, mb: ValMeta) -> Option<i64> {
+                        if ma.const_val == Some(0) || mb.const_val == Some(0) {
+                            return Some(0);
+                        }
+                        ma.const_val.zip(mb.const_val).map(|(x, y)| x * y)
+                    }
+                }
+                (
+                    (analysis val-meta (Expr) ValMeta
+                        :merge (merge-val old new)
+                        :on-insert (
+                            (Num meta-num)
+                            (Var meta-var)
+                            (Add meta-add)
+                            (Mul meta-mul)
+                        ))
+
+                    (confluent Expr
+                        :analysis val-meta
+                        :on-insert (
+                            (Add simp-add-id -> id)
+                            (Add simp-add-const -> Num)
+                            (Mul simp-mul-id -> id)
+                            (Mul simp-mul-const -> Num)
+                        ))
+                )
+            );
+
+            #[test]
+            fn test_eager_confluent_hooks_on_insert_and_tighten() {
+                let mut t = Theory::new();
+
+                // Insert Mul(Add(Var(1), Num(0)), Num(1)) — must collapse to Var(1) in ONE canonicalize()
+                // with ZERO live rows in Add/Mul and ZERO secondary indexes!
+                let x = t.make_var(1);
+                let z = t.make_num(0);
+                let one = t.make_num(1);
+                let s = t.make_add(x, z);
+                let p = t.make_mul(s, one);
+                assert!(t.canonicalize());
+                assert_eq!(t.find(p), t.find(x));
+                assert_eq!(t.add_.len(), 0);
+                assert_eq!(t.mul_.len(), 0);
+                // Because all rows in Add/Mul were subsumed before update_finalize, last_modified stays 0!
+                assert_eq!(t.add_.last_modified().0, 0);
+                assert_eq!(t.mul_.last_modified().0, 0);
+
+                // Now build Add(Var(2), Num(3)), then union Var(2) with Num(4) -> analysis tightens -> folds to Num(7)!
+                let y = t.make_var(2);
+                let n3 = t.make_num(3);
+                let sum = t.make_add(y, n3);
+                assert!(t.canonicalize());
+                assert_eq!(t.add_.len(), 1);
+
+                let n4 = t.make_num(4);
+                t.union(y, n4);
+                assert!(t.canonicalize());
+                let n7 = t.get_num(7).expect("confluent hook folded 4 + 3 -> 7");
+                assert_eq!(t.find(sum), t.find(n7));
+                assert_eq!(t.add_.len(), 0);
+            }
+        }
     }
 }

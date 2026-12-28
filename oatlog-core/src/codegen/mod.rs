@@ -180,7 +180,10 @@ fn trigger_condition(
     Some(quote! { false #(|| #checks)* })
 }
 
-fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
+fn codegen_analysis_propagate(
+    theory: &Theory,
+    confluent_analysis_rels: &BTreeSet<crate::ids::RelationId>,
+) -> TokenStream {
     if theory.analyses.is_empty() {
         return quote! {};
     }
@@ -197,6 +200,8 @@ fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
         let sort_type = &theory.types[analysis.sort];
         let sort_ty = ident::type_ty(sort_type);
         let sort_uf = ident::type_uf(sort_type);
+        let record_tightened = confluent_analysis_rels.contains(&analysis.analysis_rel);
+        let tightened_out_var = format_ident!("__confluent_tightened_{}", analysis.analysis_rel.0);
 
         let mut pending_inits = Vec::new();
         let mut pass1_hooks = Vec::new();
@@ -388,8 +393,21 @@ fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
         }
 
         let pass2_block = if pass2_hooks.is_empty() {
-            quote! { self.#analysis_var.tightened_keys.clear(); }
+            if record_tightened {
+                quote! {
+                    for __k in self.#analysis_var.tightened_keys.drain(..) {
+                        #tightened_out_var.push(self.uf.#sort_uf.find(__k));
+                    }
+                }
+            } else {
+                quote! { self.#analysis_var.tightened_keys.clear(); }
+            }
         } else {
+            let record_stmt = if record_tightened {
+                quote! { #tightened_out_var.extend_from_slice(&__tightened); }
+            } else {
+                quote! {}
+            };
             quote! {
                 let __tightened_contains = |keys: &[#sort_ty], target: #sort_ty| -> bool {
                     if keys.len() <= 8 {
@@ -408,6 +426,7 @@ fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
                     }
                     __tightened.sort_unstable();
                     __tightened.dedup();
+                    #record_stmt
                     #(#pass2_hooks)*
                 }
                 self.#analysis_var.tightened_keys.clear();
@@ -437,6 +456,291 @@ fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
     }
 
     blocks
+}
+
+fn codegen_confluent_propagate(theory: &Theory) -> (TokenStream, TokenStream) {
+    if theory.confluents.is_empty() {
+        return (quote! {}, quote! {});
+    }
+
+    let mut snapshot_stmts = TokenStream::new();
+    let mut seen_pending_ctors = BTreeSet::new();
+    let mut seen_tightened_analyses = BTreeSet::new();
+
+    for conf in &theory.confluents {
+        if seen_tightened_analyses.insert(conf.analysis_rel) {
+            let sort_ty = ident::type_ty(&theory.types[conf.sort]);
+            let t_var = format_ident!("__confluent_tightened_{}", conf.analysis_rel.0);
+            snapshot_stmts.extend(quote! {
+                let mut #t_var: Vec<#sort_ty> = Vec::new();
+            });
+        }
+        for hook in &conf.hooks {
+            if seen_pending_ctors.insert(hook.ctor_rel) {
+                let ctor_rel = theory.relations[hook.ctor_rel]
+                    .as_ref()
+                    .expect("confluent hook ctor must exist in LIR");
+                let ctor_var = ident::rel_var(ctor_rel);
+                let p_var = format_ident!("__confluent_pending_{}", hook.ctor_rel.0);
+                snapshot_stmts.extend(quote! {
+                    let mut #p_var = self.#ctor_var.analysis_new.clone();
+                });
+            }
+        }
+    }
+
+    let mut body = TokenStream::new();
+    for conf in &theory.confluents {
+        let analysis_rel = theory.relations[conf.analysis_rel]
+            .as_ref()
+            .expect("confluent analysis relation must exist in LIR");
+        let analysis_var = ident::rel_var(analysis_rel);
+        let sort_type = &theory.types[conf.sort];
+        let sort_ty = ident::type_ty(sort_type);
+        let sort_uf = ident::type_uf(sort_type);
+        let sort_union_rule = ident::type_union_rule(sort_type);
+        let tightened_var = format_ident!("__confluent_tightened_{}", conf.analysis_rel.0);
+
+        // Group hooks by ctor_rel, preserving declaration order.
+        let mut grouped: Vec<(crate::ids::RelationId, Vec<&crate::lir::ConfluentHook>)> =
+            Vec::new();
+        for hook in &conf.hooks {
+            if let Some((_, list)) = grouped.iter_mut().find(|(r, _)| *r == hook.ctor_rel) {
+                list.push(hook);
+            } else {
+                grouped.push((hook.ctor_rel, vec![hook]));
+            }
+        }
+
+        let mut pass1_blocks = TokenStream::new();
+        let mut pass2_blocks = TokenStream::new();
+
+        for (ctor_rel_id, hooks) in grouped {
+            let ctor_rel = theory.relations[ctor_rel_id]
+                .as_ref()
+                .expect("confluent hook ctor must exist in LIR");
+            let ctor_var = ident::rel_var(ctor_rel);
+            let subsume_fn = ident::delta_subsume_row(ctor_rel);
+            let pending_var = format_ident!("__confluent_pending_{}", ctor_rel_id.0);
+
+            let RelationKind::Table { index_to_info, .. } = &ctor_rel.kind else {
+                panic!("confluent hook ctor must be a table");
+            };
+            let (key_columns, out_col) = index_to_info
+                .iter()
+                .find_map(|info| match info {
+                    IndexInfo::Fd {
+                        key_columns,
+                        value_columns,
+                        ..
+                    } if value_columns.len() == 1 => {
+                        Some((key_columns, *value_columns.keys().next().unwrap()))
+                    }
+                    _ => None,
+                })
+                .expect("confluent hook ctor must have a single-output FD");
+
+            let all_cols = ctor_rel
+                .columns
+                .enumerate()
+                .map(ident::column)
+                .collect_vec();
+            let key_idents = key_columns.iter().copied().map(ident::column).collect_vec();
+            let out_ident = ident::column(out_col);
+
+            let canon_cols: Vec<TokenStream> = ctor_rel
+                .columns
+                .iter_enumerate()
+                .filter_map(|(c, ty_id)| {
+                    let ty = &theory.types[ty_id];
+                    (ty.kind == TypeKind::Symbolic).then(|| {
+                        let col_ident = ident::column(c);
+                        let col_uf = ident::type_uf(ty);
+                        quote! { let #col_ident = self.uf.#col_uf.find(#col_ident); }
+                    })
+                })
+                .collect();
+
+            let mut fetch_metas = Vec::new();
+            let mut touch_idents = Vec::new();
+            for &c in key_columns {
+                if ctor_rel.columns[c] == conf.sort {
+                    let col_ident = ident::column(c);
+                    let meta_ident = format_ident!("__cmeta_{}", c.0);
+                    touch_idents.push(col_ident.clone());
+                    fetch_metas.push(quote! {
+                        let Some(#meta_ident) = self.#analysis_var.get_analysis(#col_ident) else {
+                            continue;
+                        };
+                    });
+                }
+            }
+            let any_out_meta = hooks.iter().any(|h| h.pass_out_meta);
+            if any_out_meta {
+                touch_idents.push(out_ident.clone());
+                fetch_metas.push(quote! {
+                    let Some(__cmeta_out) = self.#analysis_var.get_analysis(#out_ident) else {
+                        continue;
+                    };
+                });
+            }
+
+            let mut hook_attempts = TokenStream::new();
+            for hook in hooks {
+                let fn_rel = theory.relations[hook.fn_rel]
+                    .as_ref()
+                    .expect("confluent hook primitive must exist in LIR");
+                let RelationKind::Primitive {
+                    takes_uf,
+                    ctx_kind,
+                    return_kind,
+                    ..
+                } = fn_rel.kind
+                else {
+                    panic!("confluent hook fn_rel must be a primitive");
+                };
+                let fn_ident = format_ident!("{}", fn_rel.name);
+                let uf_arg = takes_uf.then(|| quote!(&mut self.uf));
+
+                let mut inputs = Vec::new();
+                for &c in key_columns {
+                    let col_ident = ident::column(c);
+                    if ctor_rel.columns[c] == conf.sort {
+                        let meta_ident = format_ident!("__cmeta_{}", c.0);
+                        if hook.pass_child_ids {
+                            inputs.push(quote!(#col_ident));
+                        }
+                        inputs.push(quote!(#meta_ident));
+                    } else {
+                        inputs.push(quote!(#col_ident));
+                    }
+                }
+                if hook.pass_out_meta {
+                    inputs.push(quote!(__cmeta_out));
+                }
+
+                let call = query::prim_call_expr(&fn_ident, uf_arg, ctx_kind, &inputs);
+                let apply_action = match hook.target {
+                    crate::lir::ConfluentTarget::Id => quote! {
+                        let __rhs = self.uf.#sort_uf.find(__res);
+                        let __lhs = self.uf.#sort_uf.find(#out_ident);
+                        if __lhs != __rhs {
+                            self.uf.#sort_union_rule(__lhs, __rhs, "confluent");
+                        }
+                        self.delta.#subsume_fn((#(#key_idents,)*));
+                        __confluent_hook_fired = true;
+                        continue;
+                    },
+                    crate::lir::ConfluentTarget::Ctor(target_rel_id) => {
+                        let target_rel = theory.relations[target_rel_id]
+                            .as_ref()
+                            .expect("confluent target ctor must exist in LIR");
+                        let target_var = ident::rel_var(target_rel);
+                        let target_insert = ident::delta_insert_row(target_rel);
+                        let arg_ty = &theory.types[target_rel.columns[ColumnId(0)]];
+                        let canon_arg = match arg_ty.kind {
+                            TypeKind::Symbolic => {
+                                let arg_uf = ident::type_uf(arg_ty);
+                                quote! { self.uf.#arg_uf.find(__res) }
+                            }
+                            TypeKind::Primitive { .. } => quote! { __res },
+                        };
+                        quote! {
+                            let __arg = #canon_arg;
+                            let __rhs = if let Some((__existing,)) = self.#target_var.get_raw((__arg,)) {
+                                self.uf.#sort_uf.find(__existing)
+                            } else {
+                                let __fresh = self.uf.#sort_uf.add_eclass();
+                                self.delta.#target_insert((__arg, __fresh));
+                                __fresh
+                            };
+                            let __lhs = self.uf.#sort_uf.find(#out_ident);
+                            if __lhs != __rhs {
+                                self.uf.#sort_union_rule(__lhs, __rhs, "confluent");
+                            }
+                            self.delta.#subsume_fn((#(#key_idents,)*));
+                            __confluent_hook_fired = true;
+                            continue;
+                        }
+                    }
+                };
+
+                let wrapped = match return_kind {
+                    PrimReturnKind::DirectVal => quote! {
+                        {
+                            let __res = #call;
+                            #apply_action
+                        }
+                    },
+                    PrimReturnKind::OptionVal => quote! {
+                        if let Some(__res) = #call {
+                            #apply_action
+                        }
+                    },
+                    PrimReturnKind::TupleVal => quote! {
+                        {
+                            let (__res,) = #call;
+                            #apply_action
+                        }
+                    },
+                    PrimReturnKind::Iter => quote! {
+                        if let Some((__res,)) = #call.next() {
+                            #apply_action
+                        }
+                    },
+                    PrimReturnKind::BoolPred => {
+                        panic!("predicate primitive cannot be used as confluent hook")
+                    }
+                };
+                hook_attempts.extend(wrapped);
+            }
+
+            pass1_blocks.extend(quote! {
+                for (#(#all_cols,)*) in #pending_var.drain(..) {
+                    #(#canon_cols)*
+                    #(#fetch_metas)*
+                    #hook_attempts
+                }
+            });
+
+            if !touch_idents.is_empty() {
+                pass2_blocks.extend(quote! {
+                    {
+                        let mut __touched = Vec::new();
+                        for (#(#all_cols,)*) in self.#ctor_var.iter_live_rows() {
+                            let __touches = false #(|| __ct_contains(&#tightened_var, #touch_idents))*;
+                            if __touches {
+                                __touched.push((#(#all_cols,)*));
+                            }
+                        }
+                        for (#(#all_cols,)*) in __touched {
+                            #(#canon_cols)*
+                            #(#fetch_metas)*
+                            #hook_attempts
+                        }
+                    }
+                });
+            }
+        }
+
+        body.extend(quote! {
+            #pass1_blocks
+            if !#tightened_var.is_empty() {
+                #tightened_var.sort_unstable();
+                #tightened_var.dedup();
+                let __ct_contains = |keys: &[#sort_ty], target: #sort_ty| -> bool {
+                    if keys.len() <= 8 {
+                        keys.contains(&target)
+                    } else {
+                        keys.binary_search(&target).is_ok()
+                    }
+                };
+                #pass2_blocks
+            }
+        });
+    }
+
+    (snapshot_stmts, body)
 }
 
 pub(crate) fn codegen(theory: &Theory) -> TokenStream {
@@ -997,23 +1301,27 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             .map(|ty| ident::type_global(ty))
             .collect_vec();
 
-        let analysis_propagate = codegen_analysis_propagate(theory);
+        let fd_delta_row: Vec<_> = theory
+            .relations
+            .iter()
+            .filter_map(|rel| {
+                let rel = rel.as_ref()?;
+                let RelationKind::Table { index_to_info, .. } = &rel.kind else {
+                    return None;
+                };
+                let has_fd = index_to_info
+                    .iter()
+                    .any(|info| matches!(info, IndexInfo::Fd { .. }));
+                has_fd.then(|| ident::delta_row(rel))
+            })
+            .collect();
 
-        quote! {
-            #[allow(unused_mut, unused_variables)]
-            #[inline(never)]
-            pub fn canonicalize(&mut self #ctx_param_decl) -> bool {
-                #ctx_local_bind
-                if runtime::STATS_ENABLED {
-                    self.stats.canonicalize_calls += 1;
-                }
-                let has_pending_globals = false #(|| self.#global_type.has_pending())*;
-                if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
-                    return false;
-                }
-                self.latest_timestamp.0 += 1;
-                #(self.#relation_ident.clear_new();)*
-
+        let confluent_analysis_rels: BTreeSet<_> =
+            theory.confluents.iter().map(|c| c.analysis_rel).collect();
+        let analysis_propagate = codegen_analysis_propagate(theory, &confluent_analysis_rels);
+        let (confluent_snapshots, confluent_propagate) = codegen_confluent_propagate(theory);
+        let inner_settle_body = if theory.confluents.is_empty() {
+            quote! {
                 // initial
                 #(self.#relation_ident.update_begin(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
 
@@ -1034,6 +1342,125 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
 
                 // eager e-class analyses
                 #analysis_propagate
+            }
+        } else {
+            quote! {
+                let mut any_deleted = false;
+                for __hook_iter in 0..16usize {
+                    // initial
+                    #(self.#relation_ident.update_begin(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
+
+                    // fixpoint
+                    loop {
+                        let mut progress = false;
+                        #(progress |= self.#relation_ident.update(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
+                        progress |= self.uf.canonicalize_containers();
+                        if !progress {
+                            break;
+                        }
+                    }
+
+                    // FD tables have already consumed their delta rows; clear them before confluent hooks push new ones.
+                    #(self.delta.#fd_delta_row.clear();)*
+
+                    // apply pending subsumes and deletes before analysis/confluent hooks
+                    #(self.#subsumable_rel_ident.apply_subsumes(&mut self.delta.#subsumable_delta_field, &mut self.uf);)*
+                    #(any_deleted |= self.#deletable_rel_ident.apply_deletes(&mut self.delta.#deletable_delta_field, &mut self.uf);)*
+
+                    // snapshot newly inserted/re-canonicalized rows before analysis_propagate drains `analysis_new`
+                    #confluent_snapshots
+
+                    // eager e-class analyses
+                    #analysis_propagate
+
+                    if __hook_iter == 15 {
+                        break;
+                    }
+                    let mut __confluent_hook_fired = false;
+                    #confluent_propagate
+                    if !__confluent_hook_fired {
+                        break;
+                    }
+                }
+            }
+        };
+        let confluent_steps: Vec<TokenStream> = theory
+            .named_rulesets
+            .iter()
+            .filter(|plan| plan.confluent && !plan.rule_tries.is_empty())
+            .map(|plan| {
+                let last_run_field = ident::ruleset_last_run(plan.name);
+                let apply_fn = ident::ruleset_apply(plan.name);
+                let cond = trigger_condition(
+                    &plan.rule_tries,
+                    &plan.rule_variables,
+                    theory,
+                    &global_variables_map,
+                )
+                .unwrap_or_else(|| quote! { true });
+                quote! {
+                    {
+                        let since = self.#last_run_field;
+                        if #cond {
+                            self.#last_run_field = self.latest_timestamp;
+                            self.#apply_fn(since #ctx_arg_pass);
+                            __confluent_fired = true;
+                        }
+                    }
+                }
+            })
+            .collect();
+
+        let confluent_driver = if confluent_steps.is_empty() {
+            quote! {
+                #[allow(unused_mut, unused_variables)]
+                #[inline(never)]
+                pub fn canonicalize(&mut self #ctx_param_decl) -> bool {
+                    self.canonicalize_once(#ctx_arg_sole)
+                }
+            }
+        } else {
+            quote! {
+                #[allow(unused_mut, unused_variables)]
+                #[inline(never)]
+                pub fn canonicalize(&mut self #ctx_param_decl) -> bool {
+                    let mut any_changed = self.canonicalize_once(#ctx_arg_sole);
+                    if !any_changed {
+                        return false;
+                    }
+                    for _ in 0..32 {
+                        let mut __confluent_fired = false;
+                        #(#confluent_steps)*
+                        if !__confluent_fired {
+                            break;
+                        }
+                        if !self.canonicalize_once(#ctx_arg_sole) {
+                            break;
+                        }
+                        any_changed = true;
+                    }
+                    any_changed
+                }
+            }
+        };
+
+        quote! {
+            #confluent_driver
+            #[allow(unused_mut, unused_variables)]
+            #[inline(never)]
+            fn canonicalize_once(&mut self #ctx_param_decl) -> bool {
+                #ctx_local_bind
+                if runtime::STATS_ENABLED {
+                    self.stats.canonicalize_calls += 1;
+                }
+                let has_pending_globals = false #(|| self.#global_type.has_pending())*;
+                if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                    return false;
+                }
+                self.latest_timestamp.0 += 1;
+                #(self.#relation_ident.clear_new();)*
+
+                #inner_settle_body
 
                 // finalize
                 #(self.#relation_ident.update_finalize(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
@@ -2224,6 +2651,7 @@ fn codegen_relation(rel: &RelationData, theory: &Theory) -> TokenStream {
             extract_cost,
             is_analysis_target,
             is_analysis_source,
+            commutative,
         } => table_relation::codegen_table_relation(
             rel,
             theory,
@@ -2233,6 +2661,7 @@ fn codegen_relation(rel: &RelationData, theory: &Theory) -> TokenStream {
             extract_cost.is_some(),
             *is_analysis_target,
             *is_analysis_source,
+            *commutative,
         ),
         RelationKind::Primitive { codegen, .. } => codegen.clone(),
     }

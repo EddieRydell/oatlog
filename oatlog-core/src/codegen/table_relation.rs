@@ -115,6 +115,7 @@ pub(crate) fn codegen_table_relation(
     extractable: bool,
     is_analysis_target: bool,
     is_analysis_source: bool,
+    commutative: bool,
 ) -> TokenStream {
     assert!(matches!(rel.kind, RelationKind::Table { .. }));
 
@@ -280,13 +281,30 @@ pub(crate) fn codegen_table_relation(
 
     let query_functions: TokenStream = index_to_info
         .iter_enumerate()
-        .map(|(idx_id, index)| per_index(rel, theory, idx_id, index, primary, can_subsume))
+        .map(|(idx_id, index)| {
+            per_index(
+                rel,
+                theory,
+                idx_id,
+                index,
+                primary,
+                can_subsume,
+                commutative,
+            )
+        })
         .collect();
 
     let secondary_deferred_methods: TokenStream = secondary_non_fds
         .iter()
         .map(|(_, key_columns, value_columns, info)| {
-            codegen_secondary_deferred_method(rel, theory, key_columns, value_columns, info)
+            codegen_secondary_deferred_method(
+                rel,
+                theory,
+                key_columns,
+                value_columns,
+                info,
+                commutative,
+            )
         })
         .collect();
 
@@ -300,6 +318,7 @@ pub(crate) fn codegen_table_relation(
             can_delete,
             is_analysis_target,
             is_analysis_source,
+            commutative,
             &ctx_ty,
             &secondary_deferred_flags,
             &secondary_deferred_fns,
@@ -599,6 +618,7 @@ fn codegen_secondary_deferred_method(
     key_columns: &BTreeSet<ColumnId>,
     value_columns: &BTreeSet<ColumnId>,
     info: &IndexInfo,
+    commutative: bool,
 ) -> TokenStream {
     let key_ident = key_columns.iter().copied().map(ident::column).collect_vec();
     let value_ident = value_columns
@@ -607,6 +627,38 @@ fn codegen_secondary_deferred_method(
         .map(ident::column)
         .collect_vec();
     let columns = rel.columns.enumerate().map(ident::column).collect_vec();
+
+    let field = ident::index_field(info);
+    let flag = ident::deferred_flag_index(info);
+    let fn_ident = ident::deferred_update_index(info);
+
+    let sym_single_col = commutative
+        && rel.columns.len() == 3
+        && key_columns.len() == 1
+        && (key_columns.contains(&ColumnId(0)) || key_columns.contains(&ColumnId(1)));
+    if sym_single_col {
+        return quote! {
+            #[allow(dead_code)]
+            pub(crate) fn #fn_ident(&mut self) {
+                if self.#flag {
+                    self.#flag = false;
+                    let mut tmp = Vec::with_capacity(self.all.len() * 2);
+                    for &(x0, x1, x2, ts,) in &self.all {
+                        tmp.push((x0, x1, x2, ts,));
+                        if x0 != x1 {
+                            tmp.push((x1, x0, x2, ts,));
+                        }
+                    }
+                    tmp.sort_unstable_by_key(|&(#(#columns,)* _timestamp,)| (#(#key_ident,)*));
+                    self.#field.reconstruct(
+                        &mut tmp,
+                        |(#(#columns,)* _timestamp,)| (#(#key_ident,)*),
+                        |(#(#columns,)* timestamp,)| (#(#value_ident,)* timestamp,),
+                    );
+                }
+            }
+        };
+    }
 
     let all_repr_u32 = rel.columns.iter().all(|&ty| theory.types[ty].is_repr_u32());
 
@@ -633,10 +685,6 @@ fn codegen_secondary_deferred_method(
             self.all.sort_unstable_by_key(|&(#(#columns,)* _timestamp,)| (#(#key_ident,)*));
         }
     };
-
-    let field = ident::index_field(info);
-    let flag = ident::deferred_flag_index(info);
-    let fn_ident = ident::deferred_update_index(info);
 
     quote! {
         #[allow(dead_code)]
@@ -767,6 +815,7 @@ fn codegen_update_and_extras(
     can_delete: bool,
     is_analysis_target: bool,
     is_analysis_source: bool,
+    commutative: bool,
     ctx_ty: &TokenStream,
     secondary_deferred_flags: &[syn::Ident],
     secondary_deferred_fns: &[syn::Ident],
@@ -1088,13 +1137,14 @@ fn codegen_update_and_extras(
                     self.by_ts.clear();
                     self.by_ts.extend(self.all.iter().copied().map(|(x0, x1, ts,)| (ts, (x0, x1))));
                     self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
+                    self.last_modified = self.by_ts.last().map_or(TimeStamp(0), |&(ts, _)| ts);
                 } else {
                     #sort_new_impl
                     self.all.extend(self.new.iter().copied().map(|(x0, x1)| (x0, x1, latest_timestamp,)));
                     self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
-                }
-                if !self.new.is_empty() {
-                    self.last_modified = latest_timestamp;
+                    if !self.new.is_empty() {
+                        self.last_modified = latest_timestamp;
+                    }
                 }
                 insertions.clear();
                 #debug_invariants
@@ -1336,9 +1386,18 @@ fn codegen_update_and_extras(
                 quote! {}
             };
 
+            let canon_comm_keys = if commutative {
+                quote! {
+                    let (x0, x1) = if x0 > x1 { (x1, x0) } else { (x0, x1) };
+                }
+            } else {
+                quote! {}
+            };
+
             let update_begin = quote! {
                 for &(#(mut #columns,)*) in insertions {
                     let (#(#key_ident,)*) = (#(#find_keys,)*);
+                    #canon_comm_keys
                     let __canon_key = (#(#key_ident,)*);
                     match self.#field_ident.entry(__canon_key) {
                         runtime::HashMapEntry::Occupied(mut entry) => {
@@ -1499,13 +1558,14 @@ fn codegen_update_and_extras(
                     self.by_ts.clear();
                     self.by_ts.extend(self.all.iter().copied().map(|(#(#columns,)* ts,)| (ts, (#(#columns,)*))));
                     self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
+                    self.last_modified = self.by_ts.last().map_or(TimeStamp(0), |&(ts, _)| ts);
                 } else {
                     #sort_new_impl
                     self.all.extend(self.new.iter().copied().map(|(#(#columns,)*)| (#(#columns,)* latest_timestamp,)));
                     self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
-                }
-                if !self.new.is_empty() {
-                    self.last_modified = latest_timestamp;
+                    if !self.new.is_empty() {
+                        self.last_modified = latest_timestamp;
+                    }
                 }
                 insertions.clear();
                 #debug_invariants
@@ -1530,8 +1590,10 @@ fn codegen_update_and_extras(
                             uf: &mut Unification,
                         ) {
                             for (#(#key_ident,)*) in subsumes.drain(..).chain(self.pending_subsumes.drain(..)) {
+                                let (#(#key_ident,)*) = (#(#find_keys,)*);
+                                #canon_comm_keys
                                 if let Some((#(#val_ignore,)* _timestamp, subsumed,)) =
-                                    self.#field_ident.get_mut(&(#(#find_keys,)*))
+                                    self.#field_ident.get_mut(&(#(#key_ident,)*))
                                 {
                                     if !*subsumed {
                                         *subsumed = true;
@@ -1559,7 +1621,9 @@ fn codegen_update_and_extras(
                         ) -> bool {
                             let mut removed = false;
                             for (#(#key_ident,)*) in deletes.drain(..) {
-                                if self.#field_ident.remove(&(#(#find_keys,)*)).is_some() {
+                                let (#(#key_ident,)*) = (#(#find_keys,)*);
+                                #canon_comm_keys
+                                if self.#field_ident.remove(&(#(#key_ident,)*)).is_some() {
                                     self.dirty = true;
                                     self.all_needs_rebuild = true;
                                     removed = true;
@@ -1693,12 +1757,13 @@ fn codegen_update_and_extras(
                         self.by_ts.push((ts, (x0,)));
                     }
                     self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
+                    self.last_modified = self.by_ts.last().map_or(TimeStamp(0), |&(ts, _)| ts);
                 } else {
                     self.all.extend(self.new.iter().copied().map(|(x0,)| (x0, latest_timestamp,)));
                     self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
-                }
-                if !self.new.is_empty() {
-                    self.last_modified = latest_timestamp;
+                    if !self.new.is_empty() {
+                        self.last_modified = latest_timestamp;
+                    }
                 }
                 #debug_invariants
                 #(self.#secondary_deferred_flags = true;)*
@@ -1756,6 +1821,7 @@ fn codegen_update_and_extras(
                         self.by_ts.push((ts, (x0,)));
                     }
                     self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
+                    self.last_modified = self.by_ts.last().map_or(TimeStamp(0), |&(ts, _)| ts);
                     #(self.#secondary_deferred_flags = true;)*
                 }
             };
@@ -1873,12 +1939,13 @@ fn codegen_update_and_extras(
                         self.by_ts.push((ts, (#(#columns,)*)));
                     }
                     self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
+                    self.last_modified = self.by_ts.last().map_or(TimeStamp(0), |&(ts, _)| ts);
                 } else {
                     self.all.extend(self.new.iter().copied().map(|(#(#columns,)*)| (#(#columns,)* latest_timestamp,)));
                     self.by_ts.extend(self.new.iter().copied().map(|row| (latest_timestamp, row)));
-                }
-                if !self.new.is_empty() {
-                    self.last_modified = latest_timestamp;
+                    if !self.new.is_empty() {
+                        self.last_modified = latest_timestamp;
+                    }
                 }
                 #debug_invariants
                 #(self.#secondary_deferred_flags = true;)*
@@ -1934,6 +2001,7 @@ fn codegen_update_and_extras(
                         self.by_ts.push((ts, (#(#columns,)*)));
                     }
                     self.by_ts.sort_unstable_by_key(|&(ts, _)| ts.0);
+                    self.last_modified = self.by_ts.last().map_or(TimeStamp(0), |&(ts, _)| ts);
                     #(self.#secondary_deferred_flags = true;)*
                 }
             };
@@ -1985,6 +2053,7 @@ fn per_index(
     index: &IndexInfo,
     primary: PrimaryKind<'_>,
     can_subsume: bool,
+    commutative: bool,
 ) -> TokenStream {
     match index {
         IndexInfo::Fd {
@@ -2076,8 +2145,20 @@ fn per_index(
             let raw_lookup = if is_unary_vec {
                 let k0 = &key[0];
                 quote! { self.fd_vec.get(#k0.0 as usize).copied().flatten() }
+            } else if commutative {
+                quote! {
+                    {
+                        let (x0, x1) = if x0 > x1 { (x1, x0) } else { (x0, x1) };
+                        self.#index_field.get(&(x0, x1)).copied()
+                    }
+                }
             } else {
                 quote! { self.#index_field.get(&(#(#key,)*)).copied() }
+            };
+            let entry_canon_comm = if commutative {
+                quote! { let (x0, x1) = if x0 > x1 { (x1, x0) } else { (x0, x1) }; }
+            } else {
+                quote! {}
             };
 
             let has_panic_merge = value_columns.values().any(|m| matches!(m, MergeTy::Panic));
@@ -2114,6 +2195,7 @@ fn per_index(
                 quote! {
                     #[allow(dead_code)]
                     fn #entry_ident(&self, (#(#key,)*): (#(#key_ty,)*), delta: &mut Delta, uf: &mut Unification) -> (#(#val_ty,)*) {
+                        #entry_canon_comm
                         #entry_lookup
                         #(let #val = #entry_make_value;)*
                         delta.#relation_delta.push((#(#all,)*));

@@ -28,6 +28,7 @@ use std::{
 #[derive(Debug)]
 pub(crate) struct RulesetPlan {
     pub(crate) name: &'static str,
+    pub(crate) confluent: bool,
     pub(crate) rule_variables: TVec<VariableId, VariableData>,
     pub(crate) rule_tries: Vec<RuleTrie>,
 }
@@ -68,12 +69,37 @@ pub(crate) struct AnalysisSpec {
     pub(crate) hooks: Vec<AnalysisHook>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum ConfluentTarget {
+    /// Hook returns `Option<Sort>` and unions the enode's e-class with the returned e-class.
+    Id,
+    /// Hook returns `Option<ArgTy>`, inserts/reuses `ctor(arg)`, and unions the enode's e-class with it.
+    Ctor(RelationId),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ConfluentHook {
+    pub(crate) ctor_rel: RelationId,
+    pub(crate) fn_rel: RelationId,
+    pub(crate) target: ConfluentTarget,
+    pub(crate) pass_child_ids: bool,
+    pub(crate) pass_out_meta: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ConfluentSpec {
+    pub(crate) sort: TypeId,
+    pub(crate) analysis_rel: RelationId,
+    pub(crate) hooks: Vec<ConfluentHook>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Theory {
     pub(crate) name: Option<&'static str>,
     pub(crate) types: TVec<TypeId, TypeData>,
     pub(crate) containers: Vec<ContainerSpec>,
     pub(crate) analyses: Vec<AnalysisSpec>,
+    pub(crate) confluents: Vec<ConfluentSpec>,
     // TODO loke: not all HIR relations become LIR relations, so the `RelationId` keyspace changes
     // between HIR and LIR. We should actually implement this, not do this `Option` hack.
     // TODO erik: is it actually critical that we have a contagious keyspace? We can just use a
@@ -205,6 +231,7 @@ pub(crate) struct RelationData {
     pub(crate) kind: RelationKind,
 }
 impl RelationData {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_table(
         name: &'static str,
         columns: TVec<ColumnId, TypeId>,
@@ -214,6 +241,7 @@ impl RelationData {
         extract_cost: Option<u64>,
         is_analysis_target: bool,
         is_analysis_source: bool,
+        commutative: bool,
     ) -> Self {
         Self {
             name,
@@ -225,6 +253,7 @@ impl RelationData {
                 extract_cost,
                 is_analysis_target,
                 is_analysis_source,
+                commutative,
             },
         }
     }
@@ -287,6 +316,8 @@ pub enum RelationKind {
         is_analysis_target: bool,
         /// True if inserts/merges on this table trigger one or more `(analysis ...)` hooks.
         is_analysis_source: bool,
+        /// True if this binary constructor canonically sorts its two key columns `(0, 1)`.
+        commutative: bool,
     },
     Global {
         id: GlobalId,

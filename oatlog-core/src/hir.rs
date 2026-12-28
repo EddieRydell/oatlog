@@ -29,9 +29,11 @@ pub(crate) struct Theory {
     pub(crate) types: TVec<TypeId, Type>,
     pub(crate) containers: Vec<lir::ContainerSpec>,
     pub(crate) analyses: Vec<lir::AnalysisSpec>,
+    pub(crate) confluents: Vec<lir::ConfluentSpec>,
 
     pub(crate) symbolic_rules: Vec<SymbolicRule>,
     pub(crate) rulesets: Vec<&'static str>,
+    pub(crate) confluent_rulesets: BTreeSet<&'static str>,
     pub(crate) check_rules: Vec<SymbolicRule>,
 
     pub(crate) relations: TVec<RelationId, Relation>,
@@ -278,6 +280,8 @@ pub(crate) struct Relation {
     pub(crate) columns: TVec<ColumnId, TypeId>,
     /// Extraction cost (`None` means `:unextractable`).
     pub(crate) extract_cost: Option<u64>,
+    /// True if this binary constructor canonically sorts its two key columns `(0, 1)`.
+    pub(crate) commutative: bool,
 }
 impl Relation {
     /// Given the variables in two atoms, and the functional dependencies (`implicit_rules`)
@@ -311,6 +315,7 @@ impl Relation {
         columns: TVec<ColumnId, TypeId>,
         implicit_rules: TVec<ImplicitRuleId, ImplicitRule>,
         extract_cost: Option<u64>,
+        commutative: bool,
     ) -> Self {
         Self {
             name,
@@ -319,6 +324,7 @@ impl Relation {
             invariant_permutations: InvariantPermutationSubgroup::new_identity(),
             columns,
             extract_cost,
+            commutative,
         }
     }
     pub(crate) fn primitive(
@@ -347,6 +353,7 @@ impl Relation {
             invariant_permutations: InvariantPermutationSubgroup::new_identity(),
             columns,
             extract_cost: None,
+            commutative: false,
         }
     }
     pub(crate) fn extern_const(name: &'static str, ty: TypeId, expr: &'static str) -> Self {
@@ -358,6 +365,7 @@ impl Relation {
             invariant_permutations: InvariantPermutationSubgroup::new_identity(),
             columns,
             extract_cost: None,
+            commutative: false,
         }
     }
     pub(crate) fn forall(name: &'static str, ty: TypeId) -> Self {
@@ -370,6 +378,7 @@ impl Relation {
             invariant_permutations: InvariantPermutationSubgroup::new_identity(),
             columns,
             extract_cost: None,
+            commutative: false,
         }
     }
     pub(crate) fn global(name: &'static str, id: GlobalId, ty: TypeId) -> Self {
@@ -382,6 +391,7 @@ impl Relation {
             invariant_permutations: InvariantPermutationSubgroup::new_identity(),
             columns,
             extract_cost: None,
+            commutative: false,
         }
     }
     /// Whether it is sound to turn entry on this into an insert.
@@ -1686,6 +1696,17 @@ impl Theory {
                 relations_to_keep[hook.make_rel] = true;
             }
         }
+        for conf in &self.confluents {
+            relations_to_keep[conf.analysis_rel] = true;
+            types_to_keep[conf.sort] = true;
+            for hook in &conf.hooks {
+                relations_to_keep[hook.ctor_rel] = true;
+                relations_to_keep[hook.fn_rel] = true;
+                if let lir::ConfluentTarget::Ctor(target_rel) = hook.target {
+                    relations_to_keep[target_rel] = true;
+                }
+            }
+        }
         let mut fixpoint = false;
         while !fixpoint {
             fixpoint = true;
@@ -1811,6 +1832,29 @@ impl Theory {
                     .collect(),
             })
             .collect();
+        self.confluents = mem::take(&mut self.confluents)
+            .into_iter()
+            .map(|c| lir::ConfluentSpec {
+                sort: remap_types[c.sort].unwrap(),
+                analysis_rel: remap_relations[c.analysis_rel].unwrap(),
+                hooks: c
+                    .hooks
+                    .into_iter()
+                    .map(|h| lir::ConfluentHook {
+                        ctor_rel: remap_relations[h.ctor_rel].unwrap(),
+                        fn_rel: remap_relations[h.fn_rel].unwrap(),
+                        target: match h.target {
+                            lir::ConfluentTarget::Id => lir::ConfluentTarget::Id,
+                            lir::ConfluentTarget::Ctor(r) => {
+                                lir::ConfluentTarget::Ctor(remap_relations[r].unwrap())
+                            }
+                        },
+                        pass_child_ids: h.pass_child_ids,
+                        pass_out_meta: h.pass_out_meta,
+                    })
+                    .collect(),
+            })
+            .collect();
         self.relations = TVec::from_iter_ordered(self.relations.into_iter_enumerate().filter_map(
             |(relation_id, mut relation)| {
                 remap_relations[relation_id].map(|new_relation_id| {
@@ -1884,8 +1928,10 @@ mod debug_print {
                     types,
                     containers: _,
                     analyses: _,
+                    confluents: _,
                     symbolic_rules,
                     rulesets,
+                    confluent_rulesets: _,
                     check_rules: _,
                     relations,
                     global_types,
@@ -2006,6 +2052,7 @@ mod debug_print {
                     implicit_rules,
                     invariant_permutations,
                     extract_cost: _,
+                    commutative: _,
                 },
             ) = self;
 

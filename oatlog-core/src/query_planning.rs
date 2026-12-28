@@ -42,9 +42,11 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                 .filter(|r| r.meta.ruleset == Some(name))
                 .cloned()
                 .collect();
+            let confluent = theory.confluent_rulesets.contains(name);
             if rules.is_empty() {
                 lir::RulesetPlan {
                     name,
+                    confluent,
                     rule_variables: TVec::new(),
                     rule_tries: Vec::new(),
                 }
@@ -54,6 +56,7 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                     tir::lowering(&trie, &mut variables, &theory.relations, &mut table_uses);
                 lir::RulesetPlan {
                     name,
+                    confluent,
                     rule_variables,
                     rule_tries,
                 }
@@ -93,6 +96,13 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
     for analysis in &theory.analyses {
         table_is_analysis_target[analysis.analysis_rel] = true;
         for hook in &analysis.hooks {
+            table_is_analysis_source[hook.ctor_rel] = true;
+        }
+    }
+    for conf in &theory.confluents {
+        table_is_analysis_target[conf.analysis_rel] = true;
+        for hook in &conf.hooks {
+            table_can_subsume[hook.ctor_rel] = true;
             table_is_analysis_source[hook.ctor_rel] = true;
         }
     }
@@ -190,6 +200,7 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                     relation.extract_cost,
                     table_is_analysis_target[relation_id],
                     table_is_analysis_source[relation_id],
+                    relation.commutative,
                 );
                 lir_relations.push_expected(relation_id, Some(lir_relation));
 
@@ -259,6 +270,7 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
         types,
         containers: theory.containers.clone(),
         analyses: theory.analyses.clone(),
+        confluents: theory.confluents.clone(),
         relations: lir_relations,
         global_variable_types: theory.global_types.clone(),
         named_globals: theory.named_globals.clone(),
