@@ -254,6 +254,24 @@ pub(crate) fn codegen_table_relation(
         }
     };
 
+    let primary_clone = match primary {
+        PrimaryKind::UnarySymbolicFd { .. } => quote! {
+            fd_vec: self.fd_vec.clone(),
+            live_keys: self.live_keys.clone(),
+        },
+        PrimaryKind::HashMapFd { primary_index, .. } => {
+            let field = ident::index_field(&index_to_info[primary_index]);
+            quote! { #field: self.#field.clone(), }
+        }
+        PrimaryKind::UnarySymbolicRel { .. } => quote! {
+            present: self.present.clone(),
+            live_keys: self.live_keys.clone(),
+        },
+        PrimaryKind::HashMapRel { .. } => quote! {
+            primary_set: self.primary_set.clone(),
+        },
+    };
+
     let primary_clear = match primary {
         PrimaryKind::UnarySymbolicFd { .. } => quote! {
             self.fd_vec.clear();
@@ -333,52 +351,62 @@ pub(crate) fn codegen_table_relation(
         extractable,
     );
 
-    let clear_pending_subsumes = if can_subsume {
-        quote! { self.pending_subsumes.clear(); }
+    let (clear_pending_subsumes, clone_pending_subsumes) = if can_subsume {
+        (
+            quote! { self.pending_subsumes.clear(); },
+            quote! { pending_subsumes: self.pending_subsumes.clone(), },
+        )
     } else {
-        quote! {}
+        (quote! {}, quote! {})
     };
-    let clear_pending_deletes = if can_delete
+    let (clear_pending_deletes, clone_pending_deletes) = if can_delete
         && matches!(
             primary,
             PrimaryKind::UnarySymbolicRel { .. } | PrimaryKind::HashMapRel { .. }
         ) {
-        quote! { self.pending_deletes.clear(); }
+        (
+            quote! { self.pending_deletes.clear(); },
+            quote! { pending_deletes: self.pending_deletes.clone(), },
+        )
     } else {
-        quote! {}
+        (quote! {}, quote! {})
     };
 
     let serde_attr = crate::codegen::serde_derive();
     let serde_skip = crate::codegen::serde_skip();
 
-    let (analysis_target_field, clear_analysis_target) = if is_analysis_target {
-        let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
-        (
-            quote! {
-                #serde_skip
-                pub(crate) tightened_keys: Vec<#k_ty>,
-            },
-            quote! { self.tightened_keys.clear(); },
-        )
-    } else {
-        (quote! {}, quote! {})
-    };
+    let (analysis_target_field, clear_analysis_target, clone_analysis_target) =
+        if is_analysis_target {
+            let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+            (
+                quote! {
+                    #serde_skip
+                    pub(crate) tightened_keys: Vec<#k_ty>,
+                },
+                quote! { self.tightened_keys.clear(); },
+                quote! { tightened_keys: self.tightened_keys.clone(), },
+            )
+        } else {
+            (quote! {}, quote! {}, quote! {})
+        };
 
-    let (analysis_source_field, clear_analysis_source) = if is_analysis_source {
-        (
-            quote! {
-                #serde_skip
-                pub(crate) analysis_new: Vec<<Self as Relation>::Row>,
-            },
-            quote! { self.analysis_new.clear(); },
-        )
-    } else {
-        (quote! {}, quote! {})
-    };
+    let (analysis_source_field, clear_analysis_source, clone_analysis_source) =
+        if is_analysis_source {
+            (
+                quote! {
+                    #serde_skip
+                    pub(crate) analysis_new: Vec<<Self as Relation>::Row>,
+                },
+                quote! { self.analysis_new.clear(); },
+                quote! { analysis_new: self.analysis_new.clone(), },
+            )
+        } else {
+            (quote! {}, quote! {}, quote! {})
+        };
 
-    quote! {
+    let primary_def = quote! {
         #[allow(unreachable_pub, unnameable_types)]
-        #[derive(Clone, Debug, Default)]
+        #[derive(Debug, Default)]
         #serde_attr
         pub struct #rel_ty {
             new: Vec<<Self as Relation>::Row>,
@@ -395,6 +423,38 @@ pub(crate) fn codegen_table_relation(
             dirty: bool,
             all_needs_rebuild: bool,
         }
+        #[allow(unreachable_pub)]
+        impl #rel_ty {
+            #subsume_method
+            #delete_method
+            #relation_extras
+            #for_each_enode_method
+            #query_functions
+        }
+    };
+
+    let heavy_impls = quote! {
+        impl Clone for #rel_ty {
+            #[inline(never)]
+            fn clone(&self) -> Self {
+                Self {
+                    new: self.new.clone(),
+                    all: self.all.clone(),
+                    by_ts: self.by_ts.clone(),
+                    last_modified: self.last_modified,
+                    #primary_clone
+                    #(#secondary_field_idents: self.#secondary_field_idents.clone(),)*
+                    #(#secondary_deferred_flags: self.#secondary_deferred_flags,)*
+                    #clone_pending_subsumes
+                    #clone_pending_deletes
+                    #clone_analysis_target
+                    #clone_analysis_source
+                    #(#uf_num_uprooted_at_latest_retain: self.#uf_num_uprooted_at_latest_retain,)*
+                    dirty: self.dirty,
+                    all_needs_rebuild: self.all_needs_rebuild,
+                }
+            }
+        }
         impl Relation for #rel_ty {
             type Row = (#(#col_ty,)*);
             type Unification = Unification;
@@ -407,6 +467,7 @@ pub(crate) fn codegen_table_relation(
             fn new() -> Self {
                 Self::default()
             }
+            #[inline(never)]
             fn clear(&mut self) {
                 self.new.clear();
                 self.all.clear();
@@ -469,13 +530,13 @@ pub(crate) fn codegen_table_relation(
         }
         #[allow(unreachable_pub)]
         impl #rel_ty {
-            #subsume_method
-            #delete_method
-            #relation_extras
-            #for_each_enode_method
             #secondary_deferred_methods
-            #query_functions
         }
+    };
+
+    quote! {
+        #primary_def
+        #heavy_impls
     }
 }
 
@@ -686,18 +747,25 @@ fn codegen_secondary_deferred_method(
         }
     };
 
+    let slow_fn_ident = format_ident!("{fn_ident}_rebuild");
     quote! {
         #[allow(dead_code)]
+        #[inline]
         pub(crate) fn #fn_ident(&mut self) {
             if self.#flag {
-                self.#flag = false;
-                #sort_impl
-                self.#field.reconstruct(
-                    &mut self.all,
-                    |(#(#columns,)* _timestamp,)| (#(#key_ident,)*),
-                    |(#(#columns,)* timestamp,)| (#(#value_ident,)* timestamp,),
-                );
+                self.#slow_fn_ident();
             }
+        }
+        #[allow(dead_code)]
+        #[inline(never)]
+        fn #slow_fn_ident(&mut self) {
+            self.#flag = false;
+            #sort_impl
+            self.#field.reconstruct(
+                &mut self.all,
+                |(#(#columns,)* _timestamp,)| (#(#key_ident,)*),
+                |(#(#columns,)* timestamp,)| (#(#value_ident,)* timestamp,),
+            );
         }
     }
 }
@@ -848,7 +916,7 @@ fn codegen_update_and_extras(
         .collect();
 
     let sort_new_impl = if rel.can_radix_sort_new(&theory.types) {
-        quote! { RadixSortable::wrap(&mut self.new).voracious_sort(); }
+        quote! { runtime::sort_rows(&mut self.new); }
     } else {
         quote! { self.new.sort_unstable(); }
     };
@@ -1157,6 +1225,7 @@ fn codegen_update_and_extras(
                     quote! { pending_subsumes: Vec<(#k_ty,)>, },
                     quote! {
                         #[allow(unused_variables)]
+                        #[inline(never)]
                         fn apply_subsumes(
                             &mut self,
                             subsumes: &mut Vec<(#k_ty,)>,
@@ -1184,6 +1253,7 @@ fn codegen_update_and_extras(
                     quote! {},
                     quote! {
                         #[allow(unused_variables)]
+                        #[inline(never)]
                         fn apply_deletes(
                             &mut self,
                             deletes: &mut Vec<(#k_ty,)>,
@@ -1225,7 +1295,7 @@ fn codegen_update_and_extras(
                             .map(|(v, ..)| v)
                     }
                     #[allow(dead_code, unused_variables, clippy::panic, clippy::unwrap_used)]
-                    #[inline]
+                    #[inline(never)]
                     pub(crate) fn set_analysis(
                         &mut self,
                         k: #k_ty,
@@ -1584,6 +1654,7 @@ fn codegen_update_and_extras(
                     quote! { pending_subsumes: Vec<(#(#key_ty,)*)>, },
                     quote! {
                         #[allow(unused_variables)]
+                        #[inline(never)]
                         fn apply_subsumes(
                             &mut self,
                             subsumes: &mut Vec<(#(#key_ty,)*)>,
@@ -1614,6 +1685,7 @@ fn codegen_update_and_extras(
                     quote! {},
                     quote! {
                         #[allow(unused_variables)]
+                        #[inline(never)]
                         fn apply_deletes(
                             &mut self,
                             deletes: &mut Vec<(#(#key_ty,)*)>,
@@ -1774,6 +1846,7 @@ fn codegen_update_and_extras(
                     quote! { pending_deletes: Vec<(#k_ty,)>, },
                     quote! {
                         #[allow(unused_variables)]
+                        #[inline(never)]
                         fn apply_deletes(
                             &mut self,
                             deletes: &mut Vec<(#k_ty,)>,
@@ -1962,6 +2035,7 @@ fn codegen_update_and_extras(
                     quote! { pending_deletes: Vec<(#(#col_ty,)*)>, },
                     quote! {
                         #[allow(unused_variables)]
+                        #[inline(never)]
                         fn apply_deletes(
                             &mut self,
                             deletes: &mut Vec<(#(#col_ty,)*)>,
@@ -2020,17 +2094,21 @@ fn codegen_update_and_extras(
 
     let update_trait_methods = quote! {
         #[allow(unreachable_code, unused_variables, clippy::panic, clippy::unwrap_used)]
+        #[inline(never)]
         fn update_begin(&mut self, insertions: &[Self::Row], uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) {
             #update_begin_impl
         }
         #[allow(unused_variables, clippy::unwrap_used)]
+        #[inline(never)]
         fn update(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) -> bool {
             #update_impl
         }
         #[allow(unused_variables, clippy::unwrap_used)]
+        #[inline(never)]
         fn update_finalize(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) {
             #update_finalize_impl
         }
+        #[inline(never)]
         fn deferred_update(&mut self) {
             #(self.#secondary_deferred_fns();)*
         }

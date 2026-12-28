@@ -110,6 +110,7 @@ pub(crate) struct Theory {
     pub(crate) named_globals: Vec<(&'static str, GlobalId)>,
     pub(crate) named_schedules: Vec<(&'static str, Schedule)>,
     pub(crate) context_ty: Option<&'static str>,
+    pub(crate) emit_budget: bool,
     pub(crate) rule_tries: Vec<RuleTrie>,
     pub(crate) named_rulesets: Vec<RulesetPlan>,
     pub(crate) check_plans: Vec<CheckPlan>,
@@ -434,14 +435,14 @@ pub(crate) enum Inclusion {
 // TODO: make semantics of RuleTrie match TIR (make premise part of the edge rather than the node),
 // specifically to allow rules without premises to enable top-level actions more easily.
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct RuleTrie {
     pub(crate) premise: Premise,
     pub(crate) meta: Option<&'static str>,
     pub(crate) actions: Vec<Action>,
     pub(crate) then: Vec<RuleTrie>,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Premise {
     Relation {
         relation: RelationId,
@@ -459,7 +460,7 @@ pub(crate) enum Premise {
     /// for (x, y) in .. { if x == y { .. } }
     IfEq(VariableId, VariableId),
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum PremiseKind {
     /// Iterate all new tuples in a relation (requires all unbound variables).
     IterNew,
@@ -480,7 +481,7 @@ pub(crate) enum PremiseKind {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Action {
     /// Insert tuple with bound variables
     Insert {
@@ -543,6 +544,7 @@ impl Theory {
                     named_globals: _,
                     named_schedules: _,
                     context_ty: _,
+                    emit_budget: _,
                     rule_tries,
                     named_rulesets,
                     check_plans: _,

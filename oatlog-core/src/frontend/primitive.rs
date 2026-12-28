@@ -109,7 +109,16 @@ pub(crate) fn parse_prim_funcs(
                 panic!()
             };
 
-            let attr = take(&mut item_fn.attrs).into_iter().next().unwrap();
+            let all_attrs = take(&mut item_fn.attrs);
+            let mut prim_attr = None;
+            for attr in all_attrs {
+                if attr.path().is_ident("prim_func") && prim_attr.is_none() {
+                    prim_attr = Some(attr);
+                } else {
+                    item_fn.attrs.push(attr);
+                }
+            }
+            let attr = prim_attr.expect("missing #[prim_func(...)] attribute");
             let attr = <PrimAttrMeta as FromMeta>::from_meta(&attr.meta).unwrap();
 
             let span = QSpan::new(item_fn.span(), item_fn.to_token_stream().to_string());

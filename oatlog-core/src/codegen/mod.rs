@@ -57,6 +57,129 @@ pub(crate) fn serde_map_attr() -> TokenStream {
     }
 }
 
+const MAX_BRANCH_TRIE_SIZE: usize = 48;
+const NUM_CGU_SHARDS: usize = 16;
+
+fn replace_self_ident(ts: TokenStream, replacement: &syn::Ident) -> TokenStream {
+    use proc_macro2::{Group, TokenTree};
+    ts.into_iter()
+        .map(|tt| match tt {
+            TokenTree::Ident(id) if id == "self" => {
+                let mut rep = replacement.clone();
+                rep.set_span(id.span());
+                TokenTree::Ident(rep)
+            }
+            TokenTree::Group(g) => {
+                let mut new_g =
+                    Group::new(g.delimiter(), replace_self_ident(g.stream(), replacement));
+                new_g.set_span(g.span());
+                TokenTree::Group(new_g)
+            }
+            other => other,
+        })
+        .collect()
+}
+
+fn trie_size(trie: &crate::lir::RuleTrie) -> usize {
+    1 + trie.actions.len() + trie.then.iter().map(trie_size).sum::<usize>()
+}
+
+fn split_large_tries(tries: &[crate::lir::RuleTrie], max_size: usize) -> Vec<crate::lir::RuleTrie> {
+    let mut out = Vec::new();
+    for trie in tries {
+        split_trie_rec(trie, max_size, &mut out);
+    }
+    out
+}
+
+fn split_trie_rec(
+    trie: &crate::lir::RuleTrie,
+    max_size: usize,
+    out: &mut Vec<crate::lir::RuleTrie>,
+) {
+    // Never duplicate a `Forall` node because `take_new()` drains on first pass.
+    if matches!(trie.premise, crate::lir::Premise::Forall { .. })
+        || !trie.actions.is_empty()
+        || trie.then.is_empty()
+        || trie_size(trie) <= max_size
+    {
+        out.push(trie.clone());
+        return;
+    }
+
+    if trie.then.len() == 1 {
+        let mut child_parts = Vec::new();
+        split_trie_rec(
+            &trie.then[0],
+            max_size.saturating_sub(1).max(1),
+            &mut child_parts,
+        );
+        for part in child_parts {
+            out.push(crate::lir::RuleTrie {
+                premise: trie.premise.clone(),
+                meta: trie.meta,
+                actions: Vec::new(),
+                then: vec![part],
+            });
+        }
+        return;
+    }
+
+    let mut chunk: Vec<crate::lir::RuleTrie> = Vec::new();
+    let mut chunk_size = 1usize;
+    let flush = |chunk: &mut Vec<crate::lir::RuleTrie>, out: &mut Vec<crate::lir::RuleTrie>| {
+        if chunk.is_empty() {
+            return;
+        }
+        if chunk.len() == 1 && trie_size(&chunk[0]) > max_size {
+            let mut sub_parts = Vec::new();
+            split_trie_rec(&chunk[0], max_size.saturating_sub(1).max(1), &mut sub_parts);
+            for part in sub_parts {
+                out.push(crate::lir::RuleTrie {
+                    premise: trie.premise.clone(),
+                    meta: trie.meta,
+                    actions: Vec::new(),
+                    then: vec![part],
+                });
+            }
+            chunk.clear();
+        } else {
+            out.push(crate::lir::RuleTrie {
+                premise: trie.premise.clone(),
+                meta: trie.meta,
+                actions: Vec::new(),
+                then: std::mem::take(chunk),
+            });
+        }
+    };
+
+    for child in &trie.then {
+        let cs = trie_size(child);
+        if cs > max_size {
+            flush(&mut chunk, out);
+            chunk_size = 1;
+            let mut sub_parts = Vec::new();
+            split_trie_rec(child, max_size.saturating_sub(1).max(1), &mut sub_parts);
+            for part in sub_parts {
+                out.push(crate::lir::RuleTrie {
+                    premise: trie.premise.clone(),
+                    meta: trie.meta,
+                    actions: Vec::new(),
+                    then: vec![part],
+                });
+            }
+            continue;
+        }
+        if !chunk.is_empty() && chunk_size + cs > max_size {
+            flush(&mut chunk, out);
+            chunk_size = 1;
+        }
+        chunk.push(child.clone());
+        chunk_size += cs;
+    }
+    flush(&mut chunk, out);
+}
+
 fn collect_non_fd_indexes(
     tries: &[crate::lir::RuleTrie],
     relations: &crate::typed_vec::TVec<crate::ids::RelationId, Option<RelationData>>,
@@ -793,6 +916,21 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         .filter_map(|rel| Some(codegen_relation(rel.as_ref()?, theory)))
         .collect_vec();
 
+    let theory_ty = ident::theory_ty(theory);
+    let default_split_tries = split_large_tries(&theory.rule_tries, MAX_BRANCH_TRIE_SIZE);
+    let named_split_tries: Vec<Vec<crate::lir::RuleTrie>> = theory
+        .named_rulesets
+        .iter()
+        .map(|plan| split_large_tries(&plan.rule_tries, MAX_BRANCH_TRIE_SIZE))
+        .collect();
+    let total_branch_helpers =
+        default_split_tries.len() + named_split_tries.iter().map(Vec::len).sum::<usize>();
+    let shard_cgus = total_branch_helpers >= NUM_CGU_SHARDS;
+    let self_ident = format_ident!("__oatlog_self");
+    let mut cgu_shard_fns: Vec<Vec<TokenStream>> = vec![Vec::new(); NUM_CGU_SHARDS];
+    let mut next_shard: usize = 0;
+    let mut inline_theory_methods: Vec<TokenStream> = Vec::new();
+
     let default_ruleset_early_skip = trigger_condition(
         &theory.rule_tries,
         &theory.rule_variables,
@@ -811,8 +949,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         },
     );
 
-    let (rule_helper_methods, rule_helper_calls): (Vec<TokenStream>, Vec<TokenStream>) = theory
-        .rule_tries
+    let rule_helper_calls: Vec<TokenStream> = default_split_tries
         .iter()
         .enumerate()
         .map(|(idx, trie)| {
@@ -831,7 +968,30 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             let helper = format_ident!("apply_rules_branch_{idx}");
             let branch_deferred =
                 deferred_index_calls(std::slice::from_ref(trie), &theory.relations);
-            let call = match trigger_condition(
+            let invoke = if shard_cgus {
+                let shard = next_shard % NUM_CGU_SHARDS;
+                next_shard += 1;
+                let shard_mod = ident::cgu_shard(theory, shard);
+                let free_body = replace_self_ident(body, &self_ident);
+                cgu_shard_fns[shard].push(quote! {
+                    #[allow(unused_variables, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
+                    #[inline(never)]
+                    pub(super) fn #helper(#self_ident: &mut #theory_ty, since: TimeStamp #ctx_param_decl) {
+                        #free_body
+                    }
+                });
+                quote! { #shard_mod::#helper(self, since #ctx_arg_pass); }
+            } else {
+                inline_theory_methods.push(quote! {
+                    #[allow(unused_variables, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
+                    #[inline(never)]
+                    fn #helper(&mut self, since: TimeStamp #ctx_param_decl) {
+                        #body
+                    }
+                });
+                quote! { self.#helper(since #ctx_arg_pass); }
+            };
+            match trigger_condition(
                 std::slice::from_ref(trie),
                 &theory.rule_variables,
                 theory,
@@ -840,45 +1000,91 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 Some(cond) => quote! {
                     if #cond {
                         #(#branch_deferred)*
-                        self.#helper(since #ctx_arg_pass);
+                        #invoke
                     }
                 },
                 None => quote! {
                     #(#branch_deferred)*
-                    self.#helper(since #ctx_arg_pass);
+                    #invoke
                 },
-            };
-            (
-                quote! {
-                    #[allow(unused_variables, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
-                    #[inline(never)]
-                    fn #helper(&mut self, since: TimeStamp #ctx_param_decl) {
-                        #body
-                    }
-                },
-                call,
-            )
-        })
-        .unzip();
-
-    let rule_contents_budgeted: TokenStream = theory
-        .rule_tries
-        .iter()
-        .map(|trie| {
-            query::CodegenRuleTrieCtx {
-                types: &theory.types,
-                relations: &theory.relations,
-                variables: &theory.rule_variables,
-
-                variables_bound: &mut theory.rule_variables.new_same_size(),
-                variable_bindings: Vec::new(),
-                global_variable_types: &theory.global_variable_types,
-                global_idx: &global_variables_map,
-                budgeted: true,
             }
-            .codegen(trie)
         })
         .collect();
+
+    let rule_budgeted_calls: Vec<TokenStream> = if theory.emit_budget {
+        default_split_tries
+            .iter()
+            .enumerate()
+            .map(|(idx, trie)| {
+                let body = query::CodegenRuleTrieCtx {
+                    types: &theory.types,
+                    relations: &theory.relations,
+                    variables: &theory.rule_variables,
+
+                    variables_bound: &mut theory.rule_variables.new_same_size(),
+                    variable_bindings: Vec::new(),
+                    global_variable_types: &theory.global_variable_types,
+                    global_idx: &global_variables_map,
+                    budgeted: true,
+                }
+                .codegen(trie);
+                let helper = format_ident!("apply_rules_budgeted_branch_{idx}");
+                if shard_cgus {
+                    let shard = next_shard % NUM_CGU_SHARDS;
+                    next_shard += 1;
+                    let shard_mod = ident::cgu_shard(theory, shard);
+                    let free_body = replace_self_ident(body, &self_ident);
+                    cgu_shard_fns[shard].push(quote! {
+                        #[allow(unused_variables, unused_labels, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
+                        #[inline(never)]
+                        pub(super) fn #helper(
+                            #self_ident: &mut #theory_ty,
+                            since: TimeStamp,
+                            __budget: &mut MatchBudget,
+                            mut __stats: Option<&mut TheoryStats>
+                            #ctx_param_decl
+                        ) -> bool {
+                            'oatlog_apply: {
+                                #free_body
+                                return true;
+                            }
+                            false
+                        }
+                    });
+                    quote! {
+                        if !#shard_mod::#helper(self, since, __budget, __stats.as_deref_mut() #ctx_arg_pass) {
+                            return;
+                        }
+                    }
+                } else {
+                    inline_theory_methods.push(quote! {
+                        #[allow(unused_variables, unused_labels, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
+                        #[inline(never)]
+                        fn #helper(
+                            &mut self,
+                            since: TimeStamp,
+                            __budget: &mut MatchBudget,
+                            mut __stats: Option<&mut TheoryStats>
+                            #ctx_param_decl
+                        ) -> bool {
+                            'oatlog_apply: {
+                                #body
+                                return true;
+                            }
+                            false
+                        }
+                    });
+                    quote! {
+                        if !self.#helper(since, __budget, __stats.as_deref_mut() #ctx_arg_pass) {
+                            return;
+                        }
+                    }
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let (named_ruleset_fields, named_ruleset_methods, named_ruleset_last_run_fields): (
         Vec<TokenStream>,
@@ -887,14 +1093,12 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     ) = theory
         .named_rulesets
         .iter()
-        .map(|plan| {
+        .zip(&named_split_tries)
+        .map(|(plan, split_tries)| {
             let last_run_field = ident::ruleset_last_run(plan.name);
             let step_fn = ident::ruleset_step(plan.name);
             let sync_fn = ident::ruleset_sync(plan.name);
-            let step_stats_fn = ident::ruleset_step_stats(plan.name);
-            let run_budget_fn = ident::ruleset_run_budget(plan.name);
             let apply_fn = ident::ruleset_apply(plan.name);
-            let apply_budgeted_fn = ident::ruleset_apply_budgeted(plan.name);
             let ruleset_name = plan.name;
             let ruleset_early_skip = trigger_condition(
                 &plan.rule_tries,
@@ -913,8 +1117,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     }
                 },
             );
-            let (branch_methods, branch_calls): (Vec<TokenStream>, Vec<TokenStream>) = plan
-                .rule_tries
+            let branch_calls: Vec<TokenStream> = split_tries
                 .iter()
                 .enumerate()
                 .map(|(idx, trie)| {
@@ -933,7 +1136,30 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     let helper = format_ident!("{apply_fn}_branch_{idx}");
                     let branch_deferred =
                         deferred_index_calls(std::slice::from_ref(trie), &theory.relations);
-                    let call = match trigger_condition(
+                    let invoke = if shard_cgus {
+                        let shard = next_shard % NUM_CGU_SHARDS;
+                        next_shard += 1;
+                        let shard_mod = ident::cgu_shard(theory, shard);
+                        let free_body = replace_self_ident(body, &self_ident);
+                        cgu_shard_fns[shard].push(quote! {
+                            #[allow(unused_variables, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
+                            #[inline(never)]
+                            pub(super) fn #helper(#self_ident: &mut #theory_ty, since: TimeStamp #ctx_param_decl) {
+                                #free_body
+                            }
+                        });
+                        quote! { #shard_mod::#helper(self, since #ctx_arg_pass); }
+                    } else {
+                        inline_theory_methods.push(quote! {
+                            #[allow(unused_variables, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
+                            #[inline(never)]
+                            fn #helper(&mut self, since: TimeStamp #ctx_param_decl) {
+                                #body
+                            }
+                        });
+                        quote! { self.#helper(since #ctx_arg_pass); }
+                    };
+                    match trigger_condition(
                         std::slice::from_ref(trie),
                         &plan.rule_variables,
                         theory,
@@ -942,46 +1168,163 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         Some(cond) => quote! {
                             if #cond {
                                 #(#branch_deferred)*
-                                self.#helper(since #ctx_arg_pass);
+                                #invoke
                             }
                         },
                         None => quote! {
                             #(#branch_deferred)*
-                            self.#helper(since #ctx_arg_pass);
+                            #invoke
                         },
-                    };
-                    (
-                        quote! {
-                            #[allow(unused_variables, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
-                            #[inline(never)]
-                            fn #helper(&mut self, since: TimeStamp #ctx_param_decl) {
-                                #body
-                            }
-                        },
-                        call,
-                    )
-                })
-                .unzip();
-            let contents_budgeted: TokenStream = plan
-                .rule_tries
-                .iter()
-                .map(|trie| {
-                    query::CodegenRuleTrieCtx {
-                        types: &theory.types,
-                        relations: &theory.relations,
-                        variables: &plan.rule_variables,
-
-                        variables_bound: &mut plan.rule_variables.new_same_size(),
-                        variable_bindings: Vec::new(),
-                        global_variable_types: &theory.global_variable_types,
-                        global_idx: &global_variables_map,
-                        budgeted: true,
                     }
-                    .codegen(trie)
                 })
                 .collect();
+            let budgeted_methods_block = if theory.emit_budget {
+                let step_stats_fn = ident::ruleset_step_stats(plan.name);
+                let run_budget_fn = ident::ruleset_run_budget(plan.name);
+                let apply_budgeted_fn = ident::ruleset_apply_budgeted(plan.name);
+                let b_calls: Vec<TokenStream> = split_tries
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, trie)| {
+                        let body = query::CodegenRuleTrieCtx {
+                            types: &theory.types,
+                            relations: &theory.relations,
+                            variables: &plan.rule_variables,
 
-            let deferred_calls = deferred_index_calls(&plan.rule_tries, &theory.relations);
+                            variables_bound: &mut plan.rule_variables.new_same_size(),
+                            variable_bindings: Vec::new(),
+                            global_variable_types: &theory.global_variable_types,
+                            global_idx: &global_variables_map,
+                            budgeted: true,
+                        }
+                        .codegen(trie);
+                        let helper = format_ident!("{apply_budgeted_fn}_branch_{idx}");
+                        if shard_cgus {
+                            let shard = next_shard % NUM_CGU_SHARDS;
+                            next_shard += 1;
+                            let shard_mod = ident::cgu_shard(theory, shard);
+                            let free_body = replace_self_ident(body, &self_ident);
+                            cgu_shard_fns[shard].push(quote! {
+                                #[allow(unused_variables, unused_labels, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
+                                #[inline(never)]
+                                pub(super) fn #helper(
+                                    #self_ident: &mut #theory_ty,
+                                    since: TimeStamp,
+                                    __budget: &mut MatchBudget,
+                                    mut __stats: Option<&mut TheoryStats>
+                                    #ctx_param_decl
+                                ) -> bool {
+                                    'oatlog_apply: {
+                                        #free_body
+                                        return true;
+                                    }
+                                    false
+                                }
+                            });
+                            quote! {
+                                if !#shard_mod::#helper(self, since, __budget, __stats.as_deref_mut() #ctx_arg_pass) {
+                                    return;
+                                }
+                            }
+                        } else {
+                            inline_theory_methods.push(quote! {
+                                #[allow(unused_variables, unused_labels, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
+                                #[inline(never)]
+                                fn #helper(
+                                    &mut self,
+                                    since: TimeStamp,
+                                    __budget: &mut MatchBudget,
+                                    mut __stats: Option<&mut TheoryStats>
+                                    #ctx_param_decl
+                                ) -> bool {
+                                    'oatlog_apply: {
+                                        #body
+                                        return true;
+                                    }
+                                    false
+                                }
+                            });
+                            quote! {
+                                if !self.#helper(since, __budget, __stats.as_deref_mut() #ctx_arg_pass) {
+                                    return;
+                                }
+                            }
+                        }
+                    })
+                    .collect();
+                let deferred_calls = deferred_index_calls(&plan.rule_tries, &theory.relations);
+                quote! {
+                    #[allow(unreachable_pub)]
+                    #[inline(never)]
+                    pub fn #step_stats_fn(&mut self, stats: &mut TheoryStats #ctx_param_decl) -> bool {
+                        let since = self.#last_run_field;
+                        self.#last_run_field = self.latest_timestamp;
+                        #(#deferred_calls)*
+                        let mut budget = MatchBudget::unlimited();
+                        let t0 = std::time::Instant::now();
+                        self.#apply_budgeted_fn(since, &mut budget, Some(stats) #ctx_arg_pass);
+                        stats.apply_time += t0.elapsed();
+                        let t1 = std::time::Instant::now();
+                        let changed = self.canonicalize(#ctx_arg_sole);
+                        stats.canonicalize_time += t1.elapsed();
+                        stats.steps += 1;
+                        changed
+                    }
+                    #[allow(unreachable_pub)]
+                    #[inline(never)]
+                    pub fn #run_budget_fn(&mut self, budget: &RunBudget #ctx_param_decl) -> RunReport {
+                        let start = std::time::Instant::now();
+                        let mut match_budget = MatchBudget::from_budget(budget, start);
+                        let mut stats = TheoryStats::new();
+                        loop {
+                            if let Some(max_steps) = budget.max_steps {
+                                if stats.steps >= max_steps {
+                                    return RunReport { stop_reason: StopReason::StepLimit, stats };
+                                }
+                            }
+                            if let Some(max_nodes) = budget.max_nodes {
+                                if self.get_total_relation_entry_count() >= max_nodes {
+                                    return RunReport { stop_reason: StopReason::NodeLimit, stats };
+                                }
+                            }
+                            if let Some(timeout) = budget.timeout {
+                                if start.elapsed() >= timeout {
+                                    return RunReport { stop_reason: StopReason::Timeout, stats };
+                                }
+                            }
+                            let since = self.#last_run_field;
+                            self.#last_run_field = self.latest_timestamp;
+                            #(#deferred_calls)*
+                            let t0 = std::time::Instant::now();
+                            self.#apply_budgeted_fn(since, &mut match_budget, Some(&mut stats) #ctx_arg_pass);
+                            stats.apply_time += t0.elapsed();
+                            let t1 = std::time::Instant::now();
+                            let changed = self.canonicalize(#ctx_arg_sole);
+                            stats.canonicalize_time += t1.elapsed();
+                            stats.steps += 1;
+                            if let Some(reason) = match_budget.stopped {
+                                return RunReport { stop_reason: reason, stats };
+                            }
+                            if !changed {
+                                return RunReport { stop_reason: StopReason::Saturated, stats };
+                            }
+                        }
+                    }
+                    #[allow(unreachable_pub, unused_variables, unused_mut, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
+                    #[inline(never)]
+                    pub fn #apply_budgeted_fn(
+                        &mut self,
+                        since: TimeStamp,
+                        __budget: &mut MatchBudget,
+                        mut __stats: Option<&mut TheoryStats>
+                        #ctx_param_decl
+                    ) {
+                        #(#b_calls)*
+                    }
+                }
+            } else {
+                quote! {}
+            };
 
             let field = quote! { #last_run_field: TimeStamp, };
             let methods = quote! {
@@ -1000,79 +1343,12 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     self.#apply_fn(since #ctx_arg_pass);
                     self.canonicalize(#ctx_arg_sole)
                 }
-                #[allow(unreachable_pub)]
-                pub fn #step_stats_fn(&mut self, stats: &mut TheoryStats #ctx_param_decl) -> bool {
-                    let since = self.#last_run_field;
-                    self.#last_run_field = self.latest_timestamp;
-                    #(#deferred_calls)*
-                    let mut budget = MatchBudget::unlimited();
-                    let t0 = std::time::Instant::now();
-                    self.#apply_budgeted_fn(since, &mut budget, Some(stats) #ctx_arg_pass);
-                    stats.apply_time += t0.elapsed();
-                    let t1 = std::time::Instant::now();
-                    let changed = self.canonicalize(#ctx_arg_sole);
-                    stats.canonicalize_time += t1.elapsed();
-                    stats.steps += 1;
-                    changed
-                }
-                #[allow(unreachable_pub)]
-                pub fn #run_budget_fn(&mut self, budget: &RunBudget #ctx_param_decl) -> RunReport {
-                    let start = std::time::Instant::now();
-                    let mut match_budget = MatchBudget::from_budget(budget, start);
-                    let mut stats = TheoryStats::new();
-                    loop {
-                        if let Some(max_steps) = budget.max_steps {
-                            if stats.steps >= max_steps {
-                                return RunReport { stop_reason: StopReason::StepLimit, stats };
-                            }
-                        }
-                        if let Some(max_nodes) = budget.max_nodes {
-                            if self.get_total_relation_entry_count() >= max_nodes {
-                                return RunReport { stop_reason: StopReason::NodeLimit, stats };
-                            }
-                        }
-                        if let Some(timeout) = budget.timeout {
-                            if start.elapsed() >= timeout {
-                                return RunReport { stop_reason: StopReason::Timeout, stats };
-                            }
-                        }
-                        let since = self.#last_run_field;
-                        self.#last_run_field = self.latest_timestamp;
-                        #(#deferred_calls)*
-                        let t0 = std::time::Instant::now();
-                        self.#apply_budgeted_fn(since, &mut match_budget, Some(&mut stats) #ctx_arg_pass);
-                        stats.apply_time += t0.elapsed();
-                        let t1 = std::time::Instant::now();
-                        let changed = self.canonicalize(#ctx_arg_sole);
-                        stats.canonicalize_time += t1.elapsed();
-                        stats.steps += 1;
-                        if let Some(reason) = match_budget.stopped {
-                            return RunReport { stop_reason: reason, stats };
-                        }
-                        if !changed {
-                            return RunReport { stop_reason: StopReason::Saturated, stats };
-                        }
-                    }
-                }
                 #[allow(unreachable_pub, unused_variables, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
                 pub fn #apply_fn(&mut self, since: TimeStamp #ctx_param_decl) {
                     #(#branch_calls)*
                 }
-                #(#branch_methods)*
-                #[allow(unreachable_pub, unused_variables, unused_labels, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
-                #[inline(never)]
-                pub fn #apply_budgeted_fn(
-                    &mut self,
-                    since: TimeStamp,
-                    __budget: &mut MatchBudget,
-                    mut __stats: Option<&mut TheoryStats>
-                    #ctx_param_decl
-                ) {
-                    'oatlog_apply: {
-                        #contents_budgeted
-                    }
-                }
+                #budgeted_methods_block
             };
             (field, methods, last_run_field)
         })
@@ -1321,6 +1597,37 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         let analysis_propagate = codegen_analysis_propagate(theory, &confluent_analysis_rels);
         let (confluent_snapshots, confluent_propagate) = codegen_confluent_propagate(theory);
         let inner_settle_body = if theory.confluents.is_empty() {
+            let call_analyses = if theory.analyses.is_empty() {
+                quote! {}
+            } else if shard_cgus {
+                let shard = next_shard % NUM_CGU_SHARDS;
+                let shard_mod = ident::cgu_shard(theory, shard);
+                let free_body = replace_self_ident(
+                    quote! {
+                        #ctx_local_bind
+                        #analysis_propagate
+                    },
+                    &self_ident,
+                );
+                cgu_shard_fns[shard].push(quote! {
+                    #[allow(unused_mut, unused_variables)]
+                    #[inline(never)]
+                    pub(super) fn settle_analyses(#self_ident: &mut #theory_ty #ctx_param_decl) {
+                        #free_body
+                    }
+                });
+                quote! { #shard_mod::settle_analyses(self #ctx_arg_pass); }
+            } else {
+                inline_theory_methods.push(quote! {
+                    #[allow(unused_mut, unused_variables)]
+                    #[inline(never)]
+                    fn settle_analyses(&mut self #ctx_param_decl) {
+                        #ctx_local_bind
+                        #analysis_propagate
+                    }
+                });
+                quote! { self.settle_analyses(#ctx_arg_sole); }
+            };
             quote! {
                 // initial
                 #(self.#relation_ident.update_begin(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
@@ -1341,9 +1648,60 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 #(any_deleted |= self.#deletable_rel_ident.apply_deletes(&mut self.delta.#deletable_delta_field, &mut self.uf);)*
 
                 // eager e-class analyses
-                #analysis_propagate
+                #call_analyses
             }
         } else {
+            let call_settle = if shard_cgus {
+                let shard = next_shard % NUM_CGU_SHARDS;
+                let shard_mod = ident::cgu_shard(theory, shard);
+                let free_body = replace_self_ident(
+                    quote! {
+                        #ctx_local_bind
+                        // snapshot newly inserted/re-canonicalized rows before analysis_propagate drains `analysis_new`
+                        #confluent_snapshots
+
+                        // eager e-class analyses
+                        #analysis_propagate
+
+                        if !run_confluent {
+                            return false;
+                        }
+                        let mut __confluent_hook_fired = false;
+                        #confluent_propagate
+                        __confluent_hook_fired
+                    },
+                    &self_ident,
+                );
+                cgu_shard_fns[shard].push(quote! {
+                    #[allow(unused_mut, unused_variables)]
+                    #[inline(never)]
+                    pub(super) fn settle_analyses_and_confluents(#self_ident: &mut #theory_ty, run_confluent: bool #ctx_param_decl) -> bool {
+                        #free_body
+                    }
+                });
+                quote! { #shard_mod::settle_analyses_and_confluents(self, __hook_iter < 15 #ctx_arg_pass) }
+            } else {
+                inline_theory_methods.push(quote! {
+                    #[allow(unused_mut, unused_variables)]
+                    #[inline(never)]
+                    fn settle_analyses_and_confluents(&mut self, run_confluent: bool #ctx_param_decl) -> bool {
+                        #ctx_local_bind
+                        // snapshot newly inserted/re-canonicalized rows before analysis_propagate drains `analysis_new`
+                        #confluent_snapshots
+
+                        // eager e-class analyses
+                        #analysis_propagate
+
+                        if !run_confluent {
+                            return false;
+                        }
+                        let mut __confluent_hook_fired = false;
+                        #confluent_propagate
+                        __confluent_hook_fired
+                    }
+                });
+                quote! { self.settle_analyses_and_confluents(__hook_iter < 15 #ctx_arg_pass) }
+            };
             quote! {
                 let mut any_deleted = false;
                 for __hook_iter in 0..16usize {
@@ -1367,17 +1725,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     #(self.#subsumable_rel_ident.apply_subsumes(&mut self.delta.#subsumable_delta_field, &mut self.uf);)*
                     #(any_deleted |= self.#deletable_rel_ident.apply_deletes(&mut self.delta.#deletable_delta_field, &mut self.uf);)*
 
-                    // snapshot newly inserted/re-canonicalized rows before analysis_propagate drains `analysis_new`
-                    #confluent_snapshots
-
-                    // eager e-class analyses
-                    #analysis_propagate
-
-                    if __hook_iter == 15 {
-                        break;
-                    }
-                    let mut __confluent_hook_fired = false;
-                    #confluent_propagate
+                    let __confluent_hook_fired = #call_settle;
                     if !__confluent_hook_fired {
                         break;
                     }
@@ -1485,6 +1833,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 self.delta.clear();
             }
             #[allow(unreachable_pub)]
+            #[inline(never)]
             pub fn reset(&mut self #ctx_param_decl) {
                 self.latest_timestamp = TimeStamp(0);
                 self.last_run = TimeStamp(0);
@@ -1592,6 +1941,108 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     let serde_skip_attr = serde_skip();
     let eclass_serde_attr = vec![serde_attr.clone(); uf_ty.len()];
 
+    let default_budget_methods = if theory.emit_budget {
+        quote! {
+            #[inline(never)]
+            pub fn step_with_stats(&mut self, stats: &mut TheoryStats #ctx_param_decl) -> bool {
+                let since = self.last_run;
+                self.last_run = self.latest_timestamp;
+                self.deferred_update();
+                let mut budget = MatchBudget::unlimited();
+                let t0 = std::time::Instant::now();
+                self.apply_rules_budgeted(since, &mut budget, Some(stats) #ctx_arg_pass);
+                stats.apply_time += t0.elapsed();
+                let t1 = std::time::Instant::now();
+                let changed = self.canonicalize(#ctx_arg_sole);
+                stats.canonicalize_time += t1.elapsed();
+                stats.steps += 1;
+                changed
+            }
+            #[inline(never)]
+            pub fn run_with_budget(&mut self, budget: &RunBudget #ctx_param_decl) -> RunReport {
+                let start = std::time::Instant::now();
+                let mut match_budget = MatchBudget::from_budget(budget, start);
+                let mut stats = TheoryStats::new();
+                loop {
+                    if let Some(max_steps) = budget.max_steps {
+                        if stats.steps >= max_steps {
+                            return RunReport { stop_reason: StopReason::StepLimit, stats };
+                        }
+                    }
+                    if let Some(max_nodes) = budget.max_nodes {
+                        if self.get_total_relation_entry_count() >= max_nodes {
+                            return RunReport { stop_reason: StopReason::NodeLimit, stats };
+                        }
+                    }
+                    if let Some(timeout) = budget.timeout {
+                        if start.elapsed() >= timeout {
+                            return RunReport { stop_reason: StopReason::Timeout, stats };
+                        }
+                    }
+                    let since = self.last_run;
+                    self.last_run = self.latest_timestamp;
+                    self.deferred_update();
+                    let t0 = std::time::Instant::now();
+                    self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats) #ctx_arg_pass);
+                    stats.apply_time += t0.elapsed();
+                    let t1 = std::time::Instant::now();
+                    let changed = self.canonicalize(#ctx_arg_sole);
+                    stats.canonicalize_time += t1.elapsed();
+                    stats.steps += 1;
+                    if let Some(reason) = match_budget.stopped {
+                        return RunReport { stop_reason: reason, stats };
+                    }
+                    if !changed {
+                        return RunReport { stop_reason: StopReason::Saturated, stats };
+                    }
+                }
+            }
+            #[allow(unused_variables, unused_mut, irrefutable_let_patterns)]
+            #[inline(never)]
+            pub fn apply_rules_budgeted(
+                &mut self,
+                since: TimeStamp,
+                __budget: &mut MatchBudget,
+                mut __stats: Option<&mut TheoryStats>
+                #ctx_param_decl
+            ) {
+                #(#rule_budgeted_calls)*
+            }
+        }
+    } else {
+        quote! {}
+    };
+
+    let cgu_shard_mods: Vec<TokenStream> = if shard_cgus {
+        cgu_shard_fns
+            .into_iter()
+            .enumerate()
+            .filter(|(_, fns)| !fns.is_empty())
+            .map(|(idx, fns)| {
+                let mod_ident = ident::cgu_shard(theory, idx);
+                quote! {
+                    #[allow(
+                        unreachable_pub,
+                        unused_imports,
+                        unused_variables,
+                        unused_mut,
+                        unused_labels,
+                        irrefutable_let_patterns,
+                        clippy::unwrap_used,
+                        clippy::panic,
+                        clippy::expect_used
+                    )]
+                    mod #mod_ident {
+                        use super::*;
+                        #(#fns)*
+                    }
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     quote! {
         use oatlog::runtime::{self, *};
 
@@ -1688,6 +2139,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         #[allow(unreachable_pub, clippy::unwrap_used, clippy::panic, clippy::expect_used)]
         impl #theory_ty {
             #[allow(clippy::let_and_return, unused_mut, unused_variables)]
+            #[inline(never)]
             fn init(&mut self #ctx_param_decl) {
                 let theory = self;
                 #(#theory_initial)*
@@ -1727,12 +2179,14 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             pub fn try_resolve_str(&self, id: IString) -> Option<&str> {
                 self.strings.try_lookup(id)
             }
+            #[inline(never)]
             pub fn push(&mut self) {
                 let mut stack = std::mem::take(&mut self.snapshots);
                 let snap = self.clone();
                 stack.push(snap);
                 self.snapshots = stack;
             }
+            #[inline(never)]
             pub fn pop(&mut self) -> bool {
                 let mut stack = std::mem::take(&mut self.snapshots);
                 if let Some(prev) = stack.pop() {
@@ -1745,11 +2199,13 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 }
             }
             #[must_use]
+            #[inline(never)]
             pub fn snapshot(&self) -> Self {
                 let mut snap = self.clone();
                 snap.snapshots.clear();
                 snap
             }
+            #[inline(never)]
             pub fn restore(&mut self, mut snapshot: Self) {
                 snapshot.snapshots = std::mem::take(&mut self.snapshots);
                 *self = snapshot;
@@ -1764,77 +2220,13 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 self.apply_rules(since #ctx_arg_pass);
                 self.canonicalize(#ctx_arg_sole)
             }
-            pub fn step_with_stats(&mut self, stats: &mut TheoryStats #ctx_param_decl) -> bool {
-                let since = self.last_run;
-                self.last_run = self.latest_timestamp;
-                self.deferred_update();
-                let mut budget = MatchBudget::unlimited();
-                let t0 = std::time::Instant::now();
-                self.apply_rules_budgeted(since, &mut budget, Some(stats) #ctx_arg_pass);
-                stats.apply_time += t0.elapsed();
-                let t1 = std::time::Instant::now();
-                let changed = self.canonicalize(#ctx_arg_sole);
-                stats.canonicalize_time += t1.elapsed();
-                stats.steps += 1;
-                changed
-            }
-            pub fn run_with_budget(&mut self, budget: &RunBudget #ctx_param_decl) -> RunReport {
-                let start = std::time::Instant::now();
-                let mut match_budget = MatchBudget::from_budget(budget, start);
-                let mut stats = TheoryStats::new();
-                loop {
-                    if let Some(max_steps) = budget.max_steps {
-                        if stats.steps >= max_steps {
-                            return RunReport { stop_reason: StopReason::StepLimit, stats };
-                        }
-                    }
-                    if let Some(max_nodes) = budget.max_nodes {
-                        if self.get_total_relation_entry_count() >= max_nodes {
-                            return RunReport { stop_reason: StopReason::NodeLimit, stats };
-                        }
-                    }
-                    if let Some(timeout) = budget.timeout {
-                        if start.elapsed() >= timeout {
-                            return RunReport { stop_reason: StopReason::Timeout, stats };
-                        }
-                    }
-                    let since = self.last_run;
-                    self.last_run = self.latest_timestamp;
-                    self.deferred_update();
-                    let t0 = std::time::Instant::now();
-                    self.apply_rules_budgeted(since, &mut match_budget, Some(&mut stats) #ctx_arg_pass);
-                    stats.apply_time += t0.elapsed();
-                    let t1 = std::time::Instant::now();
-                    let changed = self.canonicalize(#ctx_arg_sole);
-                    stats.canonicalize_time += t1.elapsed();
-                    stats.steps += 1;
-                    if let Some(reason) = match_budget.stopped {
-                        return RunReport { stop_reason: reason, stats };
-                    }
-                    if !changed {
-                        return RunReport { stop_reason: StopReason::Saturated, stats };
-                    }
-                }
-            }
             #[allow(unused_variables, irrefutable_let_patterns)]
             #[inline(never)]
             pub fn apply_rules(&mut self, since: TimeStamp #ctx_param_decl) {
                 #(#rule_helper_calls)*
             }
-            #(#rule_helper_methods)*
-            #[allow(unused_variables, unused_labels, irrefutable_let_patterns)]
-            #[inline(never)]
-            pub fn apply_rules_budgeted(
-                &mut self,
-                since: TimeStamp,
-                __budget: &mut MatchBudget,
-                mut __stats: Option<&mut TheoryStats>
-                #ctx_param_decl
-            ) {
-                'oatlog_apply: {
-                    #rule_contents_budgeted
-                }
-            }
+            #(#inline_theory_methods)*
+            #default_budget_methods
             #(#named_ruleset_methods)*
             #(#named_schedule_methods)*
             #(#check_methods)*
@@ -1870,6 +2262,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             }
             #[allow(clippy::let_and_return)]
             #[allow(unused_variables)]
+            #[inline(never)]
             pub fn serialize(&self, out: &mut Vec<(Enode, Eclass)>) {
                 #(self.#stored_relations.serialize(out);)*
             }
@@ -1973,6 +2366,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         impl std::ops::DerefMut for #theory_ty {
             fn deref_mut(&mut self) -> &mut Self::Target { &mut self.delta }
         }
+        #(#cgu_shard_mods)*
     }
 }
 
@@ -2754,6 +3148,13 @@ mod ident {
     /// `add`, `mul`
     pub(crate) fn rel_get(rel: &RelationData) -> Ident {
         format_ident!("{}", rel.name.to_snake_case())
+    }
+    pub(crate) fn cgu_shard(theory: &Theory, idx: usize) -> Ident {
+        if let Some(name) = theory.name {
+            format_ident!("__oatlog_{}_cgu_{idx}", name.to_snake_case())
+        } else {
+            format_ident!("__oatlog_cgu_{idx}")
+        }
     }
     /// `SemilatticeTheory`
     pub(crate) fn theory_ty(theory: &Theory) -> Ident {

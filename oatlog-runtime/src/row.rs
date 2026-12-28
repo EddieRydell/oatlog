@@ -82,6 +82,95 @@ pub trait SimdRow: IndexRow {
     fn count_less_than(block: &Self::RowBlock, key: Self) -> usize;
 }
 
+const RADIX_SORT_THRESHOLD: usize = 512;
+
+#[derive(Copy, Clone)]
+pub struct KeyIdx<K> {
+    key: K,
+    idx: u32,
+}
+
+macro_rules! impl_key_idx {
+    ($k:ty, $sort_fn:ident) => {
+        impl PartialEq for KeyIdx<$k> {
+            #[inline(always)]
+            fn eq(&self, other: &Self) -> bool {
+                self.key == other.key
+            }
+        }
+        impl PartialOrd for KeyIdx<$k> {
+            #[inline(always)]
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                self.key.partial_cmp(&other.key)
+            }
+        }
+        impl crate::Radixable<$k> for KeyIdx<$k> {
+            type Key = $k;
+            #[inline(always)]
+            fn key(&self) -> $k {
+                self.key
+            }
+        }
+        #[inline(never)]
+        fn $sort_fn(pairs: &mut [KeyIdx<$k>]) {
+            use voracious_radix_sort::RadixSort as _;
+            pairs.voracious_sort();
+        }
+        impl RadixSortKey for $k {
+            #[inline]
+            fn sort_key_indices(pairs: &mut [KeyIdx<Self>]) {
+                $sort_fn(pairs);
+            }
+        }
+    };
+}
+
+pub trait RadixSortKey: Copy + Ord {
+    fn sort_key_indices(pairs: &mut [KeyIdx<Self>]);
+}
+
+impl_key_idx!(u32, radix_sort_pairs_u32);
+impl_key_idx!(u64, radix_sort_pairs_u64);
+impl_key_idx!(u128, radix_sort_pairs_u128);
+
+/// Sort `slice` by an unsigned radix key without monomorphizing `voracious_radix_sort`
+/// per row type in downstream crates.
+#[inline]
+pub fn sort_by_radix_key<T: Copy, K: RadixSortKey>(slice: &mut [T], key: impl Fn(T) -> K) {
+    if slice.len() < RADIX_SORT_THRESHOLD {
+        slice.sort_unstable_by_key(|&x| key(x));
+        return;
+    }
+    let mut pairs: Vec<KeyIdx<K>> = slice
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| KeyIdx {
+            key: key(x),
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "e-graph tables OOM before exceeding u32::MAX rows"
+            )]
+            idx: i as u32,
+        })
+        .collect();
+    K::sort_key_indices(&mut pairs);
+    let copy = slice.to_vec();
+    for (dst, pair) in slice.iter_mut().zip(&pairs) {
+        *dst = copy[pair.idx as usize];
+    }
+}
+
+pub trait RadixRowKey: Copy {
+    type Key: RadixSortKey;
+    fn radix_key(self) -> Self::Key;
+}
+
+/// Sort a slice of `ReprU32` row tuples using the pre-compiled radix sort helpers.
+#[inline]
+pub fn sort_rows<T: RadixRowKey>(slice: &mut [T]) {
+    sort_by_radix_key(slice, T::radix_key);
+}
+
 #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct RadixSortable<T>(T);
@@ -138,21 +227,12 @@ macro_rules! mk_rowsort {
             }
         }
         impl $rowty<()> {
-            #[allow(unused, unsafe_code)]
+            #[allow(unused)]
             pub fn sort<'a, $( $tyvar, )*>(slice: &'a mut [($( $tyvar, )*)])
             where
                 $( $tyvar: ReprU32 + RelationElement, )*
             {
-                // SAFETY: `$rowty<T>` is `#[repr(transparent)]` around `T`.
-                let slice = unsafe {
-                    let ptr: *mut ($( $tyvar, )*) = slice.as_mut_ptr();
-                    let len = slice.len();
-                    let ptr: *mut $rowty<($( $tyvar, )*)> = ptr.cast();
-                    std::slice::from_raw_parts_mut(ptr, len)
-                };
-                use voracious_radix_sort::RadixSort as _;
-
-                slice.voracious_sort();
+                $crate::row::sort_by_radix_key(slice, |$arg_radix_key| $expr_radix_key);
             }
         }
     };
@@ -201,6 +281,14 @@ macro_rules! radix_sortable_raw_row {
             #[inline(always)]
             fn key(&self) -> Self::Key {
                 let $inner = self.0;
+                $radix_impl
+            }
+        }
+        impl<$($ty_var : ReprU32),*> RadixRowKey for ($($ty_var,)*) {
+            type Key = $radix_key;
+            #[inline(always)]
+            fn radix_key(self) -> Self::Key {
+                let $inner = self;
                 $radix_impl
             }
         }

@@ -276,6 +276,7 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
         named_globals: theory.named_globals.clone(),
         named_schedules: theory.named_schedules.clone(),
         context_ty: theory.context_ty,
+        emit_budget: theory.emit_budget,
         rule_variables: lir_variables,
         rule_tries: tries,
         named_rulesets,

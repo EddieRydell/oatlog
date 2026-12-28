@@ -381,6 +381,8 @@ pub(crate) struct Parser {
     named_schedules: Vec<(&'static str, lir::Schedule)>,
     /// Optional user context type (`extern-context`).
     context_ty: Option<&'static str>,
+    /// Whether to emit budgeted/stats rule-application methods (`(no-budget)` disables them).
+    emit_budget: bool,
     /// Instructions to execute upon theory creation.
     initial: Vec<lir::Initial>,
 
@@ -399,6 +401,7 @@ impl Parser {
             extern_consts: BTreeMap::new(),
             named_schedules: Vec::new(),
             context_ty: None,
+            emit_budget: true,
             function_possible_ids: BTreeMap::new(),
             global_variable_names: BTreeMap::new(),
             global_variables: TVec::new(),
@@ -481,6 +484,7 @@ impl Parser {
                 .collect(),
             named_schedules: self.named_schedules.clone(),
             context_ty: self.context_ty,
+            emit_budget: self.emit_budget,
             initial: self.initial.clone(),
             interner: self.interner.clone(),
         }
@@ -555,6 +559,9 @@ impl Parser {
                     return err!("extern-context already defined");
                 }
                 self.context_ty = Some(*type_path);
+            }
+            egglog_ast::Statement::NoBudget => {
+                self.emit_budget = false;
             }
             egglog_ast::Statement::Datatype { name, variants } => {
                 let output = self.add_sort(name, None, None, true)?;

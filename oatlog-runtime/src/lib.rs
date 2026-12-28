@@ -16,13 +16,14 @@ pub use crate::{
     global_vars::GlobalVars,
     index::dedup_suffix,
     row::{
-        IndexRow, RadixSortable, SimdRow,
+        IndexRow, RadixRowKey, RadixSortable, SimdRow,
         mk_rowsort::{
             RowSort0001, RowSort001, RowSort01, RowSort1, RowSort0010, RowSort010, RowSort10,
             RowSort0011, RowSort011, RowSort11, RowSort0100, RowSort100, RowSort0101, RowSort101,
             RowSort0110, RowSort110, RowSort0111, RowSort111, RowSort1000, RowSort1001,
             RowSort1010, RowSort1011, RowSort1100, RowSort1101, RowSort1110, RowSort1111,
         },
+        sort_rows,
     },
     uf::UnionFind,
 };

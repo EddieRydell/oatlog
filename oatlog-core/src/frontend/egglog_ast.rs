@@ -164,6 +164,12 @@ mod ast {
         /// (extern-context "SearchInterner")
         /// ```
         ExternContext { type_path: Str },
+        /// Omit budgeted/stats rule-application methods (`*_budgeted`, `*_with_stats`,
+        /// `run_*_with_budget`) to reduce generated code size and compile time.
+        /// ```egglog
+        /// (no-budget)
+        /// ```
+        NoBudget,
         /// Declare a datatype.
         /// ```egglog
         /// (datatype Math
@@ -649,6 +655,10 @@ mod parse {
             "extern-context" => usage!("(extern-context \"<rust::path::Ctx>\")", {
                 pattern!(args, [(String type_path)]);
                 Statement::ExternContext { type_path }
+            }),
+            "no-budget" => usage!("(no-budget)", {
+                pattern!(args, []);
+                Statement::NoBudget
             }),
             "datatype" => usage!("(datatype name <variant>*)", {
                 pattern!(args, [(Atom name), (variants @ .. parse_variant)]);
@@ -1286,6 +1296,7 @@ mod roundtrip {
                 Statement::ExternContext { type_path } => {
                     write!(f, "(extern-context \"{type_path}\")")
                 }
+                Statement::NoBudget => write!(f, "(no-budget)"),
                 Statement::Datatype { name, variants } => {
                     let variants = comma(variants);
                     write!(f, "(datatype {name} {variants})")
@@ -1624,7 +1635,8 @@ mod shrink {
                     ty: _,
                     expr: _,
                 }
-                | Statement::ExternContext { type_path: _ } => none,
+                | Statement::ExternContext { type_path: _ }
+                | Statement::NoBudget => none,
                 Statement::Datatype { name, variants } => {
                     let name = *name;
                     Box::new(

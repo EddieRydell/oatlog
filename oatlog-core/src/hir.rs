@@ -47,6 +47,7 @@ pub(crate) struct Theory {
     pub(crate) named_globals: Vec<(&'static str, GlobalId)>,
     pub(crate) named_schedules: Vec<(&'static str, lir::Schedule)>,
     pub(crate) context_ty: Option<&'static str>,
+    pub(crate) emit_budget: bool,
     #[allow(unused, reason = "not used at runtime")]
     pub(crate) interner: crate::runtime::StringIntern,
     pub(crate) initial: Vec<lir::Initial>,
@@ -1939,6 +1940,7 @@ mod debug_print {
                     named_globals: _,
                     named_schedules: _,
                     context_ty: _,
+                    emit_budget: _,
                     interner,
                     initial,
                 },
