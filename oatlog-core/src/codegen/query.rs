@@ -32,12 +32,38 @@ pub(crate) fn prim_call_expr(
     quote! { #rel_ident(#(#args),*) }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct BestRelDirectInfo {
+    pub(crate) best_field: Ident,
+    pub(crate) log_field: Ident,
+    pub(crate) sort_enode_ty: Ident,
+    pub(crate) ctor_variant: Ident,
+    pub(crate) out_col: ColumnId,
+    pub(crate) key_cols: Vec<ColumnId>,
+    pub(crate) prim_key_cols: BTreeSet<ColumnId>,
+    pub(crate) sort_is_slotted: bool,
+    pub(crate) sort_uf: Ident,
+    pub(crate) commutative: bool,
+    pub(crate) materialized: bool,
+}
+
+impl BestRelDirectInfo {
+    pub(crate) fn can_direct(&self, bound_cols: &BTreeSet<ColumnId>) -> bool {
+        bound_cols.contains(&self.out_col)
+            && (!self.commutative || bound_cols.len() == 1)
+            && bound_cols
+                .iter()
+                .all(|&c| c == self.out_col || self.prim_key_cols.contains(&c))
+    }
+}
+
 pub(crate) struct CodegenRuleTrieCtx<'a> {
     pub(crate) types: &'a TVec<TypeId, TypeData>,
     pub(crate) relations: &'a TVec<RelationId, Option<RelationData>>,
     pub(crate) variables: &'a TVec<VariableId, VariableData>,
     pub(crate) global_variable_types: &'a TVec<GlobalId, TypeId>,
     pub(crate) global_idx: &'a TVec<GlobalId, usize>,
+    pub(crate) best_direct: &'a BTreeMap<RelationId, BestRelDirectInfo>,
 
     pub(crate) variables_bound: &'a mut TVec<VariableId, bool>,
     pub(crate) variable_bindings: Vec<VariableId>,
@@ -125,8 +151,14 @@ impl CodegenRuleTrieCtx<'_> {
                     key_columns,
                     value_columns,
                 } => {
-                    assert_eq!(&bound, key_columns, "index={index:?} args={args:?}");
-                    assert_eq!(&new, value_columns);
+                    assert!(
+                        bound.is_superset(key_columns),
+                        "index={index:?} args={args:?}"
+                    );
+                    assert!(
+                        new.is_subset(value_columns),
+                        "index={index:?} args={args:?}"
+                    );
                 }
             }
         }
@@ -563,6 +595,273 @@ impl CodegenRuleTrieCtx<'_> {
         )
     }
 
+    fn codegen_direct_best_join(
+        &self,
+        relation: &RelationData,
+        args: &TVec<ColumnId, VariableId>,
+        binfo: &BestRelDirectInfo,
+        bound_cols: &BTreeSet<ColumnId>,
+        inclusion: crate::lir::Inclusion,
+    ) -> PremiseWrap {
+        let best_field = &binfo.best_field;
+        let sort_enode_ty = &binfo.sort_enode_ty;
+        let ctor_variant = &binfo.ctor_variant;
+        let sort_uf = &binfo.sort_uf;
+        let out_var = ident::var_var(self.var_of(args[binfo.out_col]));
+        let out_idx = if binfo.sort_is_slotted {
+            quote! { #out_var.id.0 as usize }
+        } else {
+            quote! { #out_var.0 as usize }
+        };
+        let field_raw_vars: Vec<Ident> = binfo
+            .key_cols
+            .iter()
+            .map(|&c| quote::format_ident!("__bd_raw_{}", c.0))
+            .collect();
+        let ts_check = match inclusion {
+            crate::lir::Inclusion::All => quote! {},
+            crate::lir::Inclusion::Old => quote! { && __bd_ts <= since },
+        };
+
+        let mut eq_checks: Vec<TokenStream> = Vec::new();
+        let mut extra_slotted_bound: Vec<(ColumnId, Ident, Ident)> = Vec::new();
+        let mut slot_bound: Vec<(Ident, Ident)> = Vec::new();
+        let mut new_binds: Vec<(ColumnId, Ident, Ident)> = Vec::new();
+
+        for (&c, raw_v) in binfo.key_cols.iter().zip(field_raw_vars.iter()) {
+            let ty = &self.types[relation.columns[c]];
+            let var = ident::var_var(self.var_of(args[c]));
+            if bound_cols.contains(&c) {
+                if ty.is_slotted() {
+                    eq_checks.push(quote! { && #raw_v.id == #var.id });
+                    extra_slotted_bound.push((c, var, raw_v.clone()));
+                } else if ty.name == "Slot" {
+                    slot_bound.push((var, raw_v.clone()));
+                } else {
+                    eq_checks.push(quote! { && #raw_v == #var });
+                }
+            } else {
+                new_binds.push((c, var, raw_v.clone()));
+            }
+        }
+
+        let pat = quote! {
+            if let Some((_, __bd_ts, __bd_val, #sort_enode_ty::#ctor_variant(#(#field_raw_vars,)*))) =
+                self.#best_field.get(#out_idx).copied().flatten()
+                #ts_check
+                #(#eq_checks)*
+        };
+
+        if !binfo.sort_is_slotted {
+            let binds: Vec<TokenStream> = new_binds
+                .into_iter()
+                .map(|(_, var, raw_v)| quote! { let #var = #raw_v; })
+                .collect();
+            return PremiseWrap::SlottedForall {
+                loop_header: pat,
+                bind: quote! { #(#binds)* },
+            };
+        }
+
+        let extra_loops: Vec<TokenStream> = extra_slotted_bound
+            .iter()
+            .map(|(c, bvar, raw_v)| {
+                let uf = ident::type_uf(&self.types[relation.columns[*c]]);
+                quote! {
+                    let __next_extras = self.uf.#uf.match_transport_applied(
+                        &mut self.uf.slots,
+                        __tmap,
+                        &__extras,
+                        #raw_v.map,
+                        #bvar,
+                    );
+                    for mut __extras in __next_extras
+                }
+            })
+            .collect();
+        let slot_checks: Vec<TokenStream> = slot_bound
+            .iter()
+            .map(|(bvar, raw_v)| {
+                quote! {
+                    if !runtime::match_transport_slot(
+                        &self.uf.slots,
+                        __tmap,
+                        &mut __extras,
+                        #raw_v,
+                        #bvar,
+                    ) {
+                        continue;
+                    }
+                }
+            })
+            .collect();
+        let transport_stmts: Vec<TokenStream> = new_binds
+            .iter()
+            .map(|(c, var, raw_v)| {
+                let ty = &self.types[relation.columns[*c]];
+                if ty.is_slotted() {
+                    quote! {
+                        let #var = runtime::transport_applied(
+                            &mut self.uf.slots,
+                            __tmap,
+                            &mut __extras,
+                            #raw_v,
+                        );
+                    }
+                } else if ty.name == "Slot" {
+                    quote! {
+                        let #var = runtime::transport_slot(
+                            &mut self.uf.slots,
+                            __tmap,
+                            &mut __extras,
+                            #raw_v,
+                        );
+                    }
+                } else {
+                    quote! { let #var = #raw_v; }
+                }
+            })
+            .collect();
+
+        PremiseWrap::SlottedJoin {
+            outer_iter: pat,
+            transport_header: quote! {
+                let __tmaps = self.uf.#sort_uf.iter_transport_maps(
+                    &mut self.uf.slots,
+                    __bd_val.map,
+                    #out_var,
+                );
+                for __tmap in __tmaps
+            },
+            extra_loops,
+            transport_binds: quote! {
+                #(#slot_checks)*
+                #(#transport_stmts)*
+            },
+        }
+    }
+
+    fn codegen_direct_best_semijoin(
+        &self,
+        relation: &RelationData,
+        args: &TVec<ColumnId, VariableId>,
+        binfo: &BestRelDirectInfo,
+        bound_cols: &BTreeSet<ColumnId>,
+        inclusion: crate::lir::Inclusion,
+    ) -> PremiseWrap {
+        let best_field = &binfo.best_field;
+        let sort_enode_ty = &binfo.sort_enode_ty;
+        let ctor_variant = &binfo.ctor_variant;
+        let sort_uf = &binfo.sort_uf;
+        let out_var = ident::var_var(self.var_of(args[binfo.out_col]));
+        let out_idx = if binfo.sort_is_slotted {
+            quote! { #out_var.id.0 as usize }
+        } else {
+            quote! { #out_var.0 as usize }
+        };
+        let field_raw_vars: Vec<Ident> = binfo
+            .key_cols
+            .iter()
+            .map(|&c| quote::format_ident!("__bd_raw_{}", c.0))
+            .collect();
+        let ts_check = match inclusion {
+            crate::lir::Inclusion::All => quote! {},
+            crate::lir::Inclusion::Old => quote! { && __bd_ts <= since },
+        };
+
+        let mut eq_checks: Vec<TokenStream> = Vec::new();
+        let mut extra_slotted_bound: Vec<(ColumnId, Ident, Ident)> = Vec::new();
+        let mut slot_bound: Vec<(Ident, Ident)> = Vec::new();
+
+        for (&c, raw_v) in binfo.key_cols.iter().zip(field_raw_vars.iter()) {
+            if !bound_cols.contains(&c) {
+                continue;
+            }
+            let ty = &self.types[relation.columns[c]];
+            let var = ident::var_var(self.var_of(args[c]));
+            if ty.is_slotted() {
+                eq_checks.push(quote! { && #raw_v.id == #var.id });
+                extra_slotted_bound.push((c, var, raw_v.clone()));
+            } else if ty.name == "Slot" {
+                slot_bound.push((var, raw_v.clone()));
+            } else {
+                eq_checks.push(quote! { && #raw_v == #var });
+            }
+        }
+
+        if !binfo.sort_is_slotted || (extra_slotted_bound.is_empty() && slot_bound.is_empty()) {
+            return PremiseWrap::Header(quote! {
+                if let Some((_, __bd_ts, _bd_val, #sort_enode_ty::#ctor_variant(#(#field_raw_vars,)*))) =
+                    self.#best_field.get(#out_idx).copied().flatten()
+                    #ts_check
+                    #(#eq_checks)*
+            });
+        }
+
+        let extra_loops: Vec<TokenStream> = extra_slotted_bound
+            .iter()
+            .map(|(c, bvar, raw_v)| {
+                let uf = ident::type_uf(&self.types[relation.columns[*c]]);
+                quote! {
+                    let __next_extras = self.uf.#uf.match_transport_applied(
+                        &mut self.uf.slots,
+                        __tmap,
+                        &__extras,
+                        #raw_v.map,
+                        #bvar,
+                    );
+                    for mut __extras in __next_extras
+                }
+            })
+            .collect();
+        let slot_checks: Vec<TokenStream> = slot_bound
+            .iter()
+            .map(|(bvar, raw_v)| {
+                quote! {
+                    if !runtime::match_transport_slot(
+                        &self.uf.slots,
+                        __tmap,
+                        &mut __extras,
+                        #raw_v,
+                        #bvar,
+                    ) {
+                        continue;
+                    }
+                }
+            })
+            .collect();
+
+        let mut inner_ok = quote! {
+            #(#slot_checks)*
+            __ok = true;
+            break '__bd_semi;
+        };
+        for lp in extra_loops.into_iter().rev() {
+            inner_ok = quote! { #lp { #inner_ok } };
+        }
+        PremiseWrap::Header(quote! {
+            if {
+                let mut __ok = false;
+                if let Some((_, __bd_ts, __bd_val, #sort_enode_ty::#ctor_variant(#(#field_raw_vars,)*))) =
+                    self.#best_field.get(#out_idx).copied().flatten()
+                    #ts_check
+                    #(#eq_checks)*
+                {
+                    let __tmaps = self.uf.#sort_uf.iter_transport_maps(
+                        &mut self.uf.slots,
+                        __bd_val.map,
+                        #out_var,
+                    );
+                    '__bd_semi: for __tmap in __tmaps {
+                        let mut __extras = runtime::SlotExtras::new();
+                        #inner_ok
+                    }
+                }
+                __ok
+            }
+        })
+    }
+
     fn prepare_premise(&mut self, premise: &Premise) -> PremiseWrap {
         match premise {
             Premise::Relation {
@@ -587,6 +886,31 @@ impl CodegenRuleTrieCtx<'_> {
                         })
                     }
                     RelationKind::Table { .. } => {
+                        if let Some(binfo) = self.best_direct.get(relation)
+                            && !binfo.materialized
+                        {
+                            for arg in args.iter() {
+                                self.bind_var(*arg);
+                            }
+                            let log_field = &binfo.log_field;
+                            let best_field = &binfo.best_field;
+                            let sort_enode_ty = &binfo.sort_enode_ty;
+                            let ctor_variant = &binfo.ctor_variant;
+                            let out_var = ident::var_var(self.var_of(args[binfo.out_col]));
+                            let key_vars: Vec<Ident> = binfo
+                                .key_cols
+                                .iter()
+                                .map(|&c| ident::var_var(self.var_of(args[c])))
+                                .collect();
+                            return PremiseWrap::BestLogIter {
+                                log_field: log_field.clone(),
+                                best_field: best_field.clone(),
+                                sort_enode_ty: sort_enode_ty.clone(),
+                                ctor_variant: ctor_variant.clone(),
+                                out_var,
+                                key_vars,
+                            };
+                        }
                         let relation = ident::rel_var(relation_);
                         let vars = args
                             .iter()
@@ -609,6 +933,7 @@ impl CodegenRuleTrieCtx<'_> {
                 args,
                 kind: PremiseKind::Join { index, inclusion },
             } => {
+                let relation_id_ref = relation;
                 let relation = &self.relations[relation]
                     .as_ref()
                     .expect("only LIR relations (the `Some` case) can be used in `PremiseNew`");
@@ -650,6 +975,18 @@ impl CodegenRuleTrieCtx<'_> {
                         let (bound_cols, bound_columns_, new_cols, new_columns_) =
                             self.bind_columns(args, Some(index_info));
 
+                        if let Some(binfo) = self.best_direct.get(relation_id_ref)
+                            && binfo.can_direct(&bound_cols)
+                        {
+                            return self.codegen_direct_best_join(
+                                relation,
+                                args,
+                                binfo,
+                                &bound_cols,
+                                *inclusion,
+                            );
+                        }
+
                         let (iter_ident, maybe_timestamp) = match inclusion {
                             crate::lir::Inclusion::All => {
                                 (ident::index(ident::Q::IterAll, index_info), vec![])
@@ -665,6 +1002,39 @@ impl CodegenRuleTrieCtx<'_> {
                             || self.is_unary_slotted_fd(relation, index_info)
                             || self.is_unary_slotted_rel(relation, index_info)
                         {
+                            if let IndexInfo::NonFd {
+                                key_columns,
+                                value_columns,
+                            } = index_info
+                                && bound_cols.len() > key_columns.len()
+                            {
+                                let lookup_keys: Vec<Ident> = key_columns
+                                    .iter()
+                                    .map(|&c| ident::var_var(self.var_of(args[c])))
+                                    .collect();
+                                let mut unpack_vars: Vec<Ident> = Vec::new();
+                                let mut filt_checks: Vec<TokenStream> = Vec::new();
+                                for &c in value_columns {
+                                    let var = ident::var_var(self.var_of(args[c]));
+                                    if bound_cols.contains(&c) {
+                                        let fv = quote::format_ident!("__nf_val_{}", c.0);
+                                        filt_checks.push(quote! { #fv == #var });
+                                        unpack_vars.push(fv);
+                                    } else {
+                                        unpack_vars.push(var);
+                                    }
+                                }
+                                return PremiseWrap::SlottedForall {
+                                    loop_header: quote! {
+                                        for (#(#unpack_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_timestamp)*)
+                                    },
+                                    bind: quote! {
+                                        if !(#(#filt_checks)&&*) {
+                                            continue;
+                                        }
+                                    },
+                                };
+                            }
                             return PremiseWrap::Header(quote! {
                                 for (#(#new_columns_,)*) in self.#relation_ident.#iter_ident((#(#bound_columns_,)*), #(#maybe_timestamp)*)
                             });
@@ -687,32 +1057,79 @@ impl CodegenRuleTrieCtx<'_> {
                                     bind: quote! {},
                                 }
                             }
-                            IndexInfo::NonFd { .. } => {
-                                let slotted_bound: Vec<(ColumnId, Ident)> = bound_cols
+                            IndexInfo::NonFd {
+                                key_columns,
+                                value_columns,
+                            } => {
+                                let idx_bound_cols: Vec<(ColumnId, Ident)> = key_columns
                                     .iter()
-                                    .copied()
-                                    .zip(bound_columns_.iter().cloned())
-                                    .filter(|&(c, _)| self.types[relation.columns[c]].is_slotted())
+                                    .map(|&c| (c, ident::var_var(self.var_of(args[c]))))
                                     .collect();
-                                let slot_bound: Vec<(ColumnId, Ident)> = bound_cols
+                                let slotted_bound: Vec<(ColumnId, Ident)> = idx_bound_cols
+                                    .iter()
+                                    .filter(|&(c, _)| self.types[relation.columns[*c]].is_slotted())
+                                    .cloned()
+                                    .collect();
+                                let slot_bound: Vec<(ColumnId, Ident)> = idx_bound_cols
+                                    .iter()
+                                    .filter(|&(c, _)| {
+                                        self.types[relation.columns[*c]].name == "Slot"
+                                    })
+                                    .cloned()
+                                    .collect();
+                                let extra_filt: Vec<(ColumnId, Ident, Ident)> = value_columns
                                     .iter()
                                     .copied()
-                                    .zip(bound_columns_.iter().cloned())
-                                    .filter(|&(c, _)| {
-                                        self.types[relation.columns[c]].name == "Slot"
+                                    .filter(|c| bound_cols.contains(c))
+                                    .map(|c| {
+                                        (
+                                            c,
+                                            ident::var_var(self.var_of(args[c])),
+                                            quote::format_ident!("__sl_raw_{}", c.0),
+                                        )
                                     })
                                     .collect();
+                                let extra_filt_guard = if extra_filt.is_empty() {
+                                    quote! {}
+                                } else {
+                                    let checks = extra_filt
+                                        .iter()
+                                        .map(|(_, bvar, raw_v)| quote! { #raw_v == #bvar });
+                                    quote! {
+                                        if !(#(#checks)&&*) {
+                                            continue;
+                                        }
+                                    }
+                                };
                                 if slotted_bound.is_empty() && slot_bound.is_empty() {
-                                    return PremiseWrap::Header(quote! {
-                                        for (#(#new_columns_,)*) in self.#relation_ident.#iter_ident((#(#bound_columns_,)*), #(#maybe_timestamp)*)
-                                    });
+                                    if extra_filt.is_empty() {
+                                        return PremiseWrap::Header(quote! {
+                                            for (#(#new_columns_,)*) in self.#relation_ident.#iter_ident((#(#bound_columns_,)*), #(#maybe_timestamp)*)
+                                        });
+                                    }
+                                    let lookup_keys: Vec<Ident> =
+                                        idx_bound_cols.iter().map(|(_, v)| v.clone()).collect();
+                                    let unpack_vars: Vec<Ident> = value_columns
+                                        .iter()
+                                        .map(|&c| {
+                                            if bound_cols.contains(&c) {
+                                                quote::format_ident!("__sl_raw_{}", c.0)
+                                            } else {
+                                                ident::var_var(self.var_of(args[c]))
+                                            }
+                                        })
+                                        .collect();
+                                    return PremiseWrap::SlottedForall {
+                                        loop_header: quote! {
+                                            for (#(#unpack_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_timestamp)*)
+                                        },
+                                        bind: extra_filt_guard,
+                                    };
                                 }
-                                let lookup_keys: Vec<TokenStream> = bound_cols
+                                let lookup_keys: Vec<TokenStream> = idx_bound_cols
                                     .iter()
-                                    .copied()
-                                    .zip(bound_columns_.iter())
                                     .filter_map(|(c, v)| {
-                                        let ty = &self.types[relation.columns[c]];
+                                        let ty = &self.types[relation.columns[*c]];
                                         if ty.name == "Slot" {
                                             None
                                         } else if ty.is_slotted() {
@@ -722,7 +1139,7 @@ impl CodegenRuleTrieCtx<'_> {
                                         }
                                     })
                                     .collect();
-                                let raw_new_vars: Vec<Ident> = new_cols
+                                let raw_val_vars: Vec<Ident> = value_columns
                                     .iter()
                                     .map(|&c| quote::format_ident!("__sl_raw_{}", c.0))
                                     .collect();
@@ -776,8 +1193,8 @@ impl CodegenRuleTrieCtx<'_> {
                                     .iter()
                                     .copied()
                                     .zip(new_columns_.iter())
-                                    .zip(raw_new_vars.iter())
-                                    .map(|((c, var), raw_v)| {
+                                    .map(|(c, var)| {
+                                        let raw_v = quote::format_ident!("__sl_raw_{}", c.0);
                                         let ty = &self.types[relation.columns[c]];
                                         if ty.is_slotted() {
                                             quote! {
@@ -809,9 +1226,10 @@ impl CodegenRuleTrieCtx<'_> {
                                     let first_kmap = &kmap_vars[0];
                                     PremiseWrap::SlottedJoin {
                                         outer_iter: quote! {
-                                            for (#(#raw_new_vars,)* #(#kmap_vars,)* #(#kslot_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_timestamp)*)
+                                            for (#(#raw_val_vars,)* #(#kmap_vars,)* #(#kslot_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_timestamp)*)
                                         },
                                         transport_header: quote! {
+                                            #extra_filt_guard
                                             let __tmaps = self.uf.#first_uf.iter_transport_maps(
                                                 &mut self.uf.slots,
                                                 #first_kmap,
@@ -828,9 +1246,10 @@ impl CodegenRuleTrieCtx<'_> {
                                 } else {
                                     PremiseWrap::SlottedForall {
                                         loop_header: quote! {
-                                            for (#(#raw_new_vars,)* #(#kslot_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_timestamp)*)
+                                            for (#(#raw_val_vars,)* #(#kslot_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_timestamp)*)
                                         },
                                         bind: quote! {
+                                            #extra_filt_guard
                                             let __tmap = runtime::SlotMapId::EMPTY;
                                             let mut __extras = runtime::SlotExtras::new();
                                             #(#slot_key_checks)*
@@ -888,6 +1307,7 @@ impl CodegenRuleTrieCtx<'_> {
                 args,
                 kind: PremiseKind::SemiJoin { index, inclusion },
             } => {
+                let relation_id_ref = relation;
                 let relation = &self.relations[relation]
                     .as_ref()
                     .expect("only LIR relations (the `Some` case) can be used in `PremiseAny`");
@@ -936,11 +1356,58 @@ impl CodegenRuleTrieCtx<'_> {
                             .iter()
                             .any(|ty| self.types[ty].is_slotted());
                         let (bound_columns, bound_columns_) = self.bound_columns(args, index_info);
+                        if let Some(binfo) = self.best_direct.get(relation_id_ref)
+                            && binfo.can_direct(&bound_columns)
+                        {
+                            return self.codegen_direct_best_semijoin(
+                                relation,
+                                args,
+                                binfo,
+                                &bound_columns,
+                                *inclusion,
+                            );
+                        }
                         let relation_ident = ident::rel_var(relation);
                         if !rel_has_slotted
                             || self.is_unary_slotted_fd(relation, index_info)
                             || self.is_unary_slotted_rel(relation, index_info)
                         {
+                            if let IndexInfo::NonFd {
+                                key_columns,
+                                value_columns,
+                            } = index_info
+                                && bound_columns.len() > key_columns.len()
+                            {
+                                let (iter_ident, maybe_ts) = match inclusion {
+                                    crate::lir::Inclusion::All => {
+                                        (ident::index(ident::Q::IterAll, index_info), vec![])
+                                    }
+                                    crate::lir::Inclusion::Old => (
+                                        ident::index(ident::Q::IterOld, index_info),
+                                        vec![quote!(since,)],
+                                    ),
+                                };
+                                let lookup_keys: Vec<Ident> = key_columns
+                                    .iter()
+                                    .map(|&c| ident::var_var(self.var_of(args[c])))
+                                    .collect();
+                                let mut unpack_vars: Vec<TokenStream> = Vec::new();
+                                let mut filt_checks: Vec<TokenStream> = Vec::new();
+                                for &c in value_columns {
+                                    if bound_columns.contains(&c) {
+                                        let var = ident::var_var(self.var_of(args[c]));
+                                        let fv = quote::format_ident!("__nf_val_{}", c.0);
+                                        filt_checks.push(quote! { #fv == #var });
+                                        unpack_vars.push(quote! { #fv });
+                                    } else {
+                                        unpack_vars.push(quote! { _ });
+                                    }
+                                }
+                                return PremiseWrap::Header(quote! {
+                                    if self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_ts)*)
+                                        .any(|(#(#unpack_vars,)*)| true #(&& #filt_checks)*)
+                                });
+                            }
                             return PremiseWrap::Header(match inclusion {
                                 crate::lir::Inclusion::All => {
                                     let check_ident = ident::index_check(&bound_columns);
@@ -988,27 +1455,30 @@ impl CodegenRuleTrieCtx<'_> {
                                     }
                                 })
                             }
-                            IndexInfo::NonFd { value_columns, .. } => {
-                                let slotted_bound: Vec<(ColumnId, Ident)> = bound_columns
+                            IndexInfo::NonFd {
+                                key_columns,
+                                value_columns,
+                            } => {
+                                let idx_bound_cols: Vec<(ColumnId, Ident)> = key_columns
                                     .iter()
-                                    .copied()
-                                    .zip(bound_columns_.iter().cloned())
-                                    .filter(|&(c, _)| self.types[relation.columns[c]].is_slotted())
+                                    .map(|&c| (c, ident::var_var(self.var_of(args[c]))))
                                     .collect();
-                                let slot_bound: Vec<(ColumnId, Ident)> = bound_columns
+                                let slotted_bound: Vec<(ColumnId, Ident)> = idx_bound_cols
                                     .iter()
-                                    .copied()
-                                    .zip(bound_columns_.iter().cloned())
+                                    .filter(|&(c, _)| self.types[relation.columns[*c]].is_slotted())
+                                    .cloned()
+                                    .collect();
+                                let slot_bound: Vec<(ColumnId, Ident)> = idx_bound_cols
+                                    .iter()
                                     .filter(|&(c, _)| {
-                                        self.types[relation.columns[c]].name == "Slot"
+                                        self.types[relation.columns[*c]].name == "Slot"
                                     })
+                                    .cloned()
                                     .collect();
-                                let lookup_keys: Vec<TokenStream> = bound_columns
+                                let lookup_keys: Vec<TokenStream> = idx_bound_cols
                                     .iter()
-                                    .copied()
-                                    .zip(bound_columns_.iter())
                                     .filter_map(|(c, v)| {
-                                        let ty = &self.types[relation.columns[c]];
+                                        let ty = &self.types[relation.columns[*c]];
                                         if ty.name == "Slot" {
                                             None
                                         } else if ty.is_slotted() {
@@ -1018,7 +1488,21 @@ impl CodegenRuleTrieCtx<'_> {
                                         }
                                     })
                                     .collect();
-                                if slotted_bound.len() + slot_bound.len() <= 1 {
+                                let mut semi_val_pats: Vec<TokenStream> = Vec::new();
+                                let mut extra_filt_checks: Vec<TokenStream> = Vec::new();
+                                for &c in value_columns {
+                                    if bound_columns.contains(&c) {
+                                        let var = ident::var_var(self.var_of(args[c]));
+                                        let fv = quote::format_ident!("__nf_val_{}", c.0);
+                                        extra_filt_checks.push(quote! { #fv == #var });
+                                        semi_val_pats.push(quote! { #fv });
+                                    } else {
+                                        semi_val_pats.push(quote! { _ });
+                                    }
+                                }
+                                if slotted_bound.len() + slot_bound.len() <= 1
+                                    && extra_filt_checks.is_empty()
+                                {
                                     PremiseWrap::Header(match inclusion {
                                         crate::lir::Inclusion::All => {
                                             let check_ident = ident::index_check(&bound_columns);
@@ -1034,6 +1518,22 @@ impl CodegenRuleTrieCtx<'_> {
                                             }
                                         }
                                     })
+                                } else if slotted_bound.len() + slot_bound.len() <= 1 {
+                                    let (iter_ident, maybe_ts) = match inclusion {
+                                        crate::lir::Inclusion::All => {
+                                            (ident::index(ident::Q::IterAll, index_info), vec![])
+                                        }
+                                        crate::lir::Inclusion::Old => (
+                                            ident::index(ident::Q::IterOld, index_info),
+                                            vec![quote!(since,)],
+                                        ),
+                                    };
+                                    let ignore_kmaps = slotted_bound.iter().map(|_| quote!(_));
+                                    let ignore_kslots = slot_bound.iter().map(|_| quote!(_));
+                                    PremiseWrap::Header(quote! {
+                                        if self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_ts)*)
+                                            .any(|(#(#semi_val_pats,)* #(#ignore_kmaps,)* #(#ignore_kslots,)*)| true #(&& #extra_filt_checks)*)
+                                    })
                                 } else {
                                     let (iter_ident, maybe_ts) = match inclusion {
                                         crate::lir::Inclusion::All => {
@@ -1044,7 +1544,15 @@ impl CodegenRuleTrieCtx<'_> {
                                             vec![quote!(since,)],
                                         ),
                                     };
-                                    let ignore_vals = value_columns.iter().map(|_| quote!(_));
+                                    let filt_guard = if extra_filt_checks.is_empty() {
+                                        quote! {}
+                                    } else {
+                                        quote! {
+                                            if !(#(#extra_filt_checks)&&*) {
+                                                continue;
+                                            }
+                                        }
+                                    };
                                     let kmap_vars: Vec<Ident> = slotted_bound
                                         .iter()
                                         .map(|&(c, _)| quote::format_ident!("__sl_kmap_{}", c.0))
@@ -1106,7 +1614,8 @@ impl CodegenRuleTrieCtx<'_> {
                                         quote! {
                                             {
                                                 let mut __ok = false;
-                                                '__sl_semi: for (#(#ignore_vals,)* #(#kmap_vars,)* #(#kslot_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_ts)*) {
+                                                '__sl_semi: for (#(#semi_val_pats,)* #(#kmap_vars,)* #(#kslot_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_ts)*) {
+                                                    #filt_guard
                                                     let __tmaps = self.uf.#first_uf.iter_transport_maps(
                                                         &mut self.uf.slots,
                                                         #first_kmap,
@@ -1124,7 +1633,8 @@ impl CodegenRuleTrieCtx<'_> {
                                         quote! {
                                             {
                                                 let mut __ok = false;
-                                                for (#(#ignore_vals,)* #(#kslot_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_ts)*) {
+                                                for (#(#semi_val_pats,)* #(#kslot_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_ts)*) {
+                                                    #filt_guard
                                                     let __tmap = runtime::SlotMapId::EMPTY;
                                                     let mut __extras = runtime::SlotExtras::new();
                                                     #(#slot_checks)*
@@ -1248,6 +1758,14 @@ enum PremiseWrap {
         loop_header: TokenStream,
         bind: TokenStream,
     },
+    BestLogIter {
+        log_field: Ident,
+        best_field: Ident,
+        sort_enode_ty: Ident,
+        ctor_variant: Ident,
+        out_var: Ident,
+        key_vars: Vec<Ident>,
+    },
     SlottedJoin {
         outer_iter: TokenStream,
         transport_header: TokenStream,
@@ -1264,6 +1782,28 @@ impl PremiseWrap {
                 #loop_header {
                     #bind
                     #body
+                }
+            },
+            Self::BestLogIter {
+                log_field,
+                best_field,
+                sort_enode_ty,
+                ctor_variant,
+                out_var,
+                key_vars,
+            } => quote! {
+                {
+                    let __bl_start = self.#log_field.partition_point(|&(ts, _)| ts <= since);
+                    let __bl_end = self.#log_field.len();
+                    for __bl_idx in __bl_start..__bl_end {
+                        let (__bl_ts, __bl_r) = self.#log_field[__bl_idx];
+                        if let Some((_, __bd_ts, #out_var, #sort_enode_ty::#ctor_variant(#(#key_vars,)*))) =
+                            self.#best_field.get(__bl_r as usize).copied().flatten()
+                            && __bd_ts == __bl_ts
+                        {
+                            #body
+                        }
+                    }
                 }
             },
             Self::SlottedJoin {

@@ -22,6 +22,8 @@ pub(crate) fn index_selection(
     uses: BTreeSet<BTreeSet<ColumnId>>,
     // All implicit rules recieve corresponding physical indexes.
     implicit_rules: &[hir::ImplicitRule],
+    col_is_eclass: &[bool],
+    col_is_slot: &[bool],
 ) -> (
     BTreeMap<BTreeSet<ColumnId>, IndexId>,
     TVec<IndexId, lir::IndexInfo>,
@@ -44,7 +46,12 @@ pub(crate) fn index_selection(
 
     let mut assignment: BTreeMap<BTreeSet<ColumnId>, IndexId> = BTreeMap::new();
 
-    'outer: for colset in uses {
+    // Process narrower column sets first so e.g. `{1}` is created before `{0, 1}`
+    // and can subsume `{0, 1}` with inline primitive filtering.
+    let mut ordered_uses: Vec<BTreeSet<ColumnId>> = uses.into_iter().collect();
+    ordered_uses.sort_by_key(|s| (s.len(), s.clone()));
+
+    'outer: for colset in ordered_uses {
         for (ir_index, index_info) in indexes.iter_enumerate_mut() {
             match index_info {
                 lir::IndexInfo::Fd {
@@ -71,6 +78,32 @@ pub(crate) fn index_selection(
                         continue 'outer;
                     }
                 }
+            }
+        }
+        // Subsume secondary NonFd uses (strictly fewer than all columns) onto an
+        // existing narrower e-class-keyed NonFd index when all extra bound columns
+        // are primitive non-eclass non-Slot tags (e.g. `{op, a}` -> `{a}`).
+        if colset.len() < columns {
+            let best_subsuming = indexes
+                .iter_enumerate()
+                .filter_map(|(ir_index, index_info)| match index_info {
+                    lir::IndexInfo::NonFd { key_columns, .. }
+                        if !key_columns.is_empty()
+                            && key_columns.len() < colset.len()
+                            && key_columns.is_subset(&colset)
+                            && key_columns.iter().any(|&c| col_is_eclass[c.0])
+                            && colset
+                                .difference(key_columns)
+                                .all(|&c| !col_is_eclass[c.0] && !col_is_slot[c.0]) =>
+                    {
+                        Some((key_columns.len(), ir_index))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|&(klen, _)| klen);
+            if let Some((_, ir_index)) = best_subsuming {
+                assignment.insert(colset, ir_index);
+                continue 'outer;
             }
         }
         let index_id = indexes.push(lir::IndexInfo::NonFd {

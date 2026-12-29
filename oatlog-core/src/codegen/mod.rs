@@ -181,35 +181,218 @@ fn split_trie_rec(
     flush(&mut chunk, out);
 }
 
+fn build_best_direct_map(
+    theory: &Theory,
+) -> BTreeMap<crate::ids::RelationId, query::BestRelDirectInfo> {
+    use heck::ToSnakeCase as _;
+    let mut map = BTreeMap::new();
+    for spec in &theory.best_enodes {
+        let sort_ty_data = &theory.types[spec.sort];
+        let sort_snake = sort_ty_data.name.to_snake_case();
+        let best_field = format_ident!("best_{sort_snake}");
+        let sort_enode_ty = ident::sort_enode_ty(sort_ty_data);
+        let sort_uf = ident::type_uf(sort_ty_data);
+        let sort_is_slotted = sort_ty_data.is_slotted();
+        for &(ctor_id, best_id) in &spec.best_rels {
+            let ctor_rel = theory.relations[ctor_id].as_ref().unwrap();
+            let best_rel = theory.relations[best_id].as_ref().unwrap();
+            let log_field = format_ident!("best_log_{}", best_rel.name.to_snake_case());
+            let RelationKind::Table {
+                index_to_info,
+                commutative,
+                ..
+            } = &ctor_rel.kind
+            else {
+                continue;
+            };
+            let RelationKind::Table {
+                is_analysis_source,
+                is_aggregate_source,
+                ..
+            } = &best_rel.kind
+            else {
+                continue;
+            };
+            let Some((key_cols, out_col)) = index_to_info.iter().find_map(|info| match info {
+                IndexInfo::Fd {
+                    key_columns,
+                    value_columns,
+                    ..
+                } if value_columns.len() == 1 => Some((
+                    key_columns.iter().copied().collect_vec(),
+                    *value_columns.keys().next().unwrap(),
+                )),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let prim_key_cols: BTreeSet<ColumnId> = key_cols
+                .iter()
+                .copied()
+                .filter(|&c| {
+                    let ty = &theory.types[ctor_rel.columns[c]];
+                    !ty.is_slotted() && ty.name != "Slot"
+                })
+                .collect();
+            map.insert(
+                best_id,
+                query::BestRelDirectInfo {
+                    best_field: best_field.clone(),
+                    log_field,
+                    sort_enode_ty: sort_enode_ty.clone(),
+                    ctor_variant: ident::rel_enode_ty(ctor_rel),
+                    out_col,
+                    key_cols,
+                    prim_key_cols,
+                    sort_is_slotted,
+                    sort_uf: sort_uf.clone(),
+                    commutative: *commutative,
+                    materialized: *is_analysis_source || *is_aggregate_source,
+                },
+            );
+        }
+    }
+
+    fn scan_tries(
+        tries: &[crate::lir::RuleTrie],
+        bound_vars: &mut BTreeSet<crate::ids::VariableId>,
+        map: &mut BTreeMap<crate::ids::RelationId, query::BestRelDirectInfo>,
+    ) {
+        use crate::lir::{Premise, PremiseKind};
+        for trie in tries {
+            let mut added = Vec::new();
+            match &trie.premise {
+                Premise::Relation {
+                    relation,
+                    args,
+                    kind: PremiseKind::Join { .. } | PremiseKind::SemiJoin { .. },
+                } => {
+                    if let Some(binfo) = map.get_mut(relation) {
+                        let bound_cols: BTreeSet<ColumnId> = args
+                            .iter_enumerate()
+                            .filter(|(_, v)| bound_vars.contains(*v))
+                            .map(|(c, _)| c)
+                            .collect();
+                        if !binfo.can_direct(&bound_cols) {
+                            binfo.materialized = true;
+                        }
+                    }
+                    for &v in args.iter() {
+                        if bound_vars.insert(v) {
+                            added.push(v);
+                        }
+                    }
+                }
+                Premise::Relation { args, .. } => {
+                    for &v in args.iter() {
+                        if bound_vars.insert(v) {
+                            added.push(v);
+                        }
+                    }
+                }
+                Premise::Forall { variable, .. } => {
+                    if bound_vars.insert(*variable) {
+                        added.push(*variable);
+                    }
+                }
+                Premise::IfEq(..) => {}
+            }
+            scan_tries(&trie.then, bound_vars, map);
+            for v in added {
+                bound_vars.remove(&v);
+            }
+        }
+    }
+
+    if !map.is_empty() {
+        let mut bound = BTreeSet::new();
+        scan_tries(&theory.rule_tries, &mut bound, &mut map);
+        for plan in &theory.named_rulesets {
+            bound.clear();
+            scan_tries(&plan.rule_tries, &mut bound, &mut map);
+        }
+        for plan in &theory.check_plans {
+            bound.clear();
+            scan_tries(&plan.rule_tries, &mut bound, &mut map);
+        }
+    }
+
+    map
+}
+
 fn collect_non_fd_indexes(
     tries: &[crate::lir::RuleTrie],
     relations: &crate::typed_vec::TVec<crate::ids::RelationId, Option<RelationData>>,
+    best_direct: &BTreeMap<crate::ids::RelationId, query::BestRelDirectInfo>,
+    bound_vars: &mut BTreeSet<crate::ids::VariableId>,
     out: &mut BTreeSet<(crate::ids::RelationId, crate::ids::IndexId)>,
 ) {
     use crate::lir::{IndexInfo, Premise, PremiseKind};
     for trie in tries {
-        if let Premise::Relation {
-            relation,
-            kind: PremiseKind::Join { index, .. } | PremiseKind::SemiJoin { index, .. },
-            ..
-        } = &trie.premise
-            && let Some(rel) = relations[*relation].as_ref()
-            && let RelationKind::Table { index_to_info, .. } = &rel.kind
-            && let IndexInfo::NonFd { value_columns, .. } = &index_to_info[*index]
-            && !value_columns.is_empty()
-        {
-            out.insert((*relation, *index));
+        let mut added = Vec::new();
+        match &trie.premise {
+            Premise::Relation {
+                relation,
+                args,
+                kind: PremiseKind::Join { index, .. } | PremiseKind::SemiJoin { index, .. },
+            } => {
+                let handled_direct = best_direct.get(relation).is_some_and(|binfo| {
+                    let bound_cols: BTreeSet<ColumnId> = args
+                        .iter_enumerate()
+                        .filter(|(_, v)| bound_vars.contains(*v))
+                        .map(|(c, _)| c)
+                        .collect();
+                    binfo.can_direct(&bound_cols)
+                });
+                if !handled_direct
+                    && let Some(rel) = relations[*relation].as_ref()
+                    && let RelationKind::Table { index_to_info, .. } = &rel.kind
+                    && let IndexInfo::NonFd { value_columns, .. } = &index_to_info[*index]
+                    && !value_columns.is_empty()
+                {
+                    out.insert((*relation, *index));
+                }
+                for &v in args.iter() {
+                    if bound_vars.insert(v) {
+                        added.push(v);
+                    }
+                }
+            }
+            Premise::Relation { args, .. } => {
+                for &v in args.iter() {
+                    if bound_vars.insert(v) {
+                        added.push(v);
+                    }
+                }
+            }
+            Premise::Forall { variable, .. } => {
+                if bound_vars.insert(*variable) {
+                    added.push(*variable);
+                }
+            }
+            Premise::IfEq(..) => {}
         }
-        collect_non_fd_indexes(&trie.then, relations, out);
+        collect_non_fd_indexes(&trie.then, relations, best_direct, bound_vars, out);
+        for v in added {
+            bound_vars.remove(&v);
+        }
     }
 }
 
 fn deferred_index_calls(
     tries: &[crate::lir::RuleTrie],
     relations: &crate::typed_vec::TVec<crate::ids::RelationId, Option<RelationData>>,
+    best_direct: &BTreeMap<crate::ids::RelationId, query::BestRelDirectInfo>,
 ) -> Vec<TokenStream> {
     let mut needed_indexes = BTreeSet::new();
-    collect_non_fd_indexes(tries, relations, &mut needed_indexes);
+    let mut bound_vars = BTreeSet::new();
+    collect_non_fd_indexes(
+        tries,
+        relations,
+        best_direct,
+        &mut bound_vars,
+        &mut needed_indexes,
+    );
     needed_indexes
         .into_iter()
         .filter_map(|(rel_id, idx_id)| {
@@ -271,6 +454,7 @@ fn trigger_condition(
     variables: &TVec<crate::ids::VariableId, crate::lir::VariableData>,
     theory: &Theory,
     global_idx: &TVec<GlobalId, usize>,
+    best_direct: &BTreeMap<crate::ids::RelationId, query::BestRelDirectInfo>,
 ) -> Option<TokenStream> {
     let mut set = TriggerSet::default();
     for trie in tries {
@@ -280,6 +464,13 @@ fn trigger_condition(
     }
     let mut checks = Vec::new();
     for rel_id in set.relations {
+        if let Some(binfo) = best_direct.get(&rel_id)
+            && !binfo.materialized
+        {
+            let log_field = &binfo.log_field;
+            checks.push(quote! { self.#log_field.last().is_some_and(|&(ts, _)| ts > since) });
+            continue;
+        }
         let Some(rel) = theory.relations[rel_id].as_ref() else {
             continue;
         };
@@ -1029,7 +1220,33 @@ fn codegen_confluent_propagate(theory: &Theory) -> (TokenStream, TokenStream) {
     (snapshot_stmts, body)
 }
 
-fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
+fn emit_mask_dispatch(mask_ident: &syn::Ident, arms_per_word: &[Vec<TokenStream>]) -> TokenStream {
+    let word_loops = arms_per_word.iter().enumerate().filter_map(|(w, arms)| {
+        if arms.is_empty() {
+            return None;
+        }
+        Some(quote! {
+            {
+                let mut __m = #mask_ident[#w];
+                while __m != 0 {
+                    let __b = __m.trailing_zeros();
+                    __m &= __m - 1;
+                    match __b {
+                        #(#arms)*
+                        _ => {}
+                    }
+                }
+            }
+        })
+    });
+    quote! { #(#word_loops)* }
+}
+
+fn codegen_best_enode_propagate(
+    theory: &Theory,
+    best_direct: &BTreeMap<crate::ids::RelationId, query::BestRelDirectInfo>,
+    table_bit_index: &BTreeMap<crate::ids::RelationId, usize>,
+) -> TokenStream {
     if theory.best_enodes.is_empty() {
         return quote! {};
     }
@@ -1049,13 +1266,24 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
 
         let best_field = format_ident!("best_{sort_snake}");
         let skip_best_field = format_ident!("skip_best_{sort_snake}");
+        let pause_best_field = format_ident!("pause_best_{sort_snake}");
+        let best_needs_sync_field = format_ident!("best_{sort_snake}_needs_sync");
         let prev_ts_field = format_ident!("best_{sort_snake}_prev_ts");
         let uproot_cursor_field = format_ident!("best_{sort_snake}_uproot_cursor");
         let analysis_dirty_field = format_ident!("best_analysis_dirty_{sort_snake}");
         let best_undo_field = format_ident!("best_{sort_snake}_undo");
+        let dirty_scratch = format_ident!("best_{sort_snake}_dirty");
+        let touched_scratch = format_ident!("best_{sort_snake}_touched");
+        let inv_scratch = format_ident!("best_{sort_snake}_inv");
+        let child_buf_scratch = format_ident!("best_{sort_snake}_child_buf");
+        let wl_gen_scratch = format_ident!("best_{sort_snake}_wl_gen");
+        let gen_field = format_ident!("best_{sort_snake}_gen");
+        let wl_scratch = format_ident!("best_{sort_snake}_wl");
+        let uproots_scratch = format_ident!("best_{sort_snake}_uproots");
 
         // Collect all extractable single-output constructors producing `spec.sort`.
         let mut ctor_vars: Vec<syn::Ident> = Vec::new();
+        let mut branch_ctor_vars: Vec<syn::Ident> = Vec::new();
         let mut dirty_ctor_vars: Vec<syn::Ident> = Vec::new();
         let mut live_match_arms: Vec<TokenStream> = Vec::new();
         let mut default_cost_arms: Vec<TokenStream> = Vec::new();
@@ -1091,6 +1319,9 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
             let pat_vars: Vec<syn::Ident> =
                 key_columns.iter().copied().map(ident::column).collect();
             ctor_vars.push(ctor_var.clone());
+            if key_columns.iter().any(|&c| rel.columns[c] == spec.sort) {
+                branch_ctor_vars.push(ctor_var.clone());
+            }
             if *can_subsume || *can_delete {
                 dirty_ctor_vars.push(ctor_var.clone());
             }
@@ -1193,6 +1424,7 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
         let mut rem_arms: Vec<TokenStream> = Vec::new();
         let mut add_arms: Vec<TokenStream> = Vec::new();
         let mut apply_calls: Vec<TokenStream> = Vec::new();
+        let mut uproot_only_calls: Vec<TokenStream> = Vec::new();
 
         for (idx, &(ctor_id, best_id)) in spec.best_rels.iter().enumerate() {
             let ctor_rel = theory.relations[ctor_id].as_ref().unwrap();
@@ -1200,6 +1432,25 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
             let best_rel_var = ident::rel_var(best_rel);
             let best_rel_ty = ident::rel_ty(best_rel);
             let rel_enode_ty = ident::rel_enode_ty(ctor_rel);
+            let binfo = best_direct.get(&best_id);
+            let is_materialized = binfo.is_none_or(|b| b.materialized);
+
+            if !is_materialized {
+                let log_field = &binfo.unwrap().log_field;
+                rem_arms.push(quote! {
+                    #sort_enode_ty::#rel_enode_ty(..) => {
+                        __best_any_changed = true;
+                    }
+                });
+                add_arms.push(quote! {
+                    #sort_enode_ty::#rel_enode_ty(..) => {
+                        self.#log_field.push((self.latest_timestamp, __r));
+                        __best_any_changed = true;
+                    }
+                });
+                continue;
+            }
+
             let rem_buf = format_ident!("__best_rem_{sort_snake}_{idx}");
             let add_buf = format_ident!("__best_add_{sort_snake}_{idx}");
 
@@ -1234,52 +1485,112 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
                     #add_buf.push((#(#pat_vars,)* __nv,));
                 }
             });
+            let bit_idx = table_bit_index[&best_id];
+            let mask_w = bit_idx / 64;
+            let mask_bit = 1u64 << (bit_idx % 64);
             apply_calls.push(quote! {
-                __best_any_changed |= self.#best_rel_var.apply_best_diff(
-                    &#rem_buf,
-                    &#add_buf,
+                if !#rem_buf.is_empty() || !#add_buf.is_empty() || __has_any_uproots {
+                    if self.#best_rel_var.apply_best_diff(
+                        &#rem_buf,
+                        &#add_buf,
+                        &mut self.uf,
+                        self.latest_timestamp,
+                    ) {
+                        self.populated_mask[#mask_w] |= #mask_bit;
+                        self.needs_clear_mask[#mask_w] |= #mask_bit;
+                        __best_any_changed = true;
+                    }
+                }
+            });
+            uproot_only_calls.push(quote! {
+                if self.#best_rel_var.apply_best_diff(
+                    &[],
+                    &[],
                     &mut self.uf,
                     self.latest_timestamp,
-                );
+                ) {
+                    self.populated_mask[#mask_w] |= #mask_bit;
+                    self.needs_clear_mask[#mask_w] |= #mask_bit;
+                    __best_any_changed = true;
+                }
             });
         }
 
         let diff_flush = if spec.best_rels.is_empty() {
-            quote! {}
-        } else {
             quote! {
-                #(#buf_inits)*
-                for (__r, __old_opt) in __touched_old {
-                    let __new_opt = self.#best_field[__r as usize].map(|(_, v, n)| (v, n));
-                    if __old_opt == __new_opt {
-                        continue;
-                    }
-                    if let Some((__ov, __on)) = __old_opt {
-                        match __on {
-                            #(#rem_arms)*
-                            #[allow(unreachable_patterns)]
-                            _ => {}
+                for (&__r, &__old_opt) in &__touched_old {
+                    let __new_full = self.#best_field[__r as usize];
+                    let __old_vn = __old_opt.map(|(_, v, n)| (v, n));
+                    let __new_vn = __new_full.map(|(_, _, v, n)| (v, n));
+                    if __old_vn == __new_vn {
+                        if let (Some((__old_ts, _, _)), Some((__nc, _, __nv, __nn))) =
+                            (__old_opt, __new_full)
+                        {
+                            self.#best_field[__r as usize] = Some((__nc, __old_ts, __nv, __nn));
                         }
-                    }
-                    if let Some((__nv, __nn)) = __new_opt {
-                        match __nn {
-                            #(#add_arms)*
-                            #[allow(unreachable_patterns)]
-                            _ => {}
-                        }
+                    } else if let Some((__nc, _, __nv, __nn)) = __new_full {
+                        self.#best_field[__r as usize] =
+                            Some((__nc, self.latest_timestamp, __nv, __nn));
                     }
                 }
-                #(#apply_calls)*
+            }
+        } else {
+            let empty_uproot_flush = if uproot_only_calls.is_empty() {
+                quote! {}
+            } else {
+                quote! {
+                    else if self.uf.num_uprooted() > 0 {
+                        #(#uproot_only_calls)*
+                    }
+                }
+            };
+            quote! {
+                if !__touched_old.is_empty() {
+                    let __has_any_uproots = self.uf.num_uprooted() > 0;
+                    #(#buf_inits)*
+                    for (&__r, &__old_opt) in &__touched_old {
+                        let __new_full = self.#best_field[__r as usize];
+                        let __old_vn = __old_opt.map(|(_, v, n)| (v, n));
+                        let __new_vn = __new_full.map(|(_, _, v, n)| (v, n));
+                        if __old_vn == __new_vn {
+                            if let (Some((__old_ts, _, _)), Some((__nc, _, __nv, __nn))) =
+                                (__old_opt, __new_full)
+                            {
+                                self.#best_field[__r as usize] = Some((__nc, __old_ts, __nv, __nn));
+                            }
+                            continue;
+                        }
+                        if let Some((_, __ov, __on)) = __old_opt {
+                            match __on {
+                                #(#rem_arms)*
+                                #[allow(unreachable_patterns)]
+                                _ => {}
+                            }
+                        }
+                        if let Some((__nc, _, __nv, __nn)) = __new_full {
+                            self.#best_field[__r as usize] =
+                                Some((__nc, self.latest_timestamp, __nv, __nn));
+                            match __nn {
+                                #(#add_arms)*
+                                #[allow(unreachable_patterns)]
+                                _ => {}
+                            }
+                        }
+                    }
+                    #(#apply_calls)*
+                } #empty_uproot_flush
             }
         };
 
         blocks.extend(quote! {
             if self.#skip_best_field {
+                self.#best_needs_sync_field = false;
                 #(
                     self.#dirty_ctor_vars.best_dirty_roots.clear();
                 )*
                 self.#analysis_dirty_field.clear();
-            } else {
+            } else if !self.#pause_best_field {
+                self.#best_needs_sync_field = false;
                 let __uf_len = self.uf.#sort_uf.len();
                 if self.#best_field.len() < __uf_len {
                     self.#best_field.resize(__uf_len, None);
@@ -1287,29 +1598,31 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
                 let __prev_ts = self.#prev_ts_field;
                 let __uproot_cursor = self.#uproot_cursor_field;
                 let __uprooted_end = self.uf.#sort_uf.total_uprooted();
-                let mut __dirty_roots: Vec<u32> = Vec::new();
-                let mut __touched_old: runtime::HashMap<u32, Option<(#sort_ty, #sort_enode_ty)>> =
-                    runtime::HashMap::default();
+                let mut __dirty_roots = std::mem::take(&mut self.#dirty_scratch);
+                __dirty_roots.clear();
+                let mut __touched_old = std::mem::take(&mut self.#touched_scratch);
+                __touched_old.clear();
 
+                let mut __uproot_roots = std::mem::take(&mut self.#uproots_scratch);
+                __uproot_roots.clear();
                 if __uprooted_end > __uproot_cursor {
-                    let __uprooted_ids: Vec<u32> = self.uf.#sort_uf.uprooted_since(__uproot_cursor).to_vec();
-                    for __u in __uprooted_ids {
+                    for &__u in self.uf.#sort_uf.uprooted_since(__uproot_cursor) {
                         let __r = #find_root_u;
                         if __r != __u {
                             if let Some(__old) = self.#best_field[__u as usize].take() {
                                 if !self.cp_stack.is_empty() {
                                     self.#best_undo_field.push((__u, Some(__old)));
                                 }
-                                __touched_old.entry(__u).or_insert(Some((__old.1, __old.2)));
+                                __touched_old
+                                    .entry(__u)
+                                    .or_insert(Some((__old.1, __old.2, __old.3)));
                             }
                         }
+                        __uproot_roots.push(__r);
                         __dirty_roots.push(__r);
-                        #(
-                            self.#ctor_vars.for_each_parent_root_of(__r, &self.uf, |__pr| {
-                                __dirty_roots.push(__pr.0);
-                            });
-                        )*
                     }
+                    __uproot_roots.sort_unstable();
+                    __uproot_roots.dedup();
                 }
 
                 self.#for_each_since_fn(__prev_ts, |__val, _| {
@@ -1327,14 +1640,25 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
                 }
 
                 if !__dirty_roots.is_empty() {
+                    for &__r in &__uproot_roots {
+                        #(
+                            self.#branch_ctor_vars.for_each_parent_root_of(__r, &self.uf, |__pr| {
+                                __dirty_roots.push(__pr.0);
+                            });
+                        )*
+                    }
                     __dirty_roots.sort_unstable();
                     __dirty_roots.dedup();
 
-                    let mut __invalidated: Vec<u32> = Vec::new();
-                    let mut __child_buf: Vec<#sort_raw_ty> = Vec::with_capacity(8);
+                    let mut __invalidated = std::mem::take(&mut self.#inv_scratch);
+                    __invalidated.clear();
+                    let mut __child_buf = std::mem::take(&mut self.#child_buf_scratch);
+                    __child_buf.clear();
 
                     for &__r in &__dirty_roots {
-                        if let Some((__old_cost, __old_val, __old_node)) = self.#best_field[__r as usize] {
+                        if let Some((__old_cost, __old_ts, __old_val, __old_node)) =
+                            self.#best_field[__r as usize]
+                        {
                             let __still_live = (match __old_node {
                                 #(#live_match_arms)*
                             }) #slot_map_valid_check;
@@ -1354,7 +1678,7 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
                                             __ok = false;
                                             break;
                                         }
-                                        if let Some((__cc, _, _)) = self.#best_field[__cr as usize] {
+                                        if let Some((__cc, _, _, _)) = self.#best_field[__cr as usize] {
                                             __sum = __sum.saturating_add(__cc);
                                         } else {
                                             __ok = false;
@@ -1368,7 +1692,9 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
                                 if !self.cp_stack.is_empty() {
                                     self.#best_undo_field.push((__r, self.#best_field[__r as usize]));
                                 }
-                                __touched_old.entry(__r).or_insert(Some((__old_val, __old_node)));
+                                __touched_old
+                                    .entry(__r)
+                                    .or_insert(Some((__old_ts, __old_val, __old_node)));
                                 self.#best_field[__r as usize] = None;
                                 __invalidated.push(__r);
                             }
@@ -1380,15 +1706,17 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
                         let __dead = __invalidated[__inv_idx];
                         __inv_idx += 1;
                         #(
-                            self.#ctor_vars.for_each_parent_root_of(__dead, &self.uf, |__pr| {
+                            self.#branch_ctor_vars.for_each_parent_root_of(__dead, &self.uf, |__pr| {
                                 let __p = __pr.0;
-                                if let Some((_, __pval, __pnode)) = self.#best_field[__p as usize] {
+                                if let Some((_, __pts, __pval, __pnode)) = self.#best_field[__p as usize] {
                                     __pnode.same_sort_children(&mut __child_buf);
                                     if __child_buf.iter().any(|&__c| #find_c_r == __dead) {
                                         if !self.cp_stack.is_empty() {
                                             self.#best_undo_field.push((__p, self.#best_field[__p as usize]));
                                         }
-                                        __touched_old.entry(__p).or_insert(Some((__pval, __pnode)));
+                                        __touched_old
+                                            .entry(__p)
+                                            .or_insert(Some((__pts, __pval, __pnode)));
                                         self.#best_field[__p as usize] = None;
                                         __invalidated.push(__p);
                                         __dirty_roots.push(__p);
@@ -1398,23 +1726,32 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
                         )*
                     }
 
-                    let mut __in_worklist: Vec<bool> = vec![false; __uf_len];
-                    let mut __worklist: std::collections::VecDeque<u32> =
-                        std::collections::VecDeque::new();
-                    for __r in __dirty_roots {
-                        if !__in_worklist[__r as usize] {
-                            __in_worklist[__r as usize] = true;
+                    self.#gen_field = self.#gen_field.wrapping_add(1);
+                    if self.#gen_field == 0 {
+                        self.#wl_gen_scratch.fill(0);
+                        self.#gen_field = 1;
+                    }
+                    let __wl_tag = self.#gen_field;
+                    if self.#wl_gen_scratch.len() < __uf_len {
+                        self.#wl_gen_scratch.resize(__uf_len, 0);
+                    }
+                    let mut __wl_gen = std::mem::take(&mut self.#wl_gen_scratch);
+                    let mut __worklist = std::mem::take(&mut self.#wl_scratch);
+                    __worklist.clear();
+                    for &__r in &__dirty_roots {
+                        if __wl_gen[__r as usize] != __wl_tag {
+                            __wl_gen[__r as usize] = __wl_tag;
                             __worklist.push_back(__r);
                         }
                     }
 
                     while let Some(__r) = __worklist.pop_front() {
-                        __in_worklist[__r as usize] = false;
+                        __wl_gen[__r as usize] = 0;
                         if #find_root_r != __r {
                             continue;
                         }
                         let __prev = self.#best_field[__r as usize];
-                        let mut __cand: Option<(u64, #sort_ty, #sort_enode_ty)> = __prev;
+                        let mut __cand: Option<(u64, TimeStamp, #sort_ty, #sort_enode_ty)> = __prev;
                         let __root_id = #sort_raw_ty(__r);
                         #(
                             self.#ctor_vars.for_each_live_enode_of_root(__root_id, &self.uf, |__val, __node| {
@@ -1430,19 +1767,19 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
                                     if __cr == __r {
                                         return;
                                     }
-                                    let Some((__cc, _, _)) = self.#best_field[__cr as usize] else {
+                                    let Some((__cc, _, _, _)) = self.#best_field[__cr as usize] else {
                                         return;
                                     };
                                     __sum = __sum.saturating_add(__cc);
                                 }
                                 let __better = match __cand {
                                     None => true,
-                                    Some((__old_c, _, __old_n)) => {
+                                    Some((__old_c, _, _, __old_n)) => {
                                         __sum < __old_c || (__sum == __old_c && __node < __old_n)
                                     }
                                 };
                                 if __better {
-                                    __cand = Some((__sum, __val, __node));
+                                    __cand = Some((__sum, self.latest_timestamp, __val, __node));
                                 }
                             });
                         )*
@@ -1452,19 +1789,19 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
                             }
                             __touched_old
                                 .entry(__r)
-                                .or_insert_with(|| __prev.map(|(_, v, n)| (v, n)));
+                                .or_insert_with(|| __prev.map(|(_, ts, v, n)| (ts, v, n)));
                             self.#best_field[__r as usize] = __cand;
                             let __improved = match (__prev, __cand) {
                                 (None, Some(_)) => true,
-                                (Some((__oc, _, _)), Some((__nc, _, _))) => __nc < __oc,
+                                (Some((__oc, _, _, _)), Some((__nc, _, _, _))) => __nc < __oc,
                                 _ => false,
                             };
                             if __improved {
                                 #(
-                                    self.#ctor_vars.for_each_parent_root_of(__r, &self.uf, |__pr| {
+                                    self.#branch_ctor_vars.for_each_parent_root_of(__r, &self.uf, |__pr| {
                                         let __p = __pr.0;
-                                        if !__in_worklist[__p as usize] {
-                                            __in_worklist[__p as usize] = true;
+                                        if __wl_gen[__p as usize] != __wl_tag {
+                                            __wl_gen[__p as usize] = __wl_tag;
                                             __worklist.push_back(__p);
                                         }
                                     });
@@ -1472,12 +1809,21 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
                             }
                         }
                     }
+
+                    self.#inv_scratch = __invalidated;
+                    self.#child_buf_scratch = __child_buf;
+                    self.#wl_gen_scratch = __wl_gen;
+                    self.#wl_scratch = __worklist;
                 }
 
+                self.#uproots_scratch = __uproot_roots;
                 self.#prev_ts_field = self.latest_timestamp;
                 self.#uproot_cursor_field = __uprooted_end;
 
                 #diff_flush
+
+                self.#dirty_scratch = __dirty_roots;
+                self.#touched_scratch = __touched_old;
             }
         });
     }
@@ -1489,7 +1835,330 @@ fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
     }
 }
 
-fn codegen_aggregate_propagate(theory: &Theory) -> TokenStream {
+fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) -> TokenStream {
+    use heck::ToSnakeCase as _;
+    let sort_ty_data = &theory.types[spec.sort];
+    let sort_is_slotted = sort_ty_data.is_slotted();
+    let sort_snake = sort_ty_data.name.to_snake_case();
+    let sort_ty = ident::type_ty(sort_ty_data);
+    let sort_uf = ident::type_uf(sort_ty_data);
+    let sort_enode_ty = ident::sort_enode_ty(sort_ty_data);
+    let best_field = format_ident!("best_{sort_snake}");
+    let subst_fn = format_ident!("subst_best_{sort_snake}");
+    let subst_rec_fn = format_ident!("subst_best_{sort_snake}_rec");
+
+    let mut match_arms: Vec<TokenStream> = Vec::new();
+    for rel in &theory.relations {
+        let Some(rel) = rel.as_ref() else { continue };
+        let RelationKind::Table {
+            index_to_info,
+            extract_cost: Some(_),
+            ..
+        } = &rel.kind
+        else {
+            continue;
+        };
+        let Some((fd_info, key_columns, out_col, merge_ty)) =
+            index_to_info.iter().find_map(|info| match info {
+                IndexInfo::Fd {
+                    key_columns,
+                    value_columns,
+                    ..
+                } if value_columns.len() == 1 => {
+                    let (&oc, mt) = value_columns.iter().next().unwrap();
+                    Some((info, key_columns, oc, mt))
+                }
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        if rel.columns[out_col] != spec.sort || !matches!(merge_ty, crate::lir::MergeTy::Union) {
+            continue;
+        }
+        let has_same_sort_child = key_columns.iter().any(|&c| rel.columns[c] == spec.sort);
+        if !has_same_sort_child {
+            continue;
+        }
+        let ctor_var = ident::rel_var(rel);
+        let rel_enode_ty = ident::rel_enode_ty(rel);
+        let entry_ident = ident::index(ident::Q::Entry, fd_info);
+        let pat_vars: Vec<syn::Ident> = key_columns.iter().copied().map(ident::column).collect();
+
+        if sort_is_slotted {
+            let mut transport_stmts: Vec<TokenStream> = Vec::new();
+            let mut recurse_stmts: Vec<TokenStream> = Vec::new();
+            let mut rebuilt_args: Vec<syn::Ident> = Vec::new();
+
+            for (&c, pat_v) in key_columns.iter().zip(pat_vars.iter()) {
+                let col_ty = &theory.types[rel.columns[c]];
+                let t_var = format_ident!("__sb_t_{}", c.0);
+                if col_ty.name == "Slot" {
+                    transport_stmts.push(quote! {
+                        let #t_var = runtime::transport_slot(
+                            &mut self.uf.slots,
+                            __tmap,
+                            &mut __extras,
+                            #pat_v,
+                        );
+                    });
+                } else if col_ty.is_slotted() {
+                    transport_stmts.push(quote! {
+                        let #t_var = runtime::transport_applied(
+                            &mut self.uf.slots,
+                            __tmap,
+                            &mut __extras,
+                            #pat_v,
+                        );
+                    });
+                } else {
+                    transport_stmts.push(quote! {
+                        let #t_var = #pat_v;
+                    });
+                }
+
+                if rel.columns[c] == spec.sort {
+                    let n_var = format_ident!("__sb_n_{}", c.0);
+                    let chg_var = format_ident!("__sb_c_{}", c.0);
+                    recurse_stmts.push(quote! {
+                        let (#n_var, #chg_var) = self.#subst_rec_fn(
+                            #t_var,
+                            subs,
+                            all_closed,
+                            memo,
+                            unchanged,
+                            visiting,
+                        );
+                        __any_chg |= #chg_var;
+                    });
+                    rebuilt_args.push(n_var);
+                } else {
+                    rebuilt_args.push(t_var);
+                }
+            }
+
+            match_arms.push(quote! {
+                #sort_enode_ty::#rel_enode_ty(#(#pat_vars,)*) => {
+                    let __tmap = if __best_val.map == runtime::SlotMapId::EMPTY
+                        && __cur.map == runtime::SlotMapId::EMPTY
+                    {
+                        runtime::SlotMapId::EMPTY
+                    } else if self.uf.slots.is_identity(__best_val.map)
+                        && self.uf.slots.same_domain(__best_val.map, __cur.map)
+                    {
+                        __cur.map
+                    } else {
+                        let __inv = self.uf.slots.invert(__best_val.map);
+                        self.uf.slots.compose(__inv, __cur.map)
+                    };
+                    let mut __extras = runtime::SlotExtras::new();
+                    #(#transport_stmts)*
+                    let mut __any_chg = false;
+                    #(#recurse_stmts)*
+                    if __any_chg {
+                        let (__out,) = self.#ctor_var.#entry_ident(
+                            (#(#rebuilt_args,)*),
+                            &mut self.delta,
+                            &mut self.uf,
+                        );
+                        (__out, true)
+                    } else {
+                        (__cur, false)
+                    }
+                }
+            });
+        } else {
+            let mut recurse_stmts: Vec<TokenStream> = Vec::new();
+            let mut rebuilt_args: Vec<syn::Ident> = Vec::new();
+
+            for (&c, pat_v) in key_columns.iter().zip(pat_vars.iter()) {
+                if rel.columns[c] == spec.sort {
+                    let n_var = format_ident!("__sb_n_{}", c.0);
+                    let chg_var = format_ident!("__sb_c_{}", c.0);
+                    recurse_stmts.push(quote! {
+                        let (#n_var, #chg_var) = self.#subst_rec_fn(
+                            #pat_v,
+                            subs,
+                            memo,
+                            visiting,
+                        );
+                        __any_chg |= #chg_var;
+                    });
+                    rebuilt_args.push(n_var);
+                } else {
+                    rebuilt_args.push(pat_v.clone());
+                }
+            }
+
+            match_arms.push(quote! {
+                #sort_enode_ty::#rel_enode_ty(#(#pat_vars,)*) => {
+                    let mut __any_chg = false;
+                    #(#recurse_stmts)*
+                    if __any_chg {
+                        let (__out,) = self.#ctor_var.#entry_ident(
+                            (#(#rebuilt_args,)*),
+                            &mut self.delta,
+                            &mut self.uf,
+                        );
+                        (__out, true)
+                    } else {
+                        (__cur, false)
+                    }
+                }
+            });
+        }
+    }
+
+    if sort_is_slotted {
+        quote! {
+            /// Substitute `subs` (`&[(from, to)]`) along the current `:best` DAG of `root`,
+            /// alpha-renaming binders cleanly, preserving DAG sharing via memoization, and
+            /// reusing unchanged subtrees without allocating new e-nodes.
+            #[allow(dead_code, unreachable_pub)]
+            pub fn #subst_fn(
+                &mut self,
+                root: #sort_ty,
+                subs: &[(#sort_ty, #sort_ty)],
+            ) -> #sort_ty {
+                let root = self.uf.#sort_uf.find_applied(&mut self.uf.slots, root);
+                if subs.is_empty() {
+                    return root;
+                }
+                let mut canon_subs: Vec<(#sort_ty, #sort_ty)> = Vec::with_capacity(subs.len());
+                let mut all_closed = true;
+                for &(f, t) in subs {
+                    let cf = self.uf.#sort_uf.find_applied(&mut self.uf.slots, f);
+                    let ct = self.uf.#sort_uf.find_applied(&mut self.uf.slots, t);
+                    if cf.map != runtime::SlotMapId::EMPTY {
+                        all_closed = false;
+                    }
+                    canon_subs.push((cf, ct));
+                }
+                let mut memo: runtime::HashMap<#sort_ty, (#sort_ty, bool)> =
+                    runtime::HashMap::default();
+                let mut unchanged: runtime::HashSet<u32> = runtime::HashSet::default();
+                let mut visiting: runtime::HashSet<u32> = runtime::HashSet::default();
+                self.#subst_rec_fn(
+                    root,
+                    &canon_subs,
+                    all_closed,
+                    &mut memo,
+                    &mut unchanged,
+                    &mut visiting,
+                )
+                .0
+            }
+
+            #[allow(dead_code, unused_variables, unreachable_patterns)]
+            fn #subst_rec_fn(
+                &mut self,
+                cur: #sort_ty,
+                subs: &[(#sort_ty, #sort_ty)],
+                all_closed: bool,
+                memo: &mut runtime::HashMap<#sort_ty, (#sort_ty, bool)>,
+                unchanged: &mut runtime::HashSet<u32>,
+                visiting: &mut runtime::HashSet<u32>,
+            ) -> (#sort_ty, bool) {
+                let __cur = self.uf.#sort_uf.find_applied(&mut self.uf.slots, cur);
+                for &(__from, __to) in subs {
+                    if __cur.id == __from.id
+                        && self.uf.#sort_uf.are_equal_applied(&mut self.uf.slots, __cur, __from)
+                    {
+                        return (__to, __to != __cur);
+                    }
+                }
+                if all_closed && unchanged.contains(&__cur.id.0) {
+                    return (__cur, false);
+                }
+                if let Some(&__hit) = memo.get(&__cur) {
+                    return __hit;
+                }
+                let Some((_, _, __best_val, __best_node)) =
+                    self.#best_field.get(__cur.id.0 as usize).copied().flatten()
+                else {
+                    return (__cur, false);
+                };
+                if !visiting.insert(__cur.id.0) {
+                    return (__cur, false);
+                }
+                let __res = match __best_node {
+                    #(#match_arms)*
+                    _ => (__cur, false),
+                };
+                visiting.remove(&__cur.id.0);
+                if all_closed && !__res.1 {
+                    unchanged.insert(__cur.id.0);
+                }
+                memo.insert(__cur, __res);
+                __res
+            }
+        }
+    } else {
+        quote! {
+            /// Substitute `subs` (`&[(from, to)]`) along the current `:best` DAG of `root`,
+            /// preserving DAG sharing via memoization and reusing unchanged subtrees without
+            /// allocating new e-nodes.
+            #[allow(dead_code, unreachable_pub)]
+            pub fn #subst_fn(
+                &mut self,
+                root: #sort_ty,
+                subs: &[(#sort_ty, #sort_ty)],
+            ) -> #sort_ty {
+                let root = self.uf.#sort_uf.find(root);
+                if subs.is_empty() {
+                    return root;
+                }
+                let canon_subs: Vec<(#sort_ty, #sort_ty)> = subs
+                    .iter()
+                    .map(|&(f, t)| (self.uf.#sort_uf.find(f), self.uf.#sort_uf.find(t)))
+                    .collect();
+                let mut memo: runtime::HashMap<#sort_ty, (#sort_ty, bool)> =
+                    runtime::HashMap::default();
+                let mut visiting: runtime::HashSet<u32> = runtime::HashSet::default();
+                self.#subst_rec_fn(root, &canon_subs, &mut memo, &mut visiting).0
+            }
+
+            #[allow(dead_code, unused_variables, unreachable_patterns)]
+            fn #subst_rec_fn(
+                &mut self,
+                cur: #sort_ty,
+                subs: &[(#sort_ty, #sort_ty)],
+                memo: &mut runtime::HashMap<#sort_ty, (#sort_ty, bool)>,
+                visiting: &mut runtime::HashSet<u32>,
+            ) -> (#sort_ty, bool) {
+                let __cur = self.uf.#sort_uf.find(cur);
+                for &(__from, __to) in subs {
+                    if __cur == __from {
+                        return (__to, __to != __cur);
+                    }
+                }
+                if let Some(&__hit) = memo.get(&__cur) {
+                    return __hit;
+                }
+                let Some((_, _, _, __best_node)) =
+                    self.#best_field.get(__cur.0 as usize).copied().flatten()
+                else {
+                    return (__cur, false);
+                };
+                if !visiting.insert(__cur.0) {
+                    return (__cur, false);
+                }
+                let __res = match __best_node {
+                    #(#match_arms)*
+                    _ => (__cur, false),
+                };
+                visiting.remove(&__cur.0);
+                memo.insert(__cur, __res);
+                __res
+            }
+        }
+    }
+}
+
+fn codegen_aggregate_propagate(
+    theory: &Theory,
+    table_bit_index: &BTreeMap<crate::ids::RelationId, usize>,
+) -> TokenStream {
     if theory.aggregates.is_empty() {
         return quote! {};
     }
@@ -1736,6 +2405,9 @@ fn codegen_aggregate_propagate(theory: &Theory) -> TokenStream {
             }
         };
 
+        let dst_bit_idx = table_bit_index[&agg.target_rel];
+        let dst_w = dst_bit_idx / 64;
+        let dst_bit = 1u64 << (dst_bit_idx % 64);
         let force_check = if matches!(agg.op, crate::lir::AggregateOp::TopK { .. }) {
             use heck::ToSnakeCase as _;
             let agg_snake = dst_rel.name.to_snake_case();
@@ -1744,14 +2416,22 @@ fn codegen_aggregate_propagate(theory: &Theory) -> TokenStream {
                 let __forced = std::mem::take(&mut self.#force_field);
                 if self.#src_var.changed_last_tick() || __forced {
                     #build_rows
-                    __agg_any_changed |= self.#dst_var.sync_aggregate_rows(__agg_rows, self.latest_timestamp);
+                    if self.#dst_var.sync_aggregate_rows(__agg_rows, self.latest_timestamp) {
+                        self.populated_mask[#dst_w] |= #dst_bit;
+                        self.needs_clear_mask[#dst_w] |= #dst_bit;
+                        __agg_any_changed = true;
+                    }
                 }
             }
         } else {
             quote! {
                 if self.#src_var.changed_last_tick() {
                     #build_rows
-                    __agg_any_changed |= self.#dst_var.sync_aggregate_rows(__agg_rows, self.latest_timestamp);
+                    if self.#dst_var.sync_aggregate_rows(__agg_rows, self.latest_timestamp) {
+                        self.populated_mask[#dst_w] |= #dst_bit;
+                        self.needs_clear_mask[#dst_w] |= #dst_bit;
+                        __agg_any_changed = true;
+                    }
                 }
             }
         };
@@ -1830,6 +2510,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         .filter_map(|rel| Some(codegen_relation(rel.as_ref()?, theory)))
         .collect_vec();
 
+    let best_direct = build_best_direct_map(theory);
+
     let theory_ty = ident::theory_ty(theory);
     let default_split_tries = split_large_tries(&theory.rule_tries, MAX_BRANCH_TRIE_SIZE);
     let named_split_tries: Vec<Vec<crate::lir::RuleTrie>> = theory
@@ -1850,6 +2532,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         &theory.rule_variables,
         theory,
         &global_variables_map,
+        &best_direct,
     );
     let default_ruleset_early_skip = default_ruleset_early_skip_cond.as_ref().map_or_else(
         || quote! {},
@@ -1887,13 +2570,17 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 variable_bindings: Vec::new(),
                 global_variable_types: &theory.global_variable_types,
                 global_idx: &global_variables_map,
+                best_direct: &best_direct,
                 budgeted: false,
                 check_cap: true,
             }
             .codegen(trie);
             let helper = format_ident!("apply_rules_branch_{idx}");
-            let branch_deferred =
-                deferred_index_calls(std::slice::from_ref(trie), &theory.relations);
+            let branch_deferred = deferred_index_calls(
+                std::slice::from_ref(trie),
+                &theory.relations,
+                &best_direct,
+            );
             let invoke = if shard_cgus {
                 let shard = next_shard % NUM_CGU_SHARDS;
                 next_shard += 1;
@@ -1927,6 +2614,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 &theory.rule_variables,
                 theory,
                 &global_variables_map,
+                &best_direct,
             ) {
                 Some(cond) => quote! {
                     #cap_guard
@@ -1958,6 +2646,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     variable_bindings: Vec::new(),
                     global_variable_types: &theory.global_variable_types,
                     global_idx: &global_variables_map,
+                    best_direct: &best_direct,
                     budgeted: true,
                     check_cap: false,
                 }
@@ -2040,6 +2729,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 &plan.rule_variables,
                 theory,
                 &global_variables_map,
+                &best_direct,
             );
             let ruleset_early_skip = ruleset_early_skip_cond.as_ref().map_or_else(
                 || quote! {},
@@ -2076,13 +2766,17 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         variable_bindings: Vec::new(),
                         global_variable_types: &theory.global_variable_types,
                         global_idx: &global_variables_map,
+                        best_direct: &best_direct,
                         budgeted: false,
                         check_cap: true,
                     }
                     .codegen(trie);
                     let helper = format_ident!("{apply_fn}_branch_{idx}");
-                    let branch_deferred =
-                        deferred_index_calls(std::slice::from_ref(trie), &theory.relations);
+                    let branch_deferred = deferred_index_calls(
+                        std::slice::from_ref(trie),
+                        &theory.relations,
+                        &best_direct,
+                    );
                     let invoke = if shard_cgus {
                         let shard = next_shard % NUM_CGU_SHARDS;
                         next_shard += 1;
@@ -2116,6 +2810,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         &plan.rule_variables,
                         theory,
                         &global_variables_map,
+                        &best_direct,
                     ) {
                         Some(cond) => quote! {
                             #cap_guard
@@ -2149,6 +2844,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                             variable_bindings: Vec::new(),
                             global_variable_types: &theory.global_variable_types,
                             global_idx: &global_variables_map,
+                            best_direct: &best_direct,
                             budgeted: true,
                             check_cap: false,
                         }
@@ -2207,7 +2903,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         }
                     })
                     .collect();
-                let deferred_calls = deferred_index_calls(&plan.rule_tries, &theory.relations);
+                let deferred_calls =
+                    deferred_index_calls(&plan.rule_tries, &theory.relations, &best_direct);
                 quote! {
                     #[allow(unreachable_pub)]
                     #[inline(never)]
@@ -2295,7 +2992,13 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     let since = self.#last_run_field;
                     #ruleset_early_skip
                     self.#last_run_field = self.latest_timestamp;
+                    let __t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
                     self.#apply_fn(since #ctx_arg_pass);
+                    if let Some(__t0) = __t0 {
+                        let __dt = __t0.elapsed();
+                        self.stats.apply_time += __dt;
+                        *self.stats.ruleset_apply_time.entry(#ruleset_name).or_default() += __dt;
+                    }
                     self.canonicalize(#ctx_arg_sole)
                 }
                 #[allow(unreachable_pub)]
@@ -2308,7 +3011,13 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     self.#last_run_field = self.latest_timestamp;
                     self.match_cap = max_matches;
                     self.match_count = 0;
+                    let __t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
                     self.#apply_fn(since #ctx_arg_pass);
+                    if let Some(__t0) = __t0 {
+                        let __dt = __t0.elapsed();
+                        self.stats.apply_time += __dt;
+                        *self.stats.ruleset_apply_time.entry(#ruleset_name).or_default() += __dt;
+                    }
                     let hit_cap = max_matches != 0 && self.match_count > max_matches;
                     self.match_cap = 0;
                     self.match_count = 0;
@@ -2352,13 +3061,15 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         variable_bindings: Vec::new(),
                         global_variable_types: &theory.global_variable_types,
                         global_idx: &global_variables_map,
+                        best_direct: &best_direct,
                         budgeted: false,
                         check_cap: false,
                     }
                     .codegen(trie)
                 })
                 .collect();
-            let deferred_calls = deferred_index_calls(&plan.rule_tries, &theory.relations);
+            let deferred_calls =
+                deferred_index_calls(&plan.rule_tries, &theory.relations, &best_direct);
             quote! {
                 #[allow(unreachable_pub, unused_variables, unused_labels, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
                 pub fn #check_fn(&mut self #ctx_param_decl) -> bool {
@@ -2374,87 +3085,107 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         })
         .collect();
 
+    let table_rels: Vec<(usize, crate::ids::RelationId, &RelationData)> = theory
+        .relations
+        .iter_enumerate()
+        .filter_map(|(rel_id, rel)| {
+            let rel = rel.as_ref()?;
+            matches!(rel.kind, RelationKind::Table { .. }).then_some((rel_id, rel))
+        })
+        .enumerate()
+        .map(|(bit_idx, (rel_id, rel))| (bit_idx, rel_id, rel))
+        .collect();
+    let table_bit_index: BTreeMap<crate::ids::RelationId, usize> = table_rels
+        .iter()
+        .map(|&(bit_idx, rel_id, _)| (rel_id, bit_idx))
+        .collect();
+    let num_mask_words: usize = table_rels.len().div_ceil(64).max(1);
+
     let delta = {
         let mut delta_functions = Vec::new();
         let mut delta_fields = Vec::new();
         let mut delta_field_name = Vec::new();
 
-        for rel in &theory.relations {
-            let Some(rel) = rel.as_ref() else { continue };
-            match &rel.kind {
-                RelationKind::Global { .. }
-                | RelationKind::ExternConst { .. }
-                | RelationKind::Primitive { .. } => {}
-                RelationKind::Table {
-                    index_to_info,
-                    can_subsume,
-                    can_delete,
-                    ..
-                } => {
-                    let field = ident::delta_row(rel);
-                    let relation_ty = ident::rel_ty(rel);
-                    let insert_ident = ident::delta_insert_row(rel);
-                    delta_functions.push(quote! {
-                        pub fn #insert_ident(&mut self, x: <#relation_ty as Relation>::Row) {
-                            self.#field.push(x);
-                        }
-                    });
-                    delta_fields.push(quote! { #field : Vec<<#relation_ty as Relation>::Row>, });
-                    delta_field_name.push(field);
-
-                    if *can_subsume {
-                        let key_ty = index_to_info
-                            .iter()
-                            .find_map(|info| match info {
-                                IndexInfo::Fd { key_columns, .. } => Some(
-                                    key_columns
-                                        .iter()
-                                        .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
-                                        .collect_vec(),
-                                ),
-                                IndexInfo::NonFd { .. } => None,
-                            })
-                            .expect("subsumable table must have an FD index");
-                        let s_field = ident::delta_subsume_field(rel);
-                        let s_fn = ident::delta_subsume_row(rel);
-                        delta_functions.push(quote! {
-                            pub fn #s_fn(&mut self, x: (#(#key_ty,)*)) {
-                                self.#s_field.push(x);
-                            }
-                        });
-                        delta_fields.push(quote! { #s_field : Vec<(#(#key_ty,)*)>, });
-                        delta_field_name.push(s_field);
-                    }
-
-                    if *can_delete {
-                        let key_ty = index_to_info
-                            .iter()
-                            .find_map(|info| match info {
-                                IndexInfo::Fd { key_columns, .. } => Some(
-                                    key_columns
-                                        .iter()
-                                        .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
-                                        .collect_vec(),
-                                ),
-                                IndexInfo::NonFd { .. } => None,
-                            })
-                            .unwrap_or_else(|| {
-                                rel.columns
-                                    .iter()
-                                    .map(|ty| ident::type_ty(&theory.types[ty]))
-                                    .collect_vec()
-                            });
-                        let d_field = ident::delta_delete_field(rel);
-                        let d_fn = ident::delta_delete_row(rel);
-                        delta_functions.push(quote! {
-                            pub fn #d_fn(&mut self, x: (#(#key_ty,)*)) {
-                                self.#d_field.push(x);
-                            }
-                        });
-                        delta_fields.push(quote! { #d_field : Vec<(#(#key_ty,)*)>, });
-                        delta_field_name.push(d_field);
-                    }
+        for &(bit_idx, _, rel) in &table_rels {
+            let RelationKind::Table {
+                index_to_info,
+                can_subsume,
+                can_delete,
+                ..
+            } = &rel.kind
+            else {
+                continue;
+            };
+            let mask_w = bit_idx / 64;
+            let mask_bit = 1u64 << (bit_idx % 64);
+            let field = ident::delta_row(rel);
+            let relation_ty = ident::rel_ty(rel);
+            let insert_ident = ident::delta_insert_row(rel);
+            delta_functions.push(quote! {
+                #[inline]
+                pub fn #insert_ident(&mut self, x: <#relation_ty as Relation>::Row) {
+                    self.#field.push(x);
+                    self.insert_mask[#mask_w] |= #mask_bit;
                 }
+            });
+            delta_fields.push(quote! { #field : Vec<<#relation_ty as Relation>::Row>, });
+            delta_field_name.push(field);
+
+            if *can_subsume {
+                let key_ty = index_to_info
+                    .iter()
+                    .find_map(|info| match info {
+                        IndexInfo::Fd { key_columns, .. } => Some(
+                            key_columns
+                                .iter()
+                                .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
+                                .collect_vec(),
+                        ),
+                        IndexInfo::NonFd { .. } => None,
+                    })
+                    .expect("subsumable table must have an FD index");
+                let s_field = ident::delta_subsume_field(rel);
+                let s_fn = ident::delta_subsume_row(rel);
+                delta_functions.push(quote! {
+                    #[inline]
+                    pub fn #s_fn(&mut self, x: (#(#key_ty,)*)) {
+                        self.#s_field.push(x);
+                        self.subsume_mask[#mask_w] |= #mask_bit;
+                    }
+                });
+                delta_fields.push(quote! { #s_field : Vec<(#(#key_ty,)*)>, });
+                delta_field_name.push(s_field);
+            }
+
+            if *can_delete {
+                let key_ty = index_to_info
+                    .iter()
+                    .find_map(|info| match info {
+                        IndexInfo::Fd { key_columns, .. } => Some(
+                            key_columns
+                                .iter()
+                                .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
+                                .collect_vec(),
+                        ),
+                        IndexInfo::NonFd { .. } => None,
+                    })
+                    .unwrap_or_else(|| {
+                        rel.columns
+                            .iter()
+                            .map(|ty| ident::type_ty(&theory.types[ty]))
+                            .collect_vec()
+                    });
+                let d_field = ident::delta_delete_field(rel);
+                let d_fn = ident::delta_delete_row(rel);
+                delta_functions.push(quote! {
+                    #[inline]
+                    pub fn #d_fn(&mut self, x: (#(#key_ty,)*)) {
+                        self.#d_field.push(x);
+                        self.delete_mask[#mask_w] |= #mask_bit;
+                    }
+                });
+                delta_fields.push(quote! { #d_field : Vec<(#(#key_ty,)*)>, });
+                delta_field_name.push(d_field);
             }
         }
 
@@ -2466,18 +3197,25 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #[derive(Clone, Debug, Default)]
             #serde_attr
             pub struct #theory_delta_ty {
+                insert_mask: [u64; #num_mask_words],
+                subsume_mask: [u64; #num_mask_words],
+                delete_mask: [u64; #num_mask_words],
                 #(#delta_fields)*
             }
             #[allow(unreachable_pub)]
             impl #theory_delta_ty {
                 fn new() -> Self { Self::default() }
                 pub fn clear(&mut self) {
+                    self.insert_mask = [0u64; #num_mask_words];
+                    self.subsume_mask = [0u64; #num_mask_words];
+                    self.delete_mask = [0u64; #num_mask_words];
                     #(self.#delta_field_name.clear();)*
                 }
+                #[inline]
                 fn has_new_inserts(&self) -> bool {
-                    let mut has_new_inserts = false;
-                    #(has_new_inserts |= !self.#delta_field_name.is_empty();)*
-                    has_new_inserts
+                    self.insert_mask.iter().any(|&w| w != 0)
+                        || self.subsume_mask.iter().any(|&w| w != 0)
+                        || self.delete_mask.iter().any(|&w| w != 0)
                 }
                 #(#delta_functions)*
             }
@@ -2574,6 +3312,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     }
 
     let mut best_enode_fields: Vec<TokenStream> = Vec::new();
+    let mut best_needs_sync_idents: Vec<syn::Ident> = Vec::new();
     let mut best_enode_resets: Vec<TokenStream> = Vec::new();
     let mut best_enode_methods: Vec<TokenStream> = Vec::new();
     let mut best_cp_field_decls: Vec<TokenStream> = Vec::new();
@@ -2590,48 +3329,123 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         let sort_enode_ty = ident::sort_enode_ty(sort_ty_data);
         let best_field = format_ident!("best_{sort_snake}");
         let skip_best_field = format_ident!("skip_best_{sort_snake}");
+        let pause_best_field = format_ident!("pause_best_{sort_snake}");
+        let best_needs_sync_field = format_ident!("best_{sort_snake}_needs_sync");
+        best_needs_sync_idents.push(best_needs_sync_field.clone());
         let prev_ts_field = format_ident!("best_{sort_snake}_prev_ts");
         let uproot_cursor_field = format_ident!("best_{sort_snake}_uproot_cursor");
         let analysis_dirty_field = format_ident!("best_analysis_dirty_{sort_snake}");
         let best_undo_field = format_ident!("best_{sort_snake}_undo");
+        let dirty_scratch = format_ident!("best_{sort_snake}_dirty");
+        let touched_scratch = format_ident!("best_{sort_snake}_touched");
+        let inv_scratch = format_ident!("best_{sort_snake}_inv");
+        let child_buf_scratch = format_ident!("best_{sort_snake}_child_buf");
+        let wl_gen_scratch = format_ident!("best_{sort_snake}_wl_gen");
+        let gen_field = format_ident!("best_{sort_snake}_gen");
+        let wl_scratch = format_ident!("best_{sort_snake}_wl");
+        let uproots_scratch = format_ident!("best_{sort_snake}_uproots");
         let cp_len_field = format_ident!("best_{sort_snake}_len");
         let cp_undo_pos_field = format_ident!("best_{sort_snake}_undo_pos");
         let accessor_fn = format_ident!("best_{sort_snake}");
         let set_track_fn = format_ident!("set_track_best_{sort_snake}");
+        let pause_fn = format_ident!("pause_best_{sort_snake}");
+        let resume_fn = format_ident!("resume_best_{sort_snake}");
+        let subst_method = codegen_subst_best_method(theory, spec);
         let serde_skip_local = serde_skip();
         let find_root = if sort_ty_data.is_slotted() {
             quote! { self.uf.#sort_uf.find_root_imm(raw) }
         } else {
             quote! { self.uf.#sort_uf.find_imm(raw) }
         };
+        let mut direct_log_fields = Vec::new();
+        let mut direct_log_resets = Vec::new();
+        let mut direct_log_cp_decls = Vec::new();
+        let mut direct_log_cp_captures = Vec::new();
+        let mut direct_log_cp_restores = Vec::new();
+        for &(_, best_id) in &spec.best_rels {
+            if let Some(binfo) = best_direct.get(&best_id)
+                && !binfo.materialized
+            {
+                let log_field = &binfo.log_field;
+                let cp_log_len = format_ident!("{log_field}_len");
+                direct_log_fields.push(quote! {
+                    #log_field: Vec<(TimeStamp, u32)>,
+                });
+                direct_log_resets.push(quote! {
+                    self.#log_field.clear();
+                });
+                direct_log_cp_decls.push(quote! {
+                    #cp_log_len: usize,
+                });
+                direct_log_cp_captures.push(quote! {
+                    #cp_log_len: self.#log_field.len(),
+                });
+                direct_log_cp_restores.push(quote! {
+                    self.#log_field.truncate(cp.#cp_log_len);
+                });
+            }
+        }
         best_enode_fields.push(quote! {
-            #best_field: Vec<Option<(u64, #sort_ty, #sort_enode_ty)>>,
+            #best_field: Vec<Option<(u64, TimeStamp, #sort_ty, #sort_enode_ty)>>,
             #skip_best_field: bool,
+            #pause_best_field: bool,
+            #serde_skip_local
+            #best_needs_sync_field: bool,
             #prev_ts_field: TimeStamp,
             #uproot_cursor_field: usize,
+            #(#direct_log_fields)*
             #serde_skip_local
             #analysis_dirty_field: Vec<#sort_raw_ty>,
             #serde_skip_local
-            #best_undo_field: Vec<(u32, Option<(u64, #sort_ty, #sort_enode_ty)>)>,
+            #best_undo_field: Vec<(u32, Option<(u64, TimeStamp, #sort_ty, #sort_enode_ty)>)>,
+            #serde_skip_local
+            #dirty_scratch: Vec<u32>,
+            #serde_skip_local
+            #touched_scratch: runtime::HashMap<u32, Option<(TimeStamp, #sort_ty, #sort_enode_ty)>>,
+            #serde_skip_local
+            #inv_scratch: Vec<u32>,
+            #serde_skip_local
+            #child_buf_scratch: Vec<#sort_raw_ty>,
+            #serde_skip_local
+            #wl_gen_scratch: Vec<u32>,
+            #serde_skip_local
+            #gen_field: u32,
+            #serde_skip_local
+            #wl_scratch: std::collections::VecDeque<u32>,
+            #serde_skip_local
+            #uproots_scratch: Vec<u32>,
         });
         best_enode_resets.push(quote! {
             self.#best_field.clear();
+            self.#pause_best_field = false;
+            self.#best_needs_sync_field = false;
             self.#prev_ts_field = TimeStamp(0);
             self.#uproot_cursor_field = 0;
+            #(#direct_log_resets)*
             self.#analysis_dirty_field.clear();
             self.#best_undo_field.clear();
+            self.#dirty_scratch.clear();
+            self.#touched_scratch.clear();
+            self.#inv_scratch.clear();
+            self.#child_buf_scratch.clear();
+            self.#wl_gen_scratch.clear();
+            self.#gen_field = 0;
+            self.#wl_scratch.clear();
+            self.#uproots_scratch.clear();
         });
         best_cp_field_decls.push(quote! {
             #cp_len_field: usize,
             #prev_ts_field: TimeStamp,
             #uproot_cursor_field: usize,
             #cp_undo_pos_field: usize,
+            #(#direct_log_cp_decls)*
         });
         best_cp_captures.push(quote! {
             #cp_len_field: self.#best_field.len(),
             #prev_ts_field: self.#prev_ts_field,
             #uproot_cursor_field: self.#uproot_cursor_field,
             #cp_undo_pos_field: self.#best_undo_field.len(),
+            #(#direct_log_cp_captures)*
         });
         best_cp_commits.push(quote! {
             self.#best_undo_field.clear();
@@ -2645,6 +3459,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             self.#best_field.truncate(cp.#cp_len_field);
             self.#prev_ts_field = cp.#prev_ts_field;
             self.#uproot_cursor_field = cp.#uproot_cursor_field;
+            #(#direct_log_cp_restores)*
             self.#analysis_dirty_field.clear();
         });
         best_enode_methods.push(quote! {
@@ -2652,7 +3467,11 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #[inline]
             pub fn #accessor_fn(&self, raw: #sort_raw_ty) -> Option<(u64, #sort_ty, #sort_enode_ty)> {
                 let r = #find_root;
-                self.#best_field.get(r.0 as usize).copied().flatten()
+                self.#best_field
+                    .get(r.0 as usize)
+                    .copied()
+                    .flatten()
+                    .map(|(c, _, v, n)| (c, v, n))
             }
             #[allow(dead_code, unreachable_pub)]
             #[inline]
@@ -2661,56 +3480,33 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     self.#prev_ts_field = TimeStamp(0);
                     self.#uproot_cursor_field = 0;
                     self.#best_field.clear();
+                    #(#direct_log_resets)*
+                    self.#best_needs_sync_field = true;
                 }
                 self.#skip_best_field = !enabled;
             }
+            #[allow(dead_code, unreachable_pub)]
+            #[inline]
+            pub fn #pause_fn(&mut self) {
+                self.#pause_best_field = true;
+            }
+            #[allow(dead_code, unreachable_pub)]
+            #[inline]
+            pub fn #resume_fn(&mut self) {
+                if self.#pause_best_field {
+                    self.#pause_best_field = false;
+                    self.#best_needs_sync_field = true;
+                }
+            }
+            #subst_method
         });
     }
 
     let canonicalize = {
-        let (relation_ident, delta_row) = theory
-            .relations
+        let relation_ident: Vec<_> = table_rels
             .iter()
-            .filter_map(|rel| {
-                let rel = rel.as_ref()?;
-                match &rel.kind {
-                    RelationKind::Table { .. } => {
-                        Some((ident::rel_var(rel), ident::delta_row(rel)))
-                    }
-                    RelationKind::Primitive { .. }
-                    | RelationKind::ExternConst { .. }
-                    | RelationKind::Global { .. } => None,
-                }
-            })
-            .collect_vecs();
-
-        let (subsumable_rel_ident, subsumable_delta_field) = theory
-            .relations
-            .iter()
-            .filter_map(|rel| {
-                let rel = rel.as_ref()?;
-                match &rel.kind {
-                    RelationKind::Table {
-                        can_subsume: true, ..
-                    } => Some((ident::rel_var(rel), ident::delta_subsume_field(rel))),
-                    _ => None,
-                }
-            })
-            .collect_vecs();
-
-        let (deletable_rel_ident, deletable_delta_field) = theory
-            .relations
-            .iter()
-            .filter_map(|rel| {
-                let rel = rel.as_ref()?;
-                match &rel.kind {
-                    RelationKind::Table {
-                        can_delete: true, ..
-                    } => Some((ident::rel_var(rel), ident::delta_delete_field(rel))),
-                    _ => None,
-                }
-            })
-            .collect_vecs();
+            .map(|&(_, _, rel)| ident::rel_var(rel))
+            .collect();
 
         let types_used_in_global_variables = theory
             .global_variable_types
@@ -2742,27 +3538,186 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             .map(|ty| ident::type_global(ty))
             .collect_vec();
 
-        let fd_delta_row: Vec<_> = theory
-            .relations
-            .iter()
-            .filter_map(|rel| {
-                let rel = rel.as_ref()?;
-                let RelationKind::Table { index_to_info, .. } = &rel.kind else {
-                    return None;
-                };
-                let has_fd = index_to_info
-                    .iter()
-                    .any(|info| matches!(info, IndexInfo::Fd { .. }));
-                has_fd.then(|| ident::delta_row(rel))
+        let mut clear_new_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
+        let mut subsume_raw_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
+        let mut update_begin_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
+        let mut update_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
+        let mut fd_clear_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
+        let mut subsume_deferred_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
+        let mut delete_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
+        let mut finalize_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
+        let mut has_new_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
+
+        let mut fd_rel_mask = vec![0u64; num_mask_words];
+        let mut analysis_target_mask = vec![0u64; num_mask_words];
+        let mut agg_src_mask = vec![0u64; num_mask_words];
+        let mut sort_rel_masks: BTreeMap<TypeId, Vec<u64>> = BTreeMap::new();
+
+        for &(bit_idx, _, rel) in &table_rels {
+            let w = bit_idx / 64;
+            let b = (bit_idx % 64) as u32;
+            let bit = 1u64 << b;
+            let rel_var = ident::rel_var(rel);
+            let d_row = ident::delta_row(rel);
+            let RelationKind::Table {
+                index_to_info,
+                can_subsume,
+                can_delete,
+                is_analysis_target,
+                is_aggregate_target,
+                is_aggregate_source,
+                ..
+            } = &rel.kind
+            else {
+                continue;
+            };
+
+            clear_new_arms[w].push(quote! { #b => self.#rel_var.clear_new(), });
+            update_begin_arms[w].push(quote! {
+                #b => self.#rel_var.update_begin(&mut self.delta.#d_row, &mut self.uf, ctx, self.latest_timestamp),
+            });
+            update_arms[w].push(quote! {
+                #b => {
+                    progress |= self.#rel_var.update(&mut self.delta.#d_row, &mut self.uf, ctx, self.latest_timestamp);
+                }
+            });
+            finalize_arms[w].push(quote! {
+                #b => self.#rel_var.update_finalize(&mut self.delta.#d_row, &mut self.uf, ctx, self.latest_timestamp),
+            });
+            has_new_arms[w].push(quote! {
+                #b => {
+                    changed |= self.#rel_var.has_new();
+                }
+            });
+
+            if *can_subsume {
+                let s_field = ident::delta_subsume_field(rel);
+                subsume_raw_arms[w].push(quote! {
+                    #b => self.#rel_var.apply_subsumes_raw(&mut self.delta.#s_field),
+                });
+                subsume_deferred_arms[w].push(quote! {
+                    #b => self.#rel_var.apply_subsumes_deferred(&mut self.uf),
+                });
+            }
+            if *can_delete {
+                let d_field = ident::delta_delete_field(rel);
+                delete_arms[w].push(quote! {
+                    #b => {
+                        any_deleted |= self.#rel_var.apply_deletes(&mut self.delta.#d_field, &mut self.uf);
+                    }
+                });
+            }
+            let has_fd = index_to_info
+                .iter()
+                .any(|info| matches!(info, IndexInfo::Fd { .. }));
+            if has_fd {
+                fd_rel_mask[w] |= bit;
+                fd_clear_arms[w].push(quote! { #b => self.delta.#d_row.clear(), });
+            }
+            if *is_analysis_target {
+                analysis_target_mask[w] |= bit;
+            }
+            if *is_aggregate_source {
+                agg_src_mask[w] |= bit;
+            }
+            if !*is_aggregate_target {
+                for &col_ty in rel.columns.iter() {
+                    if theory.types[col_ty].is_eclass() {
+                        sort_rel_masks
+                            .entry(col_ty)
+                            .or_insert_with(|| vec![0u64; num_mask_words])[w] |= bit;
+                    }
+                }
+            }
+        }
+
+        let uf_sorts_with_masks: Vec<(syn::Ident, syn::Ident, Vec<u64>)> = theory
+            .types
+            .iter_enumerate()
+            .filter_map(|(ty_id, ty)| {
+                ty.is_eclass().then(|| {
+                    let uf = ident::type_uf(ty);
+                    let seen_var = format_ident!("__seen_uprooted_{}", ty_id.0);
+                    let mask = sort_rel_masks
+                        .get(&ty_id)
+                        .cloned()
+                        .unwrap_or_else(|| vec![0u64; num_mask_words]);
+                    (uf, seen_var, mask)
+                })
             })
             .collect();
+        let seen_uprooted_inits: Vec<TokenStream> = uf_sorts_with_masks
+            .iter()
+            .map(|(_, seen_var, _)| quote! { let mut #seen_var: usize = 0; })
+            .collect();
+        let collect_iter_mask_stmts: Vec<TokenStream> = uf_sorts_with_masks
+            .iter()
+            .map(|(uf, seen_var, mask)| {
+                let mask_lits: Vec<u64> = mask.clone();
+                let or_words: Vec<TokenStream> = mask_lits
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &v)| v != 0)
+                    .map(|(wi, &v)| quote! { __iter_mask[#wi] |= #v; })
+                    .collect();
+                quote! {
+                    {
+                        let __cur_u = self.uf.#uf.num_uprooted();
+                        if __cur_u != #seen_var {
+                            #seen_var = __cur_u;
+                            #(#or_words)*
+                        }
+                    }
+                }
+            })
+            .collect();
+        let check_more_uproots_stmts: Vec<TokenStream> = uf_sorts_with_masks
+            .iter()
+            .map(|(uf, seen_var, _)| {
+                quote! { __more_uproots |= self.uf.#uf.num_uprooted() != #seen_var; }
+            })
+            .collect();
+
+        let prev_clear_ident = format_ident!("__prev_clear");
+        let sm_ident = format_ident!("__sm");
+        let im_ident = format_ident!("__im");
+        let iter_mask_ident = format_ident!("__iter_mask");
+        let fd_clear_mask_ident = format_ident!("__fd_clear_mask");
+        let def_sm_ident = format_ident!("__deferred_subsume_mask");
+        let dm_ident = format_ident!("__dm");
+        let finalize_mask_ident = format_ident!("__finalize_mask");
+
+        let dispatch_clear_new = emit_mask_dispatch(&prev_clear_ident, &clear_new_arms);
+        let dispatch_subsume_raw = emit_mask_dispatch(&sm_ident, &subsume_raw_arms);
+        let dispatch_update_begin = emit_mask_dispatch(&im_ident, &update_begin_arms);
+        let dispatch_update = emit_mask_dispatch(&iter_mask_ident, &update_arms);
+        let dispatch_fd_clear = emit_mask_dispatch(&fd_clear_mask_ident, &fd_clear_arms);
+        let dispatch_subsume_deferred = emit_mask_dispatch(&def_sm_ident, &subsume_deferred_arms);
+        let dispatch_delete = emit_mask_dispatch(&dm_ident, &delete_arms);
+        let dispatch_finalize = emit_mask_dispatch(&finalize_mask_ident, &finalize_arms);
+        let dispatch_has_new = emit_mask_dispatch(&finalize_mask_ident, &has_new_arms);
+
+        let mark_analysis_targets: Vec<TokenStream> = analysis_target_mask
+            .iter()
+            .enumerate()
+            .filter(|&(_, &v)| v != 0)
+            .map(|(wi, &v)| {
+                quote! {
+                    self.populated_mask[#wi] |= #v;
+                    __touched_mask[#wi] |= #v;
+                }
+            })
+            .collect();
+        let fd_mask_words: Vec<u64> = fd_rel_mask;
+        let agg_src_mask_words: Vec<u64> = agg_src_mask;
 
         let confluent_analysis_rels: BTreeSet<_> =
             theory.confluents.iter().map(|c| c.analysis_rel).collect();
         let analysis_propagate = codegen_analysis_propagate(theory, &confluent_analysis_rels);
         let (confluent_snapshots, confluent_propagate) = codegen_confluent_propagate(theory);
-        let best_enode_propagate = codegen_best_enode_propagate(theory);
-        let aggregate_propagate = codegen_aggregate_propagate(theory);
+        let best_enode_propagate =
+            codegen_best_enode_propagate(theory, &best_direct, &table_bit_index);
+        let aggregate_propagate = codegen_aggregate_propagate(theory, &table_bit_index);
         let inner_settle_body = if theory.confluents.is_empty() {
             let call_analyses = if theory.analyses.is_empty() {
                 quote! {}
@@ -2796,29 +3751,64 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 quote! { self.settle_analyses(#ctx_arg_sole); }
             };
             quote! {
+                let mut __touched_mask = [0u64; #num_mask_words];
+                #(#seen_uprooted_inits)*
+
                 // apply explicit subsumes on raw pre-uproot keys so cross-key merges stay live-wins
-                #(self.#subsumable_rel_ident.apply_subsumes_raw(&mut self.delta.#subsumable_delta_field);)*
+                let __sm = self.delta.subsume_mask;
+                self.delta.subsume_mask = [0u64; #num_mask_words];
+                for __wi in 0..#num_mask_words {
+                    __touched_mask[__wi] |= __sm[__wi];
+                }
+                #dispatch_subsume_raw
 
                 // initial
-                #(self.#relation_ident.update_begin(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
+                let __im = self.delta.insert_mask;
+                self.delta.insert_mask = [0u64; #num_mask_words];
+                for __wi in 0..#num_mask_words {
+                    self.populated_mask[__wi] |= __im[__wi];
+                    __touched_mask[__wi] |= __im[__wi];
+                }
+                #dispatch_update_begin
 
                 // fixpoint
                 loop {
+                    let mut __iter_mask = [0u64; #num_mask_words];
+                    #(#collect_iter_mask_stmts)*
+                    let mut __any_active = false;
+                    for __wi in 0..#num_mask_words {
+                        __iter_mask[__wi] &= self.populated_mask[__wi];
+                        __any_active |= __iter_mask[__wi] != 0;
+                    }
                     let mut progress = false;
-                    #(progress |= self.#relation_ident.update(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
+                    if __any_active {
+                        for __wi in 0..#num_mask_words {
+                            __touched_mask[__wi] |= __iter_mask[__wi];
+                        }
+                        #dispatch_update
+                    }
                     progress |= self.uf.canonicalize_containers();
-                    if !progress {
+                    let mut __more_uproots = false;
+                    #(#check_more_uproots_stmts)*
+                    if !progress && !__more_uproots {
                         break;
                     }
                 }
 
                 // apply deferred subsumes (for rows inserted+subsumed in this tick) and deletes before finalizing new/all
-                #(self.#subsumable_rel_ident.apply_subsumes_deferred(&mut self.uf);)*
+                let __deferred_subsume_mask = __sm;
+                #dispatch_subsume_deferred
                 let mut any_deleted = false;
-                #(any_deleted |= self.#deletable_rel_ident.apply_deletes(&mut self.delta.#deletable_delta_field, &mut self.uf);)*
+                let __dm = self.delta.delete_mask;
+                self.delta.delete_mask = [0u64; #num_mask_words];
+                for __wi in 0..#num_mask_words {
+                    __touched_mask[__wi] |= __dm[__wi];
+                }
+                #dispatch_delete
 
                 // eager e-class analyses
                 #call_analyses
+                #(#mark_analysis_targets)*
             }
         } else {
             let call_settle = if shard_cgus {
@@ -2873,32 +3863,73 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 quote! { self.settle_analyses_and_confluents(__hook_iter < 15 #ctx_arg_pass) }
             };
             quote! {
+                let mut __touched_mask = [0u64; #num_mask_words];
+                #(#seen_uprooted_inits)*
                 let mut any_deleted = false;
                 for __hook_iter in 0..16usize {
                     // apply explicit subsumes on raw pre-uproot keys so cross-key merges stay live-wins
-                    #(self.#subsumable_rel_ident.apply_subsumes_raw(&mut self.delta.#subsumable_delta_field);)*
+                    let __sm = self.delta.subsume_mask;
+                    self.delta.subsume_mask = [0u64; #num_mask_words];
+                    for __wi in 0..#num_mask_words {
+                        __touched_mask[__wi] |= __sm[__wi];
+                    }
+                    #dispatch_subsume_raw
 
                     // initial
-                    #(self.#relation_ident.update_begin(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
+                    let __im = self.delta.insert_mask;
+                    self.delta.insert_mask = [0u64; #num_mask_words];
+                    for __wi in 0..#num_mask_words {
+                        self.populated_mask[__wi] |= __im[__wi];
+                        __touched_mask[__wi] |= __im[__wi];
+                    }
+                    #dispatch_update_begin
 
                     // fixpoint
+                    let mut __uprooted_in_iter = [0u64; #num_mask_words];
                     loop {
+                        let mut __iter_mask = [0u64; #num_mask_words];
+                        #(#collect_iter_mask_stmts)*
+                        let mut __any_active = false;
+                        for __wi in 0..#num_mask_words {
+                            __iter_mask[__wi] &= self.populated_mask[__wi];
+                            __any_active |= __iter_mask[__wi] != 0;
+                        }
                         let mut progress = false;
-                        #(progress |= self.#relation_ident.update(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
+                        if __any_active {
+                            for __wi in 0..#num_mask_words {
+                                __touched_mask[__wi] |= __iter_mask[__wi];
+                                __uprooted_in_iter[__wi] |= __iter_mask[__wi];
+                            }
+                            #dispatch_update
+                        }
                         progress |= self.uf.canonicalize_containers();
-                        if !progress {
+                        let mut __more_uproots = false;
+                        #(#check_more_uproots_stmts)*
+                        if !progress && !__more_uproots {
                             break;
                         }
                     }
 
                     // FD tables have already consumed their delta rows; clear them before confluent hooks push new ones.
-                    #(self.delta.#fd_delta_row.clear();)*
+                    const __FD_REL_MASK: [u64; #num_mask_words] = [#(#fd_mask_words),*];
+                    let mut __fd_clear_mask = [0u64; #num_mask_words];
+                    for __wi in 0..#num_mask_words {
+                        __fd_clear_mask[__wi] = (__im[__wi] | __uprooted_in_iter[__wi]) & __FD_REL_MASK[__wi];
+                    }
+                    #dispatch_fd_clear
 
                     // apply deferred subsumes and deletes before analysis/confluent hooks
-                    #(self.#subsumable_rel_ident.apply_subsumes_deferred(&mut self.uf);)*
-                    #(any_deleted |= self.#deletable_rel_ident.apply_deletes(&mut self.delta.#deletable_delta_field, &mut self.uf);)*
+                    let __deferred_subsume_mask = __sm;
+                    #dispatch_subsume_deferred
+                    let __dm = self.delta.delete_mask;
+                    self.delta.delete_mask = [0u64; #num_mask_words];
+                    for __wi in 0..#num_mask_words {
+                        __touched_mask[__wi] |= __dm[__wi];
+                    }
+                    #dispatch_delete
 
                     let __confluent_hook_fired = #call_settle;
+                    #(#mark_analysis_targets)*
                     if !__confluent_hook_fired {
                         break;
                     }
@@ -2917,6 +3948,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     &plan.rule_variables,
                     theory,
                     &global_variables_map,
+                    &best_direct,
                 )
                 .unwrap_or_else(|| quote! { true });
                 quote! {
@@ -2924,7 +3956,12 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         let since = self.#last_run_field;
                         if #cond {
                             self.#last_run_field = self.latest_timestamp;
+                            let __t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
                             self.#apply_fn(since #ctx_arg_pass);
+                            if let Some(__t0) = __t0 {
+                                let __dt = __t0.elapsed();
+                                self.stats.confluent_time += __dt;
+                            }
                             __confluent_fired = true;
                         }
                     }
@@ -2971,29 +4008,58 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #[inline(never)]
             fn canonicalize_once(&mut self #ctx_param_decl) -> bool {
                 #ctx_local_bind
+                let __canon_t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
                 if runtime::STATS_ENABLED {
                     self.stats.canonicalize_calls += 1;
                 }
                 let has_pending_globals = false #(|| self.#global_type.has_pending())*;
                 let has_pending_agg = false #(|| self.#agg_force_sync_idents)*;
-                if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals && !has_pending_agg {
+                let has_pending_best = false #(|| self.#best_needs_sync_idents)*;
+                if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals && !has_pending_agg && !has_pending_best {
                     return false;
                 }
                 self.latest_timestamp.0 += 1;
-                #(self.#relation_ident.clear_new();)*
+                let __prev_clear = self.needs_clear_mask;
+                self.needs_clear_mask = [0u64; #num_mask_words];
+                #dispatch_clear_new
 
+                let __settle_t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
                 #inner_settle_body
+                if let Some(__t) = __settle_t0 {
+                    self.stats.settle_time += __t.elapsed();
+                }
 
                 // finalize
-                #(self.#relation_ident.update_finalize(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
+                const __AGG_SRC_MASK: [u64; #num_mask_words] = [#(#agg_src_mask_words),*];
+                let mut __finalize_mask = [0u64; #num_mask_words];
+                for __wi in 0..#num_mask_words {
+                    __finalize_mask[__wi] = __touched_mask[__wi] | (__prev_clear[__wi] & __AGG_SRC_MASK[__wi]);
+                    self.needs_clear_mask[__wi] |= __finalize_mask[__wi];
+                }
+                let __fin_t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
+                #dispatch_finalize
+                if let Some(__t) = __fin_t0 {
+                    self.stats.finalize_time += __t.elapsed();
+                }
 
                 #(#global_type_update_stmts)*
                 let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
+                let __best_t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
                 #best_enode_propagate
+                if let Some(__t) = __best_t0 {
+                    self.stats.best_sync_time += __t.elapsed();
+                }
+                let __agg_t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
                 #aggregate_propagate
+                if let Some(__t) = __agg_t0 {
+                    self.stats.aggregate_time += __t.elapsed();
+                }
                 #( changed |= self.#global_type.update_finalize(self.latest_timestamp); )*
-                #( changed |= self.#relation_ident.has_new(); )*
+                #dispatch_has_new
                 self.uf.reset_num_uprooted();
+                if let Some(__t) = __canon_t0 {
+                    self.stats.canonicalize_time += __t.elapsed();
+                }
                 if runtime::STATS_ENABLED && changed {
                     self.stats.canonicalize_changed += 1;
                 }
@@ -3023,6 +4089,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 #(let _ = self.strings.intern_str(#init_strings);)*
                 #(self.#global_type.clear();)*
                 #(self.#relation_ident.clear();)*
+                self.populated_mask = [0u64; #num_mask_words];
+                self.needs_clear_mask = [0u64; #num_mask_words];
                 #(#agg_limit_resets)*
                 #(#best_enode_resets)*
                 self.match_cap = 0;
@@ -3109,22 +4177,48 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         })
         .collect();
 
-    let rel_release_methods: Vec<TokenStream> = theory
-        .relations
+    let rel_release_methods: Vec<TokenStream> = table_rels
         .iter()
-        .flatten()
-        .filter(|rel| matches!(rel.kind, RelationKind::Table { .. }))
-        .map(|rel| {
+        .map(|&(bit_idx, _, rel)| {
             use heck::ToSnakeCase as _;
             let snake = rel.name.to_snake_case();
             let fn_ident = format_ident!("release_{snake}");
             let rel_field = ident::rel_var(rel);
             let delta_field = ident::delta_row(rel);
+            let mask_w = bit_idx / 64;
+            let clear_bit = !(1u64 << (bit_idx % 64));
+            let RelationKind::Table {
+                can_subsume,
+                can_delete,
+                ..
+            } = &rel.kind
+            else {
+                unreachable!()
+            };
+            let clear_subsume = if *can_subsume {
+                let sf = ident::delta_subsume_field(rel);
+                quote! { self.delta.#sf.clear(); }
+            } else {
+                quote! {}
+            };
+            let clear_delete = if *can_delete {
+                let df = ident::delta_delete_field(rel);
+                quote! { self.delta.#df.clear(); }
+            } else {
+                quote! {}
+            };
             quote! {
                 #[allow(dead_code, unreachable_pub)]
                 pub fn #fn_ident(&mut self) {
                     self.#rel_field.release();
                     self.delta.#delta_field.clear();
+                    #clear_subsume
+                    #clear_delete
+                    self.delta.insert_mask[#mask_w] &= #clear_bit;
+                    self.delta.subsume_mask[#mask_w] &= #clear_bit;
+                    self.delta.delete_mask[#mask_w] &= #clear_bit;
+                    self.populated_mask[#mask_w] &= #clear_bit;
+                    self.needs_clear_mask[#mask_w] &= #clear_bit;
                 }
             }
         })
@@ -3525,6 +4619,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #(#cp_global_decls)*
             #(#agg_cp_field_decls)*
             #(#best_cp_field_decls)*
+            populated_mask: [u64; #num_mask_words],
+            needs_clear_mask: [u64; #num_mask_words],
         }
 
         #[allow(unreachable_pub, unnameable_types)]
@@ -3541,6 +4637,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             pub strings: StringIntern,
             #(#global_variable_fields)*
             #(pub #stored_relations: #stored_relation_types,)*
+            populated_mask: [u64; #num_mask_words],
+            needs_clear_mask: [u64; #num_mask_words],
             #(#agg_limit_fields)*
             #(#best_enode_fields)*
             #serde_skip_attr
@@ -3644,6 +4742,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     #(#cp_global_fields: self.#cp_global_fields.clone(),)*
                     #(#agg_cp_captures)*
                     #(#best_cp_captures)*
+                    populated_mask: self.populated_mask,
+                    needs_clear_mask: self.needs_clear_mask,
                 });
                 self.uf.checkpoint();
                 #(self.#stored_relations.checkpoint(cp_ts);)*
@@ -3681,6 +4781,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 #(self.#named_ruleset_last_run_fields = cp.#named_ruleset_last_run_fields;)*
                 #(#agg_cp_restores)*
                 #(#best_cp_restores)*
+                self.populated_mask = cp.populated_mask;
+                self.needs_clear_mask = cp.needs_clear_mask;
                 self.match_cap = 0;
                 self.match_count = 0;
                 true
@@ -4111,41 +5213,16 @@ fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
         let ty_data = &theory.types[type_id];
         let sort_ty = ident::type_ty(ty_data);
         let sort_raw_ty = ident::type_raw_ty(ty_data);
-        let sort_uf = ident::type_uf(ty_data);
         let sort_enode_ty = ident::sort_enode_ty(ty_data);
         let for_each_fn = ident::sort_for_each_enode(ty_data);
         let for_each_since_fn = format_ident!("{for_each_fn}_since");
         let count_fn = ident::sort_enode_count(ty_data);
-        let extract_pareto_fn = {
-            use heck::ToSnakeCase as _;
-            let snake = ty_data.name.to_snake_case();
-            format_ident!("extract_pareto_{snake}")
-        };
-        let find_root_expr = if ty_data.is_slotted() {
-            quote! { self.uf.#sort_uf.find_root_imm(val.id).0 as usize }
-        } else {
-            quote! { self.uf.#sort_uf.find_imm(val).0 as usize }
-        };
-        let find_child_root_expr = if ty_data.is_slotted() {
-            quote! { self.uf.#sort_uf.find_root_imm(c).0 as usize }
-        } else {
-            quote! { self.uf.#sort_uf.find_imm(c).0 as usize }
-        };
         let dangling_method = if ty_data.is_slotted() {
             quote! {
                 pub fn has_dangling_slot(&self, slots: &runtime::SlotMapArena, val_map: runtime::SlotMapId) -> bool {
                     match *self {
                         #dangling_arms
                     }
-                }
-            }
-        } else {
-            quote! {}
-        };
-        let pareto_dangling_skip = if ty_data.is_slotted() {
-            quote! {
-                if node.has_dangling_slot(&self.uf.slots, val.map) {
-                    return;
                 }
             }
         } else {
@@ -4183,65 +5260,6 @@ fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
             ) {
                 let latest = self.latest_timestamp;
                 #(self.#rel_vars.for_each_enode_since(since, latest, &mut f);)*
-            }
-            #[allow(dead_code, unreachable_pub)]
-            pub fn #extract_pareto_fn<const K: usize>(
-                &self,
-                mut cost_fn: impl FnMut(#sort_ty, #sort_enode_ty) -> runtime::ParetoCost2D,
-            ) -> Vec<runtime::ParetoFrontier<(#sort_ty, #sort_enode_ty, runtime::ParetoChoice), K>> {
-                let n = self.uf.#sort_uf.len();
-                let mut frontiers: Vec<
-                    runtime::ParetoFrontier<(#sort_ty, #sort_enode_ty, runtime::ParetoChoice), K>,
-                > = (0..n).map(|_| runtime::ParetoFrontier::new()).collect();
-                let mut enodes: Vec<(usize, #sort_ty, #sort_enode_ty, runtime::ParetoCost2D)> =
-                    Vec::new();
-                self.#for_each_fn(|val, node| {
-                    #pareto_dangling_skip
-                    let root = #find_root_expr;
-                    let base = cost_fn(val, node);
-                    if base != runtime::ParetoCost2D::MAX {
-                        enodes.push((root, val, node, base));
-                    }
-                });
-                let mut child_ids: Vec<#sort_raw_ty> = Vec::with_capacity(8);
-                let mut child_cost_vecs: Vec<Vec<runtime::ParetoCost2D>> = Vec::with_capacity(8);
-                let mut combined: runtime::ParetoFrontier<runtime::ParetoChoice, K> =
-                    runtime::ParetoFrontier::new();
-                let max_iters = n.saturating_mul(2).max(16);
-                for _ in 0..max_iters {
-                    let mut changed = false;
-                    for &(root, val, node, base) in &enodes {
-                        node.same_sort_children(&mut child_ids);
-                        if child_ids.is_empty() {
-                            changed |= frontiers[root].insert(base, (val, node, runtime::ParetoChoice::EMPTY));
-                            continue;
-                        }
-                        let mut all_ready = true;
-                        child_cost_vecs.clear();
-                        for &c in &child_ids {
-                            let cr = #find_child_root_expr;
-                            let f = &frontiers[cr];
-                            if f.is_empty() {
-                                all_ready = false;
-                                break;
-                            }
-                            child_cost_vecs.push(f.entries().iter().map(|&(cost, _)| cost).collect());
-                        }
-                        if !all_ready {
-                            continue;
-                        }
-                        let slices: Vec<&[runtime::ParetoCost2D]> =
-                            child_cost_vecs.iter().map(Vec::as_slice).collect();
-                        runtime::combine_pareto_children(base, &slices, &mut combined);
-                        for &(total_cost, choice) in combined.entries() {
-                            changed |= frontiers[root].insert(total_cost, (val, node, choice));
-                        }
-                    }
-                    if !changed {
-                        break;
-                    }
-                }
-                frontiers
             }
             #[allow(dead_code, unreachable_pub)]
             pub fn #count_fn(&self) -> usize {
@@ -4372,17 +5390,16 @@ fn codegen_schedule(
             }
         }
         crate::lir::Schedule::Clear(rels) => {
+            use heck::ToSnakeCase as _;
             let clears = rels.iter().filter_map(|&name| {
                 let rel = theory
                     .relations
                     .iter()
                     .flatten()
                     .find(|r| r.name == name && matches!(r.kind, RelationKind::Table { .. }))?;
-                let rel_field = ident::rel_var(rel);
-                let delta_field = ident::delta_row(rel);
+                let release_fn = format_ident!("release_{}", rel.name.to_snake_case());
                 Some(quote! {
-                    #receiver.#rel_field.release();
-                    #receiver.delta.#delta_field.clear();
+                    #receiver.#release_fn();
                 })
             });
             quote! {

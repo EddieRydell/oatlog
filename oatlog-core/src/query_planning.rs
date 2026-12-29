@@ -209,6 +209,18 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                         uses.insert(relation.columns.enumerate().collect::<BTreeSet<ColumnId>>());
                 }
 
+                let col_is_eclass: Vec<bool> = relation
+                    .columns
+                    .iter()
+                    .map(|&ty_id| {
+                        !matches!(theory.types[ty_id].kind, hir::TypeKind::Primitive { .. })
+                    })
+                    .collect();
+                let col_is_slot: Vec<bool> = relation
+                    .columns
+                    .iter()
+                    .map(|&ty_id| theory.types[ty_id].name == "Slot")
+                    .collect();
                 let (use_assignment, indexes): (
                     BTreeMap<BTreeSet<ColumnId>, IndexId>,
                     TVec<IndexId, lir::IndexInfo>,
@@ -216,6 +228,8 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                     relation.columns.len(),
                     uses.to_set(),
                     relation.implicit_rules.inner(),
+                    &col_is_eclass,
+                    &col_is_slot,
                 );
 
                 let lir_relation = lir::RelationData::new_table(

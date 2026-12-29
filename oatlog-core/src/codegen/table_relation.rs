@@ -3649,7 +3649,7 @@ fn per_index(
             let entry_ident = ident::index(ident::Q::Entry, index);
             let check_ident = ident::index_check(key_columns);
             let check_old_ident = ident::index_check_old(key_columns);
-            let relation_delta = ident::delta_row(rel);
+            let relation_insert = ident::delta_insert_row(rel);
 
             let check_fns = generate_check_value_subsets.iter().map(|check_value_subset| {
                 assert!(!check_value_subset.is_empty());
@@ -3744,7 +3744,7 @@ fn per_index(
                         #entry_canon_comm
                         #entry_lookup
                         #(let #val = #entry_make_value;)*
-                        delta.#relation_delta.push((#(#all,)*));
+                        delta.#relation_insert((#(#all,)*));
                         (#(#val,)*)
                     }
                 }

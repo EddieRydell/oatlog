@@ -1945,7 +1945,7 @@ pub(crate) fn codegen_slotted_table_relation(
             let entry_ident = ident::index(ident::Q::Entry, fd_info);
             let check_ident = ident::index_check(key_columns);
             let check_old_ident = ident::index_check_old(key_columns);
-            let relation_delta = ident::delta_row(rel);
+            let relation_insert = ident::delta_insert_row(rel);
 
             // Merge & project logic for each value column (slotted Union, regular Symbolic Union, Panic, Lattice).
             let merge_stmts: TokenStream = value_columns
@@ -3119,6 +3119,40 @@ pub(crate) fn codegen_slotted_table_relation(
                             .collect();
                         quote! { (false #(|| #checks)*) }
                     };
+                    let parent_root_body_sub = if same_sort_key_cols.is_empty() {
+                        quote! {}
+                    } else {
+                        quote! {
+                            if self.#field_ident.is_empty() {
+                                return;
+                            }
+                            for __key in self.child_parents.iter(child_raw) {
+                                let (#(#key_ident,)*) = __key;
+                                if #key_touches_child {
+                                    if let Some(&(value, _ts, false,)) = self.#field_ident.get(&__key) {
+                                        f(#find_val_root);
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let parent_root_body_plain = if same_sort_key_cols.is_empty() {
+                        quote! {}
+                    } else {
+                        quote! {
+                            if self.#field_ident.is_empty() {
+                                return;
+                            }
+                            for __key in self.child_parents.iter(child_raw) {
+                                let (#(#key_ident,)*) = __key;
+                                if #key_touches_child {
+                                    if let Some(&(value, _ts,)) = self.#field_ident.get(&__key) {
+                                        f(#find_val_root);
+                                    }
+                                }
+                            }
+                        }
+                    };
                     if can_subsume {
                         quote! {
                             #[allow(dead_code)]
@@ -3135,30 +3169,30 @@ pub(crate) fn codegen_slotted_table_relation(
                                 uf: &Unification,
                                 mut f: impl FnMut(#out_ty, #sort_enode_ty),
                             ) {
-                                for __key in self.child_parents.iter(root.0) {
+                                if self.#field_ident.is_empty() {
+                                    return;
+                                }
+                                let child_raw = root.0;
+                                for __key in self.child_parents.iter(child_raw) {
+                                    let (#(#key_ident,)*) = __key;
+                                    if #key_touches_child {
+                                        continue;
+                                    }
                                     if let Some(&(value, _ts, false,)) = self.#field_ident.get(&__key) {
                                         if #find_val_root == root {
-                                            let (#(#key_ident,)*) = __key;
                                             f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
                                         }
                                     }
                                 }
                             }
-                            #[allow(dead_code)]
+                            #[allow(dead_code, unused_variables)]
                             pub(crate) fn for_each_parent_root_of(
                                 &self,
                                 child_raw: u32,
                                 uf: &Unification,
                                 mut f: impl FnMut(#out_raw_ty),
                             ) {
-                                for __key in self.child_parents.iter(child_raw) {
-                                    let (#(#key_ident,)*) = __key;
-                                    if #key_touches_child {
-                                        if let Some(&(value, _ts, false,)) = self.#field_ident.get(&__key) {
-                                            f(#find_val_root);
-                                        }
-                                    }
-                                }
+                                #parent_root_body_sub
                             }
                         }
                     } else {
@@ -3175,30 +3209,30 @@ pub(crate) fn codegen_slotted_table_relation(
                                 uf: &Unification,
                                 mut f: impl FnMut(#out_ty, #sort_enode_ty),
                             ) {
-                                for __key in self.child_parents.iter(root.0) {
+                                if self.#field_ident.is_empty() {
+                                    return;
+                                }
+                                let child_raw = root.0;
+                                for __key in self.child_parents.iter(child_raw) {
+                                    let (#(#key_ident,)*) = __key;
+                                    if #key_touches_child {
+                                        continue;
+                                    }
                                     if let Some(&(value, _ts,)) = self.#field_ident.get(&__key) {
                                         if #find_val_root == root {
-                                            let (#(#key_ident,)*) = __key;
                                             f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
                                         }
                                     }
                                 }
                             }
-                            #[allow(dead_code)]
+                            #[allow(dead_code, unused_variables)]
                             pub(crate) fn for_each_parent_root_of(
                                 &self,
                                 child_raw: u32,
                                 uf: &Unification,
                                 mut f: impl FnMut(#out_raw_ty),
                             ) {
-                                for __key in self.child_parents.iter(child_raw) {
-                                    let (#(#key_ident,)*) = __key;
-                                    if #key_touches_child {
-                                        if let Some(&(value, _ts,)) = self.#field_ident.get(&__key) {
-                                            f(#find_val_root);
-                                        }
-                                    }
-                                }
+                                #parent_root_body_plain
                             }
                         }
                     }
@@ -3399,7 +3433,7 @@ pub(crate) fn codegen_slotted_table_relation(
                         }
                         let (#(#key_ident,)*) = __canon_key;
                         #(#makes)*
-                        delta.#relation_delta.push((#(#columns,)*));
+                        delta.#relation_insert((#(#columns,)*));
                         (#(#rets,)*)
                     }
                 }

@@ -6,7 +6,6 @@ pub mod explain;
 mod generic;
 mod global_vars;
 mod index;
-pub mod pareto;
 mod row;
 pub mod slotted;
 mod uf;
@@ -17,10 +16,6 @@ pub use crate::{
     generic::{EclassProvider, EclassRepr, RelationElement, ReprU32},
     global_vars::GlobalVars,
     index::dedup_suffix,
-    pareto::{
-        ParetoChoice, ParetoCost2D, ParetoFrontier, combine_pareto_children,
-        combine_pareto_children_with_scratch,
-    },
     row::{
         IndexRow, RadixRowKey, RadixSortable, SimdRow,
         mk_rowsort::{
@@ -148,6 +143,7 @@ impl BuildHasher for FxBuildHasher {
 }
 
 pub type HashMap<K, V> = hashbrown::HashMap<K, V, FxBuildHasher>;
+pub type HashSet<K> = hashbrown::HashSet<K, FxBuildHasher>;
 
 /// Serialize/deserialize a [`HashMap<K, V>`] as a sequence of `(K, V)` pairs
 /// so formats that restrict map keys (such as JSON) work with tuple keys.
@@ -1054,10 +1050,16 @@ pub struct TheoryStats {
     pub matches: usize,
     pub apply_time: std::time::Duration,
     pub canonicalize_time: std::time::Duration,
+    pub settle_time: std::time::Duration,
+    pub finalize_time: std::time::Duration,
+    pub best_sync_time: std::time::Duration,
+    pub aggregate_time: std::time::Duration,
+    pub confluent_time: std::time::Duration,
     pub rule_matches: std::collections::BTreeMap<&'static str, usize>,
     pub canonicalize_calls: usize,
     pub canonicalize_changed: usize,
     pub ruleset_steps: std::collections::BTreeMap<&'static str, usize>,
+    pub ruleset_apply_time: std::collections::BTreeMap<&'static str, std::time::Duration>,
 }
 
 impl TheoryStats {
@@ -1075,10 +1077,16 @@ impl TheoryStats {
         self.matches = 0;
         self.apply_time = std::time::Duration::ZERO;
         self.canonicalize_time = std::time::Duration::ZERO;
+        self.settle_time = std::time::Duration::ZERO;
+        self.finalize_time = std::time::Duration::ZERO;
+        self.best_sync_time = std::time::Duration::ZERO;
+        self.aggregate_time = std::time::Duration::ZERO;
+        self.confluent_time = std::time::Duration::ZERO;
         self.rule_matches.clear();
         self.canonicalize_calls = 0;
         self.canonicalize_changed = 0;
         self.ruleset_steps.clear();
+        self.ruleset_apply_time.clear();
     }
     pub fn clear(&mut self) {
         self.reset();

@@ -108,17 +108,81 @@ impl<T: RelationElement> RelationElement for Applied<T> {
 
 const PREBUILT_IDENTITIES: usize = 16;
 
-/// Hash-consed arena storing bijective sorted slot mappings `[(Slot, Slot)]`.
+#[inline]
+fn hash_pairs(pairs: &[(Slot, Slot)]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = crate::FxHasher::default();
+    pairs.len().hash(&mut h);
+    for &(k, v) in pairs {
+        let packed = (u64::from(k.0) << 32) | u64::from(v.0);
+        h.write_u64(packed);
+    }
+    h.finish()
+}
+
+/// Hash-consed arena storing bijective sorted slot mappings `[(Slot, Slot)]`
+/// in a single flat contiguous buffer with zero per-entry heap allocations.
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SlotMapArena {
-    entries: Vec<Box<[(Slot, Slot)]>>,
-    #[cfg_attr(feature = "serde", serde(with = "crate::serde_map"))]
-    intern: HashMap<Box<[(Slot, Slot)]>, SlotMapId>,
+    data: Vec<(Slot, Slot)>,
+    ranges: Vec<(u32, u32)>,
+    intern: hashbrown::HashTable<SlotMapId>,
     /// Pre-interned identity maps `{0->0, ..., k-1->k-1}` for `0 <= k < PREBUILT_IDENTITIES`.
     identities: [SlotMapId; PREBUILT_IDENTITIES],
     /// Monotonic fresh slot allocator for rule matching and user APIs.
     next_slot: u32,
+}
+
+#[cfg(feature = "serde")]
+mod serde_slot_map_arena {
+    use super::{PREBUILT_IDENTITIES, Slot, SlotMapArena, SlotMapId, hash_pairs};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct RawArena {
+        data: Vec<(Slot, Slot)>,
+        ranges: Vec<(u32, u32)>,
+        identities: [SlotMapId; PREBUILT_IDENTITIES],
+        next_slot: u32,
+    }
+
+    impl Serialize for SlotMapArena {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            RawArena {
+                data: self.data.clone(),
+                ranges: self.ranges.clone(),
+                identities: self.identities,
+                next_slot: self.next_slot,
+            }
+            .serialize(serializer)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for SlotMapArena {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let raw = RawArena::deserialize(deserializer)?;
+            let mut intern = hashbrown::HashTable::with_capacity(raw.ranges.len());
+            for (idx, &(off, len)) in raw.ranges.iter().enumerate() {
+                let off = off as usize;
+                let h = hash_pairs(&raw.data[off..off + len as usize]);
+                let id = SlotMapId(idx as u32);
+                let data = &raw.data;
+                let ranges = &raw.ranges;
+                intern.insert_unique(h, id, |&existing| {
+                    let (o, l) = ranges[existing.0 as usize];
+                    let o = o as usize;
+                    hash_pairs(&data[o..o + l as usize])
+                });
+            }
+            Ok(Self {
+                data: raw.data,
+                ranges: raw.ranges,
+                intern,
+                identities: raw.identities,
+                next_slot: raw.next_slot,
+            })
+        }
+    }
 }
 
 impl Default for SlotMapArena {
@@ -131,8 +195,9 @@ impl SlotMapArena {
     #[must_use]
     pub fn new() -> Self {
         let mut arena = Self {
-            entries: Vec::with_capacity(64),
-            intern: HashMap::default(),
+            data: Vec::with_capacity(256),
+            ranges: Vec::with_capacity(64),
+            intern: hashbrown::HashTable::with_capacity(64),
             identities: [SlotMapId::EMPTY; PREBUILT_IDENTITIES],
             next_slot: 0,
         };
@@ -141,11 +206,15 @@ impl SlotMapArena {
     }
 
     fn seed_identities(&mut self) {
-        self.entries.clear();
+        self.data.clear();
+        self.ranges.clear();
         self.intern.clear();
+        let mut buf = [(Slot(0), Slot(0)); PREBUILT_IDENTITIES];
+        for (i, slot) in buf.iter_mut().enumerate() {
+            *slot = (Slot(i as u32), Slot(i as u32));
+        }
         for k in 0..PREBUILT_IDENTITIES {
-            let pairs: Vec<(Slot, Slot)> = (0..k as u32).map(|i| (Slot(i), Slot(i))).collect();
-            let id = self.intern_sorted(&pairs);
+            let id = self.intern_sorted(&buf[..k]);
             self.identities[k] = id;
         }
         debug_assert_eq!(self.identities[0], SlotMapId::EMPTY);
@@ -160,16 +229,25 @@ impl SlotMapArena {
     #[inline]
     #[must_use]
     pub fn checkpoint(&self) -> (usize, u32) {
-        (self.entries.len(), self.next_slot)
+        (self.ranges.len(), self.next_slot)
     }
 
     /// Roll back all slot-map entries and fresh slots allocated after `cp`.
     #[inline]
     pub fn rollback(&mut self, (saved_entries_len, saved_next_slot): (usize, u32)) {
-        while self.entries.len() > saved_entries_len {
-            if let Some(entry) = self.entries.pop() {
-                self.intern.remove(&entry);
+        if self.ranges.len() > saved_entries_len {
+            let saved_data_len = self.ranges[saved_entries_len].0 as usize;
+            for idx in saved_entries_len..self.ranges.len() {
+                let (off, len) = self.ranges[idx];
+                let off = off as usize;
+                let h = hash_pairs(&self.data[off..off + len as usize]);
+                let target = SlotMapId(idx as u32);
+                if let Ok(entry) = self.intern.find_entry(h, |&id| id == target) {
+                    entry.remove();
+                }
             }
+            self.ranges.truncate(saved_entries_len);
+            self.data.truncate(saved_data_len);
         }
         self.next_slot = saved_next_slot;
     }
@@ -211,22 +289,44 @@ impl SlotMapArena {
         {
             return self.identities[slots.len()];
         }
+        if slots.len() <= 16 {
+            let mut buf = [(Slot(0), Slot(0)); 16];
+            for (i, &s) in slots.iter().enumerate() {
+                buf[i] = (s, s);
+            }
+            return self.intern_sorted(&buf[..slots.len()]);
+        }
         let pairs: Vec<(Slot, Slot)> = slots.iter().map(|&s| (s, s)).collect();
         self.intern_sorted(&pairs)
     }
 
     /// Intern a slice of `(key, val)` pairs already strictly sorted by `key`.
     pub fn intern_sorted(&mut self, pairs: &[(Slot, Slot)]) -> SlotMapId {
-        if pairs.is_empty() && !self.entries.is_empty() {
+        if pairs.is_empty() && !self.ranges.is_empty() {
             return SlotMapId::EMPTY;
         }
-        if let Some(&id) = self.intern.get(pairs) {
+        let h = hash_pairs(pairs);
+        let data = &self.data;
+        let ranges = &self.ranges;
+        if let Some(&id) = self.intern.find(h, |&id| {
+            let (off, len) = ranges[id.0 as usize];
+            let off = off as usize;
+            &data[off..off + len as usize] == pairs
+        }) {
             return id;
         }
-        let boxed: Box<[(Slot, Slot)]> = pairs.into();
-        let id = SlotMapId(u32::try_from(self.entries.len()).expect("SlotMapArena overflow"));
-        self.entries.push(boxed.clone());
-        self.intern.insert(boxed, id);
+        let id = SlotMapId(u32::try_from(self.ranges.len()).expect("SlotMapArena overflow"));
+        let off = u32::try_from(self.data.len()).expect("SlotMapArena data overflow");
+        let len = u32::try_from(pairs.len()).expect("SlotMapArena slice overflow");
+        self.data.extend_from_slice(pairs);
+        self.ranges.push((off, len));
+        let data = &self.data;
+        let ranges = &self.ranges;
+        self.intern.insert_unique(h, id, |&existing| {
+            let (o, l) = ranges[existing.0 as usize];
+            let o = o as usize;
+            hash_pairs(&data[o..o + l as usize])
+        });
         id
     }
 
@@ -239,13 +339,15 @@ impl SlotMapArena {
     #[inline]
     #[must_use]
     pub fn get(&self, id: SlotMapId) -> &[(Slot, Slot)] {
-        &self.entries[id.0 as usize]
+        let (off, len) = self.ranges[id.0 as usize];
+        let off = off as usize;
+        &self.data[off..off + len as usize]
     }
 
     #[inline]
     #[must_use]
     pub fn len_of(&self, id: SlotMapId) -> usize {
-        self.entries[id.0 as usize].len()
+        self.ranges[id.0 as usize].1 as usize
     }
 
     /// Look up `slot` in `map`.
@@ -306,8 +408,8 @@ impl SlotMapArena {
         {
             return first;
         }
-        let f = &self.entries[first.0 as usize];
-        let g = &self.entries[second.0 as usize];
+        let f = self.get(first);
+        let g = self.get(second);
         let cap = f.len().min(g.len());
         if cap <= 16 {
             let mut buf = [(Slot(0), Slot(0)); 16];
@@ -334,7 +436,7 @@ impl SlotMapArena {
         if first == SlotMapId::EMPTY || second.is_empty() {
             return SlotMapId::EMPTY;
         }
-        let f = &self.entries[first.0 as usize];
+        let f = self.get(first);
         if f.len() <= 16 {
             let mut buf = [(Slot(0), Slot(0)); 16];
             let mut len = 0usize;
@@ -363,8 +465,8 @@ impl SlotMapArena {
         if map == SlotMapId::EMPTY || domain_map == SlotMapId::EMPTY {
             return SlotMapId::EMPTY;
         }
-        let m = &self.entries[map.0 as usize];
-        let dom = &self.entries[domain_map.0 as usize];
+        let m = self.get(map);
+        let dom = self.get(domain_map);
         let cap = m.len().min(dom.len());
         if cap <= 16 {
             let mut buf = [(Slot(0), Slot(0)); 16];
@@ -391,7 +493,7 @@ impl SlotMapArena {
         if map == SlotMapId::EMPTY || self.is_identity(map) {
             return map;
         }
-        let entries = &self.entries[map.0 as usize];
+        let entries = self.get(map);
         if entries.len() <= 16 {
             let mut buf = [(Slot(0), Slot(0)); 16];
             let len = entries.len();
@@ -426,8 +528,8 @@ impl SlotMapArena {
         if m1 == SlotMapId::EMPTY || m2 == SlotMapId::EMPTY {
             return SlotMapId::EMPTY;
         }
-        let e1 = &self.entries[m1.0 as usize];
-        let e2 = &self.entries[m2.0 as usize];
+        let e1 = self.get(m1);
+        let e2 = self.get(m2);
         let cap = e1.len().min(e2.len());
         if cap <= 16 {
             let mut buf = [(Slot(0), Slot(0)); 16];

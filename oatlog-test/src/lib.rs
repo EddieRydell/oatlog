@@ -2270,8 +2270,8 @@ mod test {
             }
         }
 
-        mod phase11_pareto_and_extended_aggregates {
-            use oatlog::runtime::{ParetoCost2D, Relation};
+        mod phase11_extended_aggregates {
+            use oatlog::runtime::Relation;
 
             oatlog::compile_egraph_strict!(
                 (
@@ -2294,7 +2294,7 @@ mod test {
             );
 
             #[test]
-            fn test_pareto_extraction_and_extended_aggregates() {
+            fn test_extended_aggregates() {
                 let mut t = Theory::new();
                 let x = t.make_leaf(1);
                 let fast = t.make_fast_big(x);
@@ -2333,32 +2333,6 @@ mod test {
                     hot2.iter()
                         .any(|&(b, s, v)| b.id == pair_r.id && s == 0 && v == 100)
                 );
-
-                // 2D Pareto extraction: FastBig=(2, 100), SlowSmall=(10, 10), Leaf=(1, 1), Pair=(1, 1)
-                let frontiers = t.extract_pareto_expr::<4>(|_val, node| match node {
-                    ExprEnode::Leaf(_) => ParetoCost2D::new(1, 1),
-                    ExprEnode::FastBig(_) => ParetoCost2D::new(2, 100),
-                    ExprEnode::SlowSmall(_) => ParetoCost2D::new(10, 10),
-                    ExprEnode::Pair(_, _) => ParetoCost2D::new(1, 1),
-                });
-                let fast_r = t.find(fast);
-                let f_elem = &frontiers[fast_r.id.0 as usize];
-                let elem_costs: Vec<_> = f_elem
-                    .entries()
-                    .iter()
-                    .map(|&(c, _)| (c.primary, c.secondary))
-                    .collect();
-                assert_eq!(elem_costs, vec![(3, 101), (11, 11)]);
-
-                // Pair(fast, slow) has 3 non-dominated combinations:
-                // (3+3+1, 101+101+1)=(7, 203), (3+11+1, 101+11+1)=(15, 113), (11+11+1, 11+11+1)=(23, 23)
-                let f_pair = &frontiers[pair_r.id.0 as usize];
-                let pair_costs: Vec<_> = f_pair
-                    .entries()
-                    .iter()
-                    .map(|&(c, _)| (c.primary, c.secondary))
-                    .collect();
-                assert_eq!(pair_costs, vec![(7, 203), (15, 113), (23, 23)]);
             }
         }
 
@@ -2544,6 +2518,119 @@ mod test {
                             serde_json::from_str(&json).expect("deserialize best-enode Theory");
                         assert_eq!(restored.best_se(r2.id).map(|(c, _, _)| c), Some(102));
                     }
+                }
+            }
+
+            mod direct_best_multi_step {
+                use oatlog::runtime::{Applied, EclassProvider, Relation};
+
+                oatlog::compile_egraph_strict!(
+                    (
+                        (no-budget)
+                        (datatype Term :slotted
+                            (Num i64 :cost 1)
+                            (Var Slot :cost 1)
+                            (Neg Term :cost 2)
+                            (Add Term Term :cost 3)
+                            (Lam BindSlot Term :cost 4)
+                        )
+                    )
+                    {
+                        #[prim_func(name = "merge-spec")]
+                        fn merge_spec(a: Applied<Term>, b: Applied<Term>) -> Applied<Term> {
+                            if a <= b { a } else { b }
+                        }
+                    }
+                    (
+                        (best-enode Term)
+                        (relation Need (Term Term Term))
+                        (function spec-val (Term Term Term) Term :merge (merge-spec old new))
+                        (ruleset spec_need)
+                        (ruleset spec_eval)
+
+                        (rule ((Need g val t) (!= t g) (= t (Neg :best a)))
+                              ((Need g val a)) :ruleset spec_need)
+                        (rule ((Need g val t) (!= t g) (= t (Add :best a b)))
+                              ((Need g val a) (Need g val b)) :ruleset spec_need)
+                        (rule ((Need g val t) (!= t g) (= t (Lam :best _ b)))
+                              ((Need g val b)) :ruleset spec_need)
+                        (rule ((Need g val t) (!= t g) (= t (Num :best _)))
+                              ((set (spec-val g val t) t)) :ruleset spec_need)
+                        (rule ((Need g val t) (!= t g) (= t (Var :best _)))
+                              ((set (spec-val g val t) t)) :ruleset spec_need)
+
+                        (rule ((Need g val t) (!= t g) (= t (Neg :best a))
+                               (= na (spec-val g val a)))
+                              ((let r (Neg na)) (set (spec-val g val t) r)) :ruleset spec_eval)
+                        (rule ((Need g val t) (!= t g) (= t (Add :best a b))
+                               (= na (spec-val g val a)) (= nb (spec-val g val b)))
+                              ((let r (Add na nb)) (set (spec-val g val t) r)) :ruleset spec_eval)
+                        (rule ((Need g val t) (!= t g) (= t (Lam :best s b))
+                               (= nb (spec-val g val b)))
+                              ((let r (Lam s nb)) (set (spec-val g val t) r)) :ruleset spec_eval)
+                    )
+                );
+
+                #[test]
+                fn test_direct_best_join_multi_step_with_binders() {
+                    let mut t = Theory::new();
+                    let g = t.make_num(10);
+                    let z = t.make_num(0);
+                    let two = t.make_num(2);
+                    let a1 = t.make_add(g, two);
+                    let n1 = t.make_neg(a1);
+                    let root = t.make_neg(n1);
+                    t.canonicalize();
+
+                    let root = t.find(root);
+                    let g = t.find(g);
+                    let z = t.find(z);
+                    t.insert_need((g, z, root));
+                    t.insert_spec_val((g, z, g, z));
+                    t.canonicalize();
+
+                    while t.step_spec_need() {}
+                    while t.step_spec_eval() {}
+
+                    let out = t.get_spec_val(g, z, root);
+                    assert!(out.is_some(), "spec_eval must reach closed root");
+                }
+
+                #[test]
+                fn test_subst_best_term_with_binders_and_sharing() {
+                    let mut t = Theory::new();
+                    let g = t.make_num(10);
+                    let z = t.make_num(0);
+                    let five = t.make_num(5);
+                    let unchanged = t.make_neg(five);
+                    let s = t.fresh_slot();
+                    let v = t.make_var(s);
+                    let a1 = t.make_add(g, v);
+                    let n1 = t.make_neg(a1);
+                    let lam = t.make_lam(s, n1);
+                    let root = t.make_add(lam, unchanged);
+                    t.canonicalize();
+
+                    // Unchanged subtree returns identical canonical handle without creating new nodes.
+                    let before_terms = t.uf.term_.len();
+                    let same = t.subst_best_term(unchanged, &[(g, z)]);
+                    assert_eq!(same, t.find(unchanged));
+                    assert_eq!(t.uf.term_.len(), before_terms);
+
+                    // Substitution descends across Lam binder, alpha-renaming cleanly and preserving unchanged sibling.
+                    let subbed = t.subst_best_term(root, &[(g, z)]);
+                    t.canonicalize();
+                    let expected = {
+                        let s2 = t.fresh_slot();
+                        let v2 = t.make_var(s2);
+                        let a2 = t.make_add(z, v2);
+                        let n2 = t.make_neg(a2);
+                        let lam2 = t.make_lam(s2, n2);
+                        let r2 = t.make_add(lam2, unchanged);
+                        t.canonicalize();
+                        t.find(r2)
+                    };
+                    assert_eq!(t.find(subbed), expected);
                 }
             }
         }
