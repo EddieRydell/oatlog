@@ -2945,6 +2945,19 @@ pub(crate) fn codegen_slotted_table_relation(
                 quote! {}
             };
 
+            let dedup_new_by_key = if key_columns.is_empty() {
+                quote! {
+                    if self.new.len() > 1 {
+                        self.new.truncate(1);
+                    }
+                }
+            } else {
+                quote! {
+                    self.new.sort_unstable_by_key(|&(#(#all_cols,)*)| (#(#key_ident,)*));
+                    self.new.dedup_by_key(|&mut (#(#all_cols,)*)| (#(#key_ident,)*));
+                }
+            };
+
             let (hashmap_all_check, hashmap_new_retain_body) = if can_subsume {
                 (
                     quote! {
@@ -3208,8 +3221,7 @@ pub(crate) fn codegen_slotted_table_relation(
                                     }
                                 }
                                 self.all.truncate(__write);
-                                self.new.sort_unstable_by_key(|&(#(#all_cols,)*)| (#(#key_ident,)*));
-                                self.new.dedup_by_key(|&mut (#(#all_cols,)*)| (#(#key_ident,)*));
+                                #dedup_new_by_key
                                 self.new.retain_mut(|(#(#all_cols,)*)| {
                                     #hashmap_new_retain_body
                                 });
