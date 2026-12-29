@@ -253,7 +253,7 @@ impl CodegenRuleTrieCtx<'_> {
     ) -> TokenStream {
         let old_variables_bound = self.variable_bindings.len();
 
-        let premise = self.codegen_premise(premise);
+        let premise_wrap = self.prepare_premise(premise);
         if let Some(meta) = meta {
             tracing::trace!("meta = {meta}");
         }
@@ -281,27 +281,24 @@ impl CodegenRuleTrieCtx<'_> {
             self.variables_bound[variable_to_drop] = false;
         }
         assert!(!(then.is_empty() && actions.is_empty()));
-        if then.is_empty() || actions.is_empty() {
+        let inner = if then.is_empty() || actions.is_empty() {
             quote! {
-                #premise {
-                    #(#[doc=#meta] const _: () = ();)*
-                    #budget_hook
-                    #(#actions)*
-                    #then_tokens
-                }
+                #(#[doc=#meta] const _: () = ();)*
+                #budget_hook
+                #(#actions)*
+                #then_tokens
             }
         } else {
             quote! {
-                #premise {
-                    #(#[doc=#meta] const _: () = ();)*
-                    {
-                        #budget_hook
-                        #(#actions)*
-                    }
-                    #then_tokens
+                #(#[doc=#meta] const _: () = ();)*
+                {
+                    #budget_hook
+                    #(#actions)*
                 }
+                #then_tokens
             }
-        }
+        };
+        premise_wrap.wrap(inner)
     }
     fn codegen_action(&mut self, action: &Action, rule_label: &'static str) -> TokenStream {
         match action {
@@ -390,7 +387,7 @@ impl CodegenRuleTrieCtx<'_> {
                         let global_ty = ident::type_global(ty_);
                         let name = ident::var_var(&self.variables[var]);
                         if self.is_bound(var) {
-                            if matches!(ty_.kind, crate::lir::TypeKind::Symbolic) {
+                            if ty_.is_eclass() {
                                 let union_rule_fn = ident::type_union_rule(ty_);
                                 quote! {
                                     let __g = self.#global_ty.get(#idx);
@@ -518,7 +515,36 @@ impl CodegenRuleTrieCtx<'_> {
             },
         }
     }
-    fn codegen_premise(&mut self, premise: &Premise) -> TokenStream {
+    fn is_unary_slotted_fd(&self, relation: &RelationData, index_info: &IndexInfo) -> bool {
+        matches!(
+            index_info,
+            IndexInfo::Fd {
+                key_columns,
+                value_columns,
+                ..
+            } if relation.columns.len() == 2
+                && key_columns.len() == 1
+                && key_columns.contains(&ColumnId(0))
+                && value_columns.len() == 1
+                && self.types[relation.columns[ColumnId(0)]].is_slotted()
+                && !self.types[relation.columns[ColumnId(1)]].is_slotted()
+        )
+    }
+
+    fn is_unary_slotted_rel(&self, relation: &RelationData, index_info: &IndexInfo) -> bool {
+        matches!(
+            index_info,
+            IndexInfo::NonFd {
+                key_columns,
+                value_columns,
+            } if relation.columns.len() == 1
+                && key_columns.len() == 1
+                && value_columns.is_empty()
+                && self.types[relation.columns[ColumnId(0)]].is_slotted()
+        )
+    }
+
+    fn prepare_premise(&mut self, premise: &Premise) -> PremiseWrap {
         match premise {
             Premise::Relation {
                 relation,
@@ -537,9 +563,9 @@ impl CodegenRuleTrieCtx<'_> {
                         let global_type = ident::type_global(ty_);
                         let name = ident::var_var(&self.variables[var]);
                         self.bind_var(var);
-                        quote! {
+                        PremiseWrap::Header(quote! {
                             if let Some(#name) = self.#global_type.get_since(#idx, since)
-                        }
+                        })
                     }
                     RelationKind::Table { .. } => {
                         let relation = ident::rel_var(relation_);
@@ -550,9 +576,9 @@ impl CodegenRuleTrieCtx<'_> {
                                 ident::var_var(self.var_of(*arg))
                             })
                             .collect_vec();
-                        quote! {
+                        PremiseWrap::Header(quote! {
                             for (#(#vars,)*) in self.#relation.iter_since(since, self.latest_timestamp)
-                        }
+                        })
                     }
                     RelationKind::ExternConst { .. } | RelationKind::Primitive { .. } => {
                         unreachable!("extern-const and primitive functions do not have new")
@@ -569,7 +595,6 @@ impl CodegenRuleTrieCtx<'_> {
                     .expect("only LIR relations (the `Some` case) can be used in `PremiseNew`");
                 match &relation.kind {
                     RelationKind::Global { id } => {
-                        // assign global to variable.
                         let var = &args[ColumnId(0)];
                         let ty = self.global_variable_types[id];
                         let ty_ = &self.types[ty];
@@ -578,28 +603,32 @@ impl CodegenRuleTrieCtx<'_> {
                         let name = ident::var_var(&self.variables[var]);
 
                         self.bind_var(*var);
-                        match inclusion {
+                        PremiseWrap::Header(match inclusion {
                             crate::lir::Inclusion::All => quote! {
                                 if let #name = self.#global_type.get(#idx)
                             },
                             crate::lir::Inclusion::Old => quote! {
                                 if let Some(#name) = self.#global_type.get_old(#idx, since)
                             },
-                        }
+                        })
                     }
                     RelationKind::ExternConst { .. } => {
                         let var = &args[ColumnId(0)];
                         let name = ident::var_var(&self.variables[var]);
                         let const_ident = ident::extern_const(relation);
                         self.bind_var(*var);
-                        quote! {
+                        PremiseWrap::Header(quote! {
                             if let #name = #const_ident
-                        }
+                        })
                     }
                     RelationKind::Table { index_to_info, .. } => {
                         let index_info = &index_to_info[index];
+                        let rel_has_slotted = relation
+                            .columns
+                            .iter()
+                            .any(|ty| self.types[ty].is_slotted());
 
-                        let (_, bound_columns_, _, new_columns_) =
+                        let (bound_cols, bound_columns_, new_cols, new_columns_) =
                             self.bind_columns(args, Some(index_info));
 
                         let (iter_ident, maybe_timestamp) = match inclusion {
@@ -612,8 +641,185 @@ impl CodegenRuleTrieCtx<'_> {
                             ),
                         };
                         let relation_ident = ident::rel_var(relation);
-                        quote! {
-                            for (#(#new_columns_,)*) in self.#relation_ident.#iter_ident((#(#bound_columns_,)*), #(#maybe_timestamp)*)
+
+                        if !rel_has_slotted
+                            || self.is_unary_slotted_fd(relation, index_info)
+                            || self.is_unary_slotted_rel(relation, index_info)
+                        {
+                            return PremiseWrap::Header(quote! {
+                                for (#(#new_columns_,)*) in self.#relation_ident.#iter_ident((#(#bound_columns_,)*), #(#maybe_timestamp)*)
+                            });
+                        }
+
+                        match index_info {
+                            IndexInfo::Fd { .. } => PremiseWrap::SlottedForall {
+                                loop_header: quote! {
+                                    let __sl_fd_iter = self.#relation_ident.#iter_ident((#(#bound_columns_,)*), #(#maybe_timestamp)* &mut self.uf);
+                                    for (#(#new_columns_,)*) in __sl_fd_iter
+                                },
+                                bind: quote! {},
+                            },
+                            IndexInfo::NonFd { value_columns, .. } if value_columns.is_empty() => {
+                                PremiseWrap::SlottedForall {
+                                    loop_header: quote! {
+                                        let __sl_fd_iter = self.#relation_ident.#iter_ident((#(#bound_columns_,)*), #(#maybe_timestamp)* &mut self.uf);
+                                        for () in __sl_fd_iter
+                                    },
+                                    bind: quote! {},
+                                }
+                            }
+                            IndexInfo::NonFd { .. } => {
+                                let slotted_bound: Vec<(ColumnId, Ident)> = bound_cols
+                                    .iter()
+                                    .copied()
+                                    .zip(bound_columns_.iter().cloned())
+                                    .filter(|&(c, _)| self.types[relation.columns[c]].is_slotted())
+                                    .collect();
+                                let slot_bound: Vec<(ColumnId, Ident)> = bound_cols
+                                    .iter()
+                                    .copied()
+                                    .zip(bound_columns_.iter().cloned())
+                                    .filter(|&(c, _)| {
+                                        self.types[relation.columns[c]].name == "Slot"
+                                    })
+                                    .collect();
+                                if slotted_bound.is_empty() && slot_bound.is_empty() {
+                                    return PremiseWrap::Header(quote! {
+                                        for (#(#new_columns_,)*) in self.#relation_ident.#iter_ident((#(#bound_columns_,)*), #(#maybe_timestamp)*)
+                                    });
+                                }
+                                let lookup_keys: Vec<TokenStream> = bound_cols
+                                    .iter()
+                                    .copied()
+                                    .zip(bound_columns_.iter())
+                                    .filter_map(|(c, v)| {
+                                        let ty = &self.types[relation.columns[c]];
+                                        if ty.name == "Slot" {
+                                            None
+                                        } else if ty.is_slotted() {
+                                            Some(quote! { #v.id })
+                                        } else {
+                                            Some(quote! { #v })
+                                        }
+                                    })
+                                    .collect();
+                                let raw_new_vars: Vec<Ident> = new_cols
+                                    .iter()
+                                    .map(|&c| quote::format_ident!("__sl_raw_{}", c.0))
+                                    .collect();
+                                let kmap_vars: Vec<Ident> = slotted_bound
+                                    .iter()
+                                    .map(|&(c, _)| quote::format_ident!("__sl_kmap_{}", c.0))
+                                    .collect();
+                                let kslot_vars: Vec<Ident> = slot_bound
+                                    .iter()
+                                    .map(|&(c, _)| quote::format_ident!("__sl_kslot_{}", c.0))
+                                    .collect();
+
+                                let extra_key_loops: Vec<TokenStream> = slotted_bound
+                                    .iter()
+                                    .zip(kmap_vars.iter())
+                                    .skip(1)
+                                    .map(|(&(c, ref v), km)| {
+                                        let uf = ident::type_uf(&self.types[relation.columns[c]]);
+                                        quote! {
+                                            let __next_extras = self.uf.#uf.match_transport_applied(
+                                                &mut self.uf.slots,
+                                                __tmap,
+                                                &__extras,
+                                                #km,
+                                                #v,
+                                            );
+                                            for mut __extras in __next_extras
+                                        }
+                                    })
+                                    .collect();
+
+                                let slot_key_checks: Vec<TokenStream> = slot_bound
+                                    .iter()
+                                    .zip(kslot_vars.iter())
+                                    .map(|(&(_, ref v), ks)| {
+                                        quote! {
+                                            if !runtime::match_transport_slot(
+                                                &self.uf.slots,
+                                                __tmap,
+                                                &mut __extras,
+                                                #ks,
+                                                #v,
+                                            ) {
+                                                continue;
+                                            }
+                                        }
+                                    })
+                                    .collect();
+
+                                let transport_stmts: Vec<TokenStream> = new_cols
+                                    .iter()
+                                    .copied()
+                                    .zip(new_columns_.iter())
+                                    .zip(raw_new_vars.iter())
+                                    .map(|((c, var), raw_v)| {
+                                        let ty = &self.types[relation.columns[c]];
+                                        if ty.is_slotted() {
+                                            quote! {
+                                                let #var = runtime::transport_applied(
+                                                    &mut self.uf.slots,
+                                                    __tmap,
+                                                    &mut __extras,
+                                                    #raw_v,
+                                                );
+                                            }
+                                        } else if ty.name == "Slot" {
+                                            quote! {
+                                                let #var = runtime::transport_slot(
+                                                    &mut self.uf.slots,
+                                                    __tmap,
+                                                    &mut __extras,
+                                                    #raw_v,
+                                                );
+                                            }
+                                        } else {
+                                            quote! { let #var = #raw_v; }
+                                        }
+                                    })
+                                    .collect();
+
+                                if let Some((first_col, first_bound_var)) = slotted_bound.first() {
+                                    let first_uf =
+                                        ident::type_uf(&self.types[relation.columns[*first_col]]);
+                                    let first_kmap = &kmap_vars[0];
+                                    PremiseWrap::SlottedJoin {
+                                        outer_iter: quote! {
+                                            for (#(#raw_new_vars,)* #(#kmap_vars,)* #(#kslot_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_timestamp)*)
+                                        },
+                                        transport_header: quote! {
+                                            let __tmaps = self.uf.#first_uf.iter_transport_maps(
+                                                &mut self.uf.slots,
+                                                #first_kmap,
+                                                #first_bound_var,
+                                            );
+                                            for __tmap in __tmaps
+                                        },
+                                        extra_loops: extra_key_loops,
+                                        transport_binds: quote! {
+                                            #(#slot_key_checks)*
+                                            #(#transport_stmts)*
+                                        },
+                                    }
+                                } else {
+                                    PremiseWrap::SlottedForall {
+                                        loop_header: quote! {
+                                            for (#(#raw_new_vars,)* #(#kslot_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_timestamp)*)
+                                        },
+                                        bind: quote! {
+                                            let __tmap = runtime::SlotMapId::EMPTY;
+                                            let mut __extras = runtime::SlotExtras::new();
+                                            #(#slot_key_checks)*
+                                            #(#transport_stmts)*
+                                        },
+                                    }
+                                }
+                            }
                         }
                     }
                     RelationKind::Primitive {
@@ -635,7 +841,7 @@ impl CodegenRuleTrieCtx<'_> {
                         let uf_arg = takes_uf.then(|| quote!(&mut self.uf));
                         let call =
                             prim_call_expr(&relation_ident, uf_arg, *ctx_kind, &input_tokens);
-                        match return_kind {
+                        PremiseWrap::Header(match return_kind {
                             PrimReturnKind::Iter => quote! {
                                 for (#(#new_columns,)*) in #call
                             },
@@ -654,7 +860,7 @@ impl CodegenRuleTrieCtx<'_> {
                                 let out = &new_columns[0];
                                 quote! { if let (#out,) = #call }
                             }
-                        }
+                        })
                     }
                 }
             }
@@ -675,39 +881,242 @@ impl CodegenRuleTrieCtx<'_> {
                         let global_ty = ident::type_global(ty_);
                         let name = ident::var_var(&self.variables[var]);
                         assert!(self.is_bound(var));
-                        match inclusion {
+                        if ty_.is_slotted() {
+                            let uf = ident::type_uf(ty_);
+                            return PremiseWrap::Header(match inclusion {
+                                crate::lir::Inclusion::All => quote! {
+                                    if self.uf.#uf.are_equal_applied(&mut self.uf.slots, #name, self.#global_ty.get(#idx))
+                                },
+                                crate::lir::Inclusion::Old => quote! {
+                                    if self.#global_ty.get_old(#idx, since).is_some_and(|__g| self.uf.#uf.are_equal_applied(&mut self.uf.slots, #name, __g))
+                                },
+                            });
+                        }
+                        PremiseWrap::Header(match inclusion {
                             crate::lir::Inclusion::All => quote! {
                                 if #name == self.#global_ty.get(#idx)
                             },
                             crate::lir::Inclusion::Old => quote! {
                                 if self.#global_ty.get_old(#idx, since) == Some(#name)
                             },
-                        }
+                        })
                     }
                     RelationKind::ExternConst { .. } => {
                         let var = args[ColumnId(0)];
                         let name = ident::var_var(&self.variables[var]);
                         let const_ident = ident::extern_const(relation);
                         assert!(self.is_bound(var));
-                        quote! {
+                        PremiseWrap::Header(quote! {
                             if #name == #const_ident
-                        }
+                        })
                     }
                     RelationKind::Table { index_to_info, .. } => {
-                        let (bound_columns, bound_columns_) =
-                            self.bound_columns(args, &index_to_info[index]);
+                        let index_info = &index_to_info[index];
+                        let rel_has_slotted = relation
+                            .columns
+                            .iter()
+                            .any(|ty| self.types[ty].is_slotted());
+                        let (bound_columns, bound_columns_) = self.bound_columns(args, index_info);
                         let relation_ident = ident::rel_var(relation);
-                        match inclusion {
-                            crate::lir::Inclusion::All => {
-                                let check_ident = ident::index_check(&bound_columns);
-                                quote! {
-                                    if self.#relation_ident.#check_ident((#(#bound_columns_,)*))
+                        if !rel_has_slotted
+                            || self.is_unary_slotted_fd(relation, index_info)
+                            || self.is_unary_slotted_rel(relation, index_info)
+                        {
+                            return PremiseWrap::Header(match inclusion {
+                                crate::lir::Inclusion::All => {
+                                    let check_ident = ident::index_check(&bound_columns);
+                                    quote! {
+                                        if self.#relation_ident.#check_ident((#(#bound_columns_,)*))
+                                    }
                                 }
+                                crate::lir::Inclusion::Old => {
+                                    let check_old_ident = ident::index_check_old(&bound_columns);
+                                    quote! {
+                                        if self.#relation_ident.#check_old_ident((#(#bound_columns_,)*), since)
+                                    }
+                                }
+                            });
+                        }
+                        match index_info {
+                            IndexInfo::Fd { .. } => PremiseWrap::Header(match inclusion {
+                                crate::lir::Inclusion::All => {
+                                    let check_ident = ident::index_check(&bound_columns);
+                                    quote! {
+                                        if self.#relation_ident.#check_ident((#(#bound_columns_,)*), &mut self.uf)
+                                    }
+                                }
+                                crate::lir::Inclusion::Old => {
+                                    let check_old_ident = ident::index_check_old(&bound_columns);
+                                    quote! {
+                                        if self.#relation_ident.#check_old_ident((#(#bound_columns_,)*), since, &mut self.uf)
+                                    }
+                                }
+                            }),
+                            IndexInfo::NonFd { value_columns, .. } if value_columns.is_empty() => {
+                                PremiseWrap::Header(match inclusion {
+                                    crate::lir::Inclusion::All => {
+                                        let check_ident = ident::index_check(&bound_columns);
+                                        quote! {
+                                            if self.#relation_ident.#check_ident((#(#bound_columns_,)*), &mut self.uf)
+                                        }
+                                    }
+                                    crate::lir::Inclusion::Old => {
+                                        let check_old_ident =
+                                            ident::index_check_old(&bound_columns);
+                                        quote! {
+                                            if self.#relation_ident.#check_old_ident((#(#bound_columns_,)*), since, &mut self.uf)
+                                        }
+                                    }
+                                })
                             }
-                            crate::lir::Inclusion::Old => {
-                                let check_old_ident = ident::index_check_old(&bound_columns);
-                                quote! {
-                                    if self.#relation_ident.#check_old_ident((#(#bound_columns_,)*), since)
+                            IndexInfo::NonFd { value_columns, .. } => {
+                                let slotted_bound: Vec<(ColumnId, Ident)> = bound_columns
+                                    .iter()
+                                    .copied()
+                                    .zip(bound_columns_.iter().cloned())
+                                    .filter(|&(c, _)| self.types[relation.columns[c]].is_slotted())
+                                    .collect();
+                                let slot_bound: Vec<(ColumnId, Ident)> = bound_columns
+                                    .iter()
+                                    .copied()
+                                    .zip(bound_columns_.iter().cloned())
+                                    .filter(|&(c, _)| {
+                                        self.types[relation.columns[c]].name == "Slot"
+                                    })
+                                    .collect();
+                                let lookup_keys: Vec<TokenStream> = bound_columns
+                                    .iter()
+                                    .copied()
+                                    .zip(bound_columns_.iter())
+                                    .filter_map(|(c, v)| {
+                                        let ty = &self.types[relation.columns[c]];
+                                        if ty.name == "Slot" {
+                                            None
+                                        } else if ty.is_slotted() {
+                                            Some(quote! { #v.id })
+                                        } else {
+                                            Some(quote! { #v })
+                                        }
+                                    })
+                                    .collect();
+                                if slotted_bound.len() + slot_bound.len() <= 1 {
+                                    PremiseWrap::Header(match inclusion {
+                                        crate::lir::Inclusion::All => {
+                                            let check_ident = ident::index_check(&bound_columns);
+                                            quote! {
+                                                if self.#relation_ident.#check_ident((#(#lookup_keys,)*))
+                                            }
+                                        }
+                                        crate::lir::Inclusion::Old => {
+                                            let check_old_ident =
+                                                ident::index_check_old(&bound_columns);
+                                            quote! {
+                                                if self.#relation_ident.#check_old_ident((#(#lookup_keys,)*), since)
+                                            }
+                                        }
+                                    })
+                                } else {
+                                    let (iter_ident, maybe_ts) = match inclusion {
+                                        crate::lir::Inclusion::All => {
+                                            (ident::index(ident::Q::IterAll, index_info), vec![])
+                                        }
+                                        crate::lir::Inclusion::Old => (
+                                            ident::index(ident::Q::IterOld, index_info),
+                                            vec![quote!(since,)],
+                                        ),
+                                    };
+                                    let ignore_vals = value_columns.iter().map(|_| quote!(_));
+                                    let kmap_vars: Vec<Ident> = slotted_bound
+                                        .iter()
+                                        .map(|&(c, _)| quote::format_ident!("__sl_kmap_{}", c.0))
+                                        .collect();
+                                    let kslot_vars: Vec<Ident> = slot_bound
+                                        .iter()
+                                        .map(|&(c, _)| quote::format_ident!("__sl_kslot_{}", c.0))
+                                        .collect();
+                                    let extra_check_loops: Vec<TokenStream> = slotted_bound
+                                        .iter()
+                                        .zip(kmap_vars.iter())
+                                        .skip(1)
+                                        .map(|(&(c, ref v), km)| {
+                                            let uf = ident::type_uf(&self.types[relation.columns[c]]);
+                                            quote! {
+                                                let __next_extras = self.uf.#uf.match_transport_applied(
+                                                    &mut self.uf.slots,
+                                                    __tmap,
+                                                    &__extras,
+                                                    #km,
+                                                    #v,
+                                                );
+                                                for mut __extras in __next_extras
+                                            }
+                                        })
+                                        .collect();
+                                    let slot_checks: Vec<TokenStream> = slot_bound
+                                        .iter()
+                                        .zip(kslot_vars.iter())
+                                        .map(|(&(_, ref v), ks)| {
+                                            quote! {
+                                                if !runtime::match_transport_slot(
+                                                    &self.uf.slots,
+                                                    __tmap,
+                                                    &mut __extras,
+                                                    #ks,
+                                                    #v,
+                                                ) {
+                                                    continue;
+                                                }
+                                            }
+                                        })
+                                        .collect();
+                                    let check_expr = if let Some((first_col, first_bound_var)) =
+                                        slotted_bound.first()
+                                    {
+                                        let first_uf = ident::type_uf(
+                                            &self.types[relation.columns[*first_col]],
+                                        );
+                                        let first_kmap = &kmap_vars[0];
+                                        let mut inner_ok = quote! {
+                                            #(#slot_checks)*
+                                            __ok = true;
+                                            break '__sl_semi;
+                                        };
+                                        for lp in extra_check_loops.into_iter().rev() {
+                                            inner_ok = quote! { #lp { #inner_ok } };
+                                        }
+                                        quote! {
+                                            {
+                                                let mut __ok = false;
+                                                '__sl_semi: for (#(#ignore_vals,)* #(#kmap_vars,)* #(#kslot_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_ts)*) {
+                                                    let __tmaps = self.uf.#first_uf.iter_transport_maps(
+                                                        &mut self.uf.slots,
+                                                        #first_kmap,
+                                                        #first_bound_var,
+                                                    );
+                                                    for __tmap in __tmaps {
+                                                        let mut __extras = runtime::SlotExtras::new();
+                                                        #inner_ok
+                                                    }
+                                                }
+                                                __ok
+                                            }
+                                        }
+                                    } else {
+                                        quote! {
+                                            {
+                                                let mut __ok = false;
+                                                for (#(#ignore_vals,)* #(#kslot_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_ts)*) {
+                                                    let __tmap = runtime::SlotMapId::EMPTY;
+                                                    let mut __extras = runtime::SlotExtras::new();
+                                                    #(#slot_checks)*
+                                                    __ok = true;
+                                                    break;
+                                                }
+                                                __ok
+                                            }
+                                        }
+                                    };
+                                    PremiseWrap::Header(quote! { if #check_expr })
                                 }
                             }
                         }
@@ -721,7 +1130,7 @@ impl CodegenRuleTrieCtx<'_> {
                     } => {
                         let relation_ident = ident::rel_get(relation);
                         let uf_arg = takes_uf.then(|| quote!(&mut self.uf));
-                        match out_col {
+                        PremiseWrap::Header(match out_col {
                             None => {
                                 let inputs: Vec<TokenStream> = args
                                     .iter()
@@ -769,7 +1178,7 @@ impl CodegenRuleTrieCtx<'_> {
                                     PrimReturnKind::BoolPred => unreachable!(),
                                 }
                             }
-                        }
+                        })
                     }
                 }
             }
@@ -777,20 +1186,87 @@ impl CodegenRuleTrieCtx<'_> {
                 assert!(new, "forall is only supported to iterate new");
 
                 let xx = ident::var_var(self.var_of(*x));
-                let type_uf = ident::type_uf(self.type_of(*x));
+                let ty = self.type_of(*x);
+                let type_uf = ident::type_uf(ty);
+                let is_slotted = ty.is_slotted();
 
                 self.bind_var(*x);
-                quote! {
-                    for #xx in self.uf.#type_uf.take_new()
+                if is_slotted {
+                    PremiseWrap::SlottedForall {
+                        loop_header: quote! { for __raw_x in self.uf.#type_uf.take_new() },
+                        bind: quote! { let #xx = runtime::Applied::new(__raw_x, self.uf.#type_uf.live_slots(__raw_x)); },
+                    }
+                } else {
+                    PremiseWrap::Header(quote! {
+                        for #xx in self.uf.#type_uf.take_new()
+                    })
                 }
             }
             Premise::IfEq(a, b) => {
                 assert!(self.is_bound(*a));
                 assert!(self.is_bound(*b));
-                let a = ident::var_var(self.var_of(*a));
-                let b = ident::var_var(self.var_of(*b));
+                let ty = self.type_of(*a);
+                let a_id = ident::var_var(self.var_of(*a));
+                let b_id = ident::var_var(self.var_of(*b));
+                if ty.is_slotted() {
+                    let uf = ident::type_uf(ty);
+                    PremiseWrap::Header(quote! {
+                        if self.uf.#uf.are_equal_applied(&mut self.uf.slots, #a_id, #b_id)
+                    })
+                } else {
+                    PremiseWrap::Header(quote! {
+                        if #a_id == #b_id
+                    })
+                }
+            }
+        }
+    }
+}
+
+enum PremiseWrap {
+    Header(TokenStream),
+    SlottedForall {
+        loop_header: TokenStream,
+        bind: TokenStream,
+    },
+    SlottedJoin {
+        outer_iter: TokenStream,
+        transport_header: TokenStream,
+        extra_loops: Vec<TokenStream>,
+        transport_binds: TokenStream,
+    },
+}
+
+impl PremiseWrap {
+    fn wrap(self, body: TokenStream) -> TokenStream {
+        match self {
+            Self::Header(h) => quote! { #h { #body } },
+            Self::SlottedForall { loop_header, bind } => quote! {
+                #loop_header {
+                    #bind
+                    #body
+                }
+            },
+            Self::SlottedJoin {
+                outer_iter,
+                transport_header,
+                extra_loops,
+                transport_binds,
+            } => {
+                let mut inner = quote! {
+                    #transport_binds
+                    #body
+                };
+                for lp in extra_loops.into_iter().rev() {
+                    inner = quote! { #lp { #inner } };
+                }
                 quote! {
-                    if #a == #b
+                    #outer_iter {
+                        #transport_header {
+                            let mut __extras = runtime::SlotExtras::new();
+                            #inner
+                        }
+                    }
                 }
             }
         }

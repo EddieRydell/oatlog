@@ -93,6 +93,28 @@ pub(crate) struct ConfluentSpec {
     pub(crate) hooks: Vec<ConfluentHook>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum AggregateOp {
+    Count,
+    Sum(ColumnId),
+    Min(ColumnId),
+    Max(ColumnId),
+    TopK {
+        item_col: ColumnId,
+        score_col: ColumnId,
+        k: usize,
+        min_score: Option<i64>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AggregateSpec {
+    pub(crate) target_rel: RelationId,
+    pub(crate) source_rel: RelationId,
+    pub(crate) key_cols: Vec<ColumnId>,
+    pub(crate) op: AggregateOp,
+}
+
 #[derive(Debug)]
 pub(crate) struct Theory {
     pub(crate) name: Option<&'static str>,
@@ -100,6 +122,7 @@ pub(crate) struct Theory {
     pub(crate) containers: Vec<ContainerSpec>,
     pub(crate) analyses: Vec<AnalysisSpec>,
     pub(crate) confluents: Vec<ConfluentSpec>,
+    pub(crate) aggregates: Vec<AggregateSpec>,
     // TODO loke: not all HIR relations become LIR relations, so the `RelationId` keyspace changes
     // between HIR and LIR. We should actually implement this, not do this `Option` hack.
     // TODO erik: is it actually critical that we have a contagious keyspace? We can just use a
@@ -181,6 +204,12 @@ impl TypeData {
             kind: TypeKind::Symbolic,
         }
     }
+    pub(crate) fn new_slotted(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: TypeKind::Slotted,
+        }
+    }
     pub(crate) fn new_primitive(
         name: &'static str,
         type_path: &'static str,
@@ -209,14 +238,23 @@ impl TypeData {
     pub(crate) fn is_repr_u32(&self) -> bool {
         match self.kind {
             TypeKind::Symbolic => true,
+            TypeKind::Slotted => false,
             TypeKind::Primitive { repr_u32, .. } => repr_u32,
         }
+    }
+    pub(crate) fn is_slotted(&self) -> bool {
+        matches!(self.kind, TypeKind::Slotted)
+    }
+    pub(crate) fn is_eclass(&self) -> bool {
+        matches!(self.kind, TypeKind::Symbolic | TypeKind::Slotted)
     }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TypeKind {
     /// Has union-find
     Symbolic,
+    /// Opt-in `:slotted` sort (`SlottedUnionFind<T>`, column type `Applied<T>`)
+    Slotted,
     /// Does not have union-find
     Primitive {
         type_path: &'static str,
@@ -243,7 +281,10 @@ impl RelationData {
         extract_cost: Option<u64>,
         is_analysis_target: bool,
         is_analysis_source: bool,
+        is_aggregate_target: bool,
+        is_aggregate_source: bool,
         commutative: bool,
+        bound_slots: BTreeSet<ColumnId>,
     ) -> Self {
         Self {
             name,
@@ -255,7 +296,10 @@ impl RelationData {
                 extract_cost,
                 is_analysis_target,
                 is_analysis_source,
+                is_aggregate_target,
+                is_aggregate_source,
                 commutative,
+                bound_slots,
             },
         }
     }
@@ -318,8 +362,14 @@ pub enum RelationKind {
         is_analysis_target: bool,
         /// True if inserts/merges on this table trigger one or more `(analysis ...)` hooks.
         is_analysis_source: bool,
+        /// True if this table is maintained by an `(aggregate ...)` declaration.
+        is_aggregate_target: bool,
+        /// True if changes to this table trigger one or more `(aggregate ...)` refreshes.
+        is_aggregate_source: bool,
         /// True if this binary constructor canonically sorts its two key columns `(0, 1)`.
         commutative: bool,
+        /// Column indices of `Slot` inputs that are bound (private/alpha-renamable) by this constructor.
+        bound_slots: BTreeSet<ColumnId>,
     },
     Global {
         id: GlobalId,
@@ -561,6 +611,7 @@ impl Theory {
                             .map(|(type_id, &TypeData { name, ref kind })| {
                                 let kind = match kind {
                                     TypeKind::Symbolic => "[symbolic]",
+                                    TypeKind::Slotted => "[slotted]",
                                     TypeKind::Primitive { type_path, .. } => type_path,
                                 };
                                 (

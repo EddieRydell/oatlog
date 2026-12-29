@@ -7,6 +7,7 @@ mod generic;
 mod global_vars;
 mod index;
 mod row;
+pub mod slotted;
 mod uf;
 
 pub use crate::{
@@ -24,6 +25,10 @@ pub use crate::{
             RowSort1010, RowSort1011, RowSort1100, RowSort1101, RowSort1110, RowSort1111,
         },
         sort_rows,
+    },
+    slotted::{
+        Applied, MatchedExtras, Slot, SlotExtras, SlotMapArena, SlotMapId, SlotNormalizer,
+        SlottedUnionFind, TransportMaps, match_transport_slot, transport_applied, transport_slot,
     },
     uf::UnionFind,
 };
@@ -232,12 +237,15 @@ pub struct IndexedSortedList<Key, Value> {
     #[cfg_attr(feature = "serde", serde(with = "serde_map"))]
     map: HashMap<Key, u32>,
     entries: Vec<(Value, u32)>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    dead: usize,
 }
 impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
     #[inline]
     pub fn clear(&mut self) {
         self.map.clear();
         self.entries.clear();
+        self.dead = 0;
     }
 
     /// Clear all entries and release backing heap allocations.
@@ -245,6 +253,7 @@ impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
     pub fn release(&mut self) {
         self.map = HashMap::default();
         self.entries = Vec::new();
+        self.dead = 0;
     }
 
     /// Append a single `(key, value)` entry in `O(1)` amortized time.
@@ -263,6 +272,46 @@ impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
             }
         };
         self.entries.push((value, prev));
+    }
+
+    /// Unlink a single `(key, value)` entry from `key`'s chain. Returns `true` if found.
+    #[inline]
+    pub fn remove(&mut self, key: Key, value: Value) -> bool {
+        let Some(&head) = self.map.get(&key) else {
+            return false;
+        };
+        let mut prev = u32::MAX;
+        let mut cur = head;
+        while cur != u32::MAX {
+            // SAFETY: every index in `map` and `entries` is `< entries.len()`.
+            let (v, next) = unsafe { *self.entries.get_unchecked(cur as usize) };
+            if v == value {
+                if prev == u32::MAX {
+                    if next == u32::MAX {
+                        self.map.remove(&key);
+                    } else {
+                        self.map.insert(key, next);
+                    }
+                } else {
+                    // SAFETY: `prev < entries.len()`.
+                    unsafe {
+                        self.entries.get_unchecked_mut(prev as usize).1 = next;
+                    }
+                }
+                self.dead += 1;
+                return true;
+            }
+            prev = cur;
+            cur = next;
+        }
+        false
+    }
+
+    /// True if tombstoned slots dominate `entries` and a full rebuild is worthwhile.
+    #[inline]
+    #[must_use]
+    pub fn needs_compact(&self) -> bool {
+        self.dead > 64 && self.dead.saturating_mul(2) > self.entries.len()
     }
 
     /// Incrementally append all rows from `rows` without clearing existing entries.
@@ -325,11 +374,15 @@ impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
     }
     #[must_use]
     pub fn len(&self) -> usize {
+        self.entries.len().saturating_sub(self.dead)
+    }
+    #[must_use]
+    pub fn entries_len(&self) -> usize {
         self.entries.len()
     }
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.map.is_empty()
     }
 }
 

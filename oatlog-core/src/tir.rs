@@ -414,6 +414,7 @@ mod construction {
 
         let ctx = Ctx {
             bound_premise: BTreeSet::new(),
+            const_bound: BTreeSet::new(),
             relations,
             uf: SparseUf::new(),
             //rng: Rc::new(RefCell::new(rng)),
@@ -483,6 +484,11 @@ mod construction {
     #[derive(Clone, Debug)]
     struct Ctx<'a> {
         bound_premise: BTreeSet<VariableId>,
+        /// Subset of `bound_premise` bound only by `Global` or `ExternConst` atoms.
+        /// Atoms connected only through `const_bound` variables (e.g., `$Add` or `$yes`)
+        /// are scored below atoms connected through real data variables so the planner
+        /// avoids Cartesian-product joins.
+        const_bound: BTreeSet<VariableId>,
         relations: &'a TVec<RelationId, Relation>,
         uf: SparseUf<VariableId>,
         //rng: Rc<RefCell<rand_chacha::ChaCha20Rng>>,
@@ -492,7 +498,20 @@ mod construction {
             match link {
                 Primary(atom) => {
                     let mut this = self.clone();
-                    this.bound_premise.extend(atom.columns.iter().copied());
+                    let is_const_rel = matches!(
+                        self.relations[atom.relation].kind,
+                        hir::RelationTy::Global { .. } | hir::RelationTy::ExternConst { .. }
+                    );
+                    for &v in atom.columns.iter() {
+                        let newly_bound = this.bound_premise.insert(v);
+                        if is_const_rel {
+                            if newly_bound {
+                                this.const_bound.insert(v);
+                            }
+                        } else {
+                            this.const_bound.remove(&v);
+                        }
+                    }
                     this
                 }
                 Semi { .. } => self.clone(),
@@ -649,32 +668,39 @@ mod construction {
                                 return None;
                             }
 
-                            let tmp = other.columns.iter().copied().collect::<BTreeSet<_>>();
-                            let introduced_vars: BTreeSet<_> =
-                                tmp.difference(&ctx.bound_premise).collect();
-
-                            this_rule.semi.extend(
-                                this_rule
-                                    .premise
-                                    .iter()
-                                    .filter(|&x| {
-                                        x.columns.iter().any(|v| introduced_vars.contains(v))
-                                        //                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-                                        // For worst-case optimal joins, we need to introduce
-                                        // semi-joins each time variables are introduced.
-                                    })
-                                    .filter(|x| {
-                                        // semi-joins are not really supported for primitives, and
-                                        // would typically not be helpful.
-                                        !matches!(
-                                            ctx.relations[x.relation].kind,
-                                            hir::RelationTy::Primitive { .. },
-                                        )
-                                    })
-                                    .cloned(),
+                            let is_const_rel = matches!(
+                                ctx.relations[other.relation].kind,
+                                hir::RelationTy::Global { .. }
+                                    | hir::RelationTy::ExternConst { .. }
                             );
-                            this_rule.semi.sort();
-                            this_rule.semi.dedup();
+                            if !is_const_rel {
+                                let tmp = other.columns.iter().copied().collect::<BTreeSet<_>>();
+                                let introduced_vars: BTreeSet<_> =
+                                    tmp.difference(&ctx.bound_premise).collect();
+
+                                this_rule.semi.extend(
+                                    this_rule
+                                        .premise
+                                        .iter()
+                                        .filter(|&x| {
+                                            x.columns.iter().any(|v| introduced_vars.contains(v))
+                                            //                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                                            // For worst-case optimal joins, we need to introduce
+                                            // semi-joins each time data variables are introduced.
+                                        })
+                                        .filter(|x| {
+                                            // semi-joins are not really supported for primitives, and
+                                            // would typically not be helpful.
+                                            !matches!(
+                                                ctx.relations[x.relation].kind,
+                                                hir::RelationTy::Primitive { .. },
+                                            )
+                                        })
+                                        .cloned(),
+                                );
+                                this_rule.semi.sort();
+                                this_rule.semi.dedup();
+                            }
 
                             return Some(this_rule);
                         }
@@ -760,6 +786,7 @@ mod construction {
             #[derive(Copy, Clone, Ord, PartialOrd, PartialEq, Eq, Debug)]
             enum IsConnected {
                 Disconnected,
+                ConstOnly,
                 Connected,
             }
             // TODO: we may want to separate what is optimal from what is supported, for example
@@ -769,6 +796,10 @@ mod construction {
                 NoQuery,
                 IndexedDisconnected,
                 SingleElementDisconnected,
+
+                IndexedAllConstOnly,
+                IndexedOldConstOnly,
+                SingleElementConstOnly,
 
                 IndexedAllConnected,
                 IndexedOldConnected,
@@ -816,14 +847,20 @@ mod construction {
             }
 
             for atom in &self.premise {
-                use IsConnected::{Connected, Disconnected};
+                use IsConnected::{Connected, ConstOnly, Disconnected};
                 use RelationScore::{
                     AllBound, Global, IndexedAll, IndexedOld, New, NoQuery, Primitive,
                     PrimitiveAll, SingleElement,
                 };
 
-                let connected = if atom.columns.iter().any(|x| ctx.bound_premise.contains(x)) {
+                let connected = if atom
+                    .columns
+                    .iter()
+                    .any(|x| ctx.bound_premise.contains(x) && !ctx.const_bound.contains(x))
+                {
                     Connected
+                } else if atom.columns.iter().any(|x| ctx.bound_premise.contains(x)) {
+                    ConstOnly
                 } else {
                     Disconnected
                 };
@@ -900,6 +937,9 @@ mod construction {
                     (SingleElement, Disconnected) => {
                         CompoundRelationScore::SingleElementDisconnected
                     }
+                    (IndexedAll, ConstOnly) => CompoundRelationScore::IndexedAllConstOnly,
+                    (IndexedOld, ConstOnly) => CompoundRelationScore::IndexedOldConstOnly,
+                    (SingleElement, ConstOnly) => CompoundRelationScore::SingleElementConstOnly,
                     (IndexedAll, Connected) => CompoundRelationScore::IndexedAllConnected,
                     (IndexedOld, Connected) => CompoundRelationScore::IndexedOldConnected,
                     (SingleElement, Connected) => CompoundRelationScore::SingleElementConnected,

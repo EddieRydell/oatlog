@@ -52,7 +52,7 @@ impl ReprU32 for bool {
 }
 
 /// To avoid many functions with a type suffix: `make_math`, `make_data`, ...
-pub trait EclassProvider<T: EclassRepr> {
+pub trait EclassProvider<T: RelationElement> {
     fn make(&mut self) -> T;
     fn find(&mut self, t: T) -> T;
     fn union(&mut self, a: T, b: T);

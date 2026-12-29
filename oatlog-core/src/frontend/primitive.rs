@@ -270,7 +270,15 @@ fn parse_ty(x: &syn::Type) -> Str {
     let syn::Type::Path(syn::TypePath { path: x, qself: _ }) = x else {
         panic!()
     };
-    let ident = &x.segments.last().unwrap().ident;
+    let seg = x.segments.last().unwrap();
+    if seg.ident == "Applied" {
+        if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
+            if let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
+                return parse_ty(inner);
+            }
+        }
+    }
+    let ident = &seg.ident;
 
     let span = QSpan::from_tree(ident);
     let name: &'static str = match ident.to_string().as_str() {

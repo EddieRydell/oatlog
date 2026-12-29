@@ -30,6 +30,7 @@ pub(crate) struct Theory {
     pub(crate) containers: Vec<lir::ContainerSpec>,
     pub(crate) analyses: Vec<lir::AnalysisSpec>,
     pub(crate) confluents: Vec<lir::ConfluentSpec>,
+    pub(crate) aggregates: Vec<lir::AggregateSpec>,
 
     pub(crate) symbolic_rules: Vec<SymbolicRule>,
     pub(crate) rulesets: Vec<&'static str>,
@@ -66,6 +67,12 @@ impl Type {
             kind: TypeKind::Symbolic,
         }
     }
+    pub(crate) fn new_slotted(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: TypeKind::Slotted,
+        }
+    }
     pub(crate) fn new_primitive(
         name: &'static str,
         type_path: &'static str,
@@ -86,6 +93,9 @@ pub(crate) enum TypeKind {
     /// Can be unified by user.
     /// Always a wrapper around a u32.
     Symbolic,
+    /// Opt-in `:slotted` symbolic sort (alpha-equivalence, bound slots, slot symmetries).
+    /// Represented as `Applied<T>` (8 bytes, `Copy`).
+    Slotted,
     /// Some rust type that implements the `RelationElement` trait.
     Primitive {
         type_path: &'static str,
@@ -283,6 +293,8 @@ pub(crate) struct Relation {
     pub(crate) extract_cost: Option<u64>,
     /// True if this binary constructor canonically sorts its two key columns `(0, 1)`.
     pub(crate) commutative: bool,
+    /// Column indices of `Slot` inputs that are bound (private/alpha-renamable) by this constructor.
+    pub(crate) bound_slots: BTreeSet<ColumnId>,
 }
 impl Relation {
     /// Given the variables in two atoms, and the functional dependencies (`implicit_rules`)
@@ -317,6 +329,7 @@ impl Relation {
         implicit_rules: TVec<ImplicitRuleId, ImplicitRule>,
         extract_cost: Option<u64>,
         commutative: bool,
+        bound_slots: BTreeSet<ColumnId>,
     ) -> Self {
         Self {
             name,
@@ -326,6 +339,7 @@ impl Relation {
             columns,
             extract_cost,
             commutative,
+            bound_slots,
         }
     }
     pub(crate) fn primitive(
@@ -355,6 +369,7 @@ impl Relation {
             columns,
             extract_cost: None,
             commutative: false,
+            bound_slots: BTreeSet::new(),
         }
     }
     pub(crate) fn extern_const(name: &'static str, ty: TypeId, expr: &'static str) -> Self {
@@ -367,6 +382,7 @@ impl Relation {
             columns,
             extract_cost: None,
             commutative: false,
+            bound_slots: BTreeSet::new(),
         }
     }
     pub(crate) fn forall(name: &'static str, ty: TypeId) -> Self {
@@ -380,6 +396,7 @@ impl Relation {
             columns,
             extract_cost: None,
             commutative: false,
+            bound_slots: BTreeSet::new(),
         }
     }
     pub(crate) fn global(name: &'static str, id: GlobalId, ty: TypeId) -> Self {
@@ -393,6 +410,7 @@ impl Relation {
             columns,
             extract_cost: None,
             commutative: false,
+            bound_slots: BTreeSet::new(),
         }
     }
     /// Whether it is sound to turn entry on this into an insert.
@@ -1708,6 +1726,10 @@ impl Theory {
                 }
             }
         }
+        for agg in &self.aggregates {
+            relations_to_keep[agg.target_rel] = true;
+            relations_to_keep[agg.source_rel] = true;
+        }
         let mut fixpoint = false;
         while !fixpoint {
             fixpoint = true;
@@ -1856,6 +1878,15 @@ impl Theory {
                     .collect(),
             })
             .collect();
+        self.aggregates = mem::take(&mut self.aggregates)
+            .into_iter()
+            .map(|a| lir::AggregateSpec {
+                target_rel: remap_relations[a.target_rel].unwrap(),
+                source_rel: remap_relations[a.source_rel].unwrap(),
+                key_cols: a.key_cols,
+                op: a.op,
+            })
+            .collect();
         self.relations = TVec::from_iter_ordered(self.relations.into_iter_enumerate().filter_map(
             |(relation_id, mut relation)| {
                 remap_relations[relation_id].map(|new_relation_id| {
@@ -1930,6 +1961,7 @@ mod debug_print {
                     containers: _,
                     analyses: _,
                     confluents: _,
+                    aggregates: _,
                     symbolic_rules,
                     rulesets,
                     confluent_rulesets: _,
@@ -2055,6 +2087,7 @@ mod debug_print {
                     invariant_permutations,
                     extract_cost: _,
                     commutative: _,
+                    bound_slots: _,
                 },
             ) = self;
 
@@ -2173,6 +2206,7 @@ mod debug_print {
         fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
             match self {
                 TypeKind::Symbolic => f.write_str("[symbolic]"),
+                TypeKind::Slotted => f.write_str("[slotted]"),
                 TypeKind::Primitive { type_path, .. } => f.write_str(type_path),
             }
         }

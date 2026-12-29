@@ -13,6 +13,7 @@ use quote::{format_ident, quote};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod query;
+mod slotted_relation;
 mod table_relation;
 
 macro_rules! impl_unzip_iter {
@@ -321,7 +322,6 @@ fn codegen_analysis_propagate(
             .expect("analysis relation must exist in LIR");
         let analysis_var = ident::rel_var(analysis_rel);
         let sort_type = &theory.types[analysis.sort];
-        let sort_ty = ident::type_ty(sort_type);
         let sort_uf = ident::type_uf(sort_type);
         let record_tightened = confluent_analysis_rels.contains(&analysis.analysis_rel);
         let tightened_out_var = format_ident!("__confluent_tightened_{}", analysis.analysis_rel.0);
@@ -378,37 +378,51 @@ fn codegen_analysis_propagate(
                 .collect_vec();
             let out_ident = ident::column(out_col);
 
+            let sort_is_slotted = theory.types[analysis.sort].is_slotted();
+            let sort_raw_ty = ident::type_raw_ty(&theory.types[analysis.sort]);
             let canon_cols: Vec<TokenStream> = ctor_rel
                 .columns
                 .iter_enumerate()
                 .filter_map(|(c, ty_id)| {
                     let ty = &theory.types[ty_id];
-                    (ty.kind == TypeKind::Symbolic).then(|| {
-                        let col_ident = ident::column(c);
-                        let col_uf = ident::type_uf(ty);
-                        quote! { let #col_ident = self.uf.#col_uf.find(#col_ident); }
-                    })
+                    let col_ident = ident::column(c);
+                    match ty.kind {
+                        TypeKind::Symbolic => {
+                            let col_uf = ident::type_uf(ty);
+                            Some(quote! { let #col_ident = self.uf.#col_uf.find(#col_ident); })
+                        }
+                        TypeKind::Slotted => {
+                            let col_uf = ident::type_uf(ty);
+                            Some(quote! { let #col_ident = self.uf.#col_uf.find_applied(&mut self.uf.slots, #col_ident); })
+                        }
+                        TypeKind::Primitive { .. } => None,
+                    }
                 })
                 .collect();
 
             let mut pass1_fetch_metas = Vec::new();
             let mut pass2_fetch_metas = Vec::new();
             let mut make_inputs = Vec::new();
-            let mut sort_key_idents = Vec::new();
+            let mut sort_key_exprs = Vec::new();
 
             for &c in key_columns {
                 let col_ident = ident::column(c);
                 if ctor_rel.columns[c] == analysis.sort {
                     let meta_ident = format_ident!("__meta_{}", c.0);
-                    sort_key_idents.push(col_ident.clone());
+                    let raw_expr = if sort_is_slotted {
+                        quote! { #col_ident.id }
+                    } else {
+                        quote! { #col_ident }
+                    };
+                    sort_key_exprs.push(raw_expr.clone());
                     pass1_fetch_metas.push(quote! {
-                        let Some(#meta_ident) = self.#analysis_var.get_analysis(#col_ident) else {
+                        let Some(#meta_ident) = self.#analysis_var.get_analysis(#raw_expr) else {
                             __deferred.push((#(#all_cols,)*));
                             continue;
                         };
                     });
                     pass2_fetch_metas.push(quote! {
-                        let Some(#meta_ident) = self.#analysis_var.get_analysis(#col_ident) else {
+                        let Some(#meta_ident) = self.#analysis_var.get_analysis(#raw_expr) else {
                             continue;
                         };
                     });
@@ -420,6 +434,11 @@ fn codegen_analysis_propagate(
                     make_inputs.push(quote!(#col_ident));
                 }
             }
+            let out_raw_expr = if sort_is_slotted {
+                quote! { #out_ident.id }
+            } else {
+                quote! { #out_ident }
+            };
 
             let call = query::prim_call_expr(&make_fn, uf_arg, ctx_kind, &make_inputs);
 
@@ -449,7 +468,7 @@ fn codegen_analysis_propagate(
 
             let pass1_apply = wrap_call(quote! {
                 let (__changed, __tightened) = self.#analysis_var.set_analysis(
-                    #out_ident,
+                    #out_raw_expr,
                     __val,
                     &mut self.uf,
                     ctx,
@@ -459,7 +478,7 @@ fn codegen_analysis_propagate(
                     __pass1_progress = true;
                 }
                 if __tightened {
-                    self.#analysis_var.tightened_keys.push(#out_ident);
+                    self.#analysis_var.tightened_keys.push(#out_raw_expr);
                 }
             });
 
@@ -489,22 +508,36 @@ fn codegen_analysis_propagate(
                 }
             });
 
-            if !sort_key_idents.is_empty() {
+            if !sort_key_exprs.is_empty() {
                 let pass2_apply = wrap_call(quote! {
                     let (_, __tightened) = self.#analysis_var.set_analysis(
-                        #out_ident,
+                        #out_raw_expr,
                         __val,
                         &mut self.uf,
                         ctx,
                         self.latest_timestamp,
                     );
                     if __tightened {
-                        self.#analysis_var.tightened_keys.push(#out_ident);
+                        self.#analysis_var.tightened_keys.push(#out_raw_expr);
                     }
                 });
+                let ctor_has_parent_index = ctor_rel
+                    .columns
+                    .iter()
+                    .any(|ty| theory.types[ty].is_slotted())
+                    && !(ctor_rel.columns.len() == 2
+                        && key_columns.len() == 1
+                        && key_columns.contains(&ColumnId(0))
+                        && theory.types[ctor_rel.columns[ColumnId(0)]].is_slotted()
+                        && !theory.types[ctor_rel.columns[ColumnId(1)]].is_slotted());
+                let iter_expr = if ctor_has_parent_index {
+                    quote! { self.#ctor_var.iter_live_rows_touching(&__tightened) }
+                } else {
+                    quote! { self.#ctor_var.iter_live_rows() }
+                };
                 pass2_hooks.push(quote! {
-                    for (#(#all_cols,)*) in self.#ctor_var.iter_live_rows() {
-                        let __touches = false #(|| __tightened_contains(&__tightened, #sort_key_idents))*;
+                    for (#(#all_cols,)*) in #iter_expr {
+                        let __touches = false #(|| __tightened_contains(&__tightened, #sort_key_exprs))*;
                         if !__touches {
                             continue;
                         }
@@ -513,13 +546,26 @@ fn codegen_analysis_propagate(
                     }
                 });
             }
+            let _ = &sort_raw_ty;
         }
 
+        let sort_is_slotted = theory.types[analysis.sort].is_slotted();
+        let sort_raw_ty = ident::type_raw_ty(&theory.types[analysis.sort]);
+        let canon_tightened_k = if sort_is_slotted {
+            quote! { self.uf.#sort_uf.find_root_imm(__k) }
+        } else {
+            quote! { self.uf.#sort_uf.find(__k) }
+        };
+        let canon_tightened_ref = if sort_is_slotted {
+            quote! { *__k = self.uf.#sort_uf.find_root_imm(*__k); }
+        } else {
+            quote! { *__k = self.uf.#sort_uf.find(*__k); }
+        };
         let pass2_block = if pass2_hooks.is_empty() {
             if record_tightened {
                 quote! {
                     for __k in self.#analysis_var.tightened_keys.drain(..) {
-                        #tightened_out_var.push(self.uf.#sort_uf.find(__k));
+                        #tightened_out_var.push(#canon_tightened_k);
                     }
                 }
             } else {
@@ -532,7 +578,7 @@ fn codegen_analysis_propagate(
                 quote! {}
             };
             quote! {
-                let __tightened_contains = |keys: &[#sort_ty], target: #sort_ty| -> bool {
+                let __tightened_contains = |keys: &[#sort_raw_ty], target: #sort_raw_ty| -> bool {
                     if keys.len() <= 8 {
                         keys.contains(&target)
                     } else {
@@ -545,7 +591,7 @@ fn codegen_analysis_propagate(
                     }
                     let mut __tightened = std::mem::take(&mut self.#analysis_var.tightened_keys);
                     for __k in &mut __tightened {
-                        *__k = self.uf.#sort_uf.find(*__k);
+                        #canon_tightened_ref
                     }
                     __tightened.sort_unstable();
                     __tightened.dedup();
@@ -592,10 +638,10 @@ fn codegen_confluent_propagate(theory: &Theory) -> (TokenStream, TokenStream) {
 
     for conf in &theory.confluents {
         if seen_tightened_analyses.insert(conf.analysis_rel) {
-            let sort_ty = ident::type_ty(&theory.types[conf.sort]);
+            let sort_raw_ty = ident::type_raw_ty(&theory.types[conf.sort]);
             let t_var = format_ident!("__confluent_tightened_{}", conf.analysis_rel.0);
             snapshot_stmts.extend(quote! {
-                let mut #t_var: Vec<#sort_ty> = Vec::new();
+                let mut #t_var: Vec<#sort_raw_ty> = Vec::new();
             });
         }
         for hook in &conf.hooks {
@@ -619,7 +665,8 @@ fn codegen_confluent_propagate(theory: &Theory) -> (TokenStream, TokenStream) {
             .expect("confluent analysis relation must exist in LIR");
         let analysis_var = ident::rel_var(analysis_rel);
         let sort_type = &theory.types[conf.sort];
-        let sort_ty = ident::type_ty(sort_type);
+        let sort_is_slotted = sort_type.is_slotted();
+        let sort_ty = ident::type_raw_ty(sort_type);
         let sort_uf = ident::type_uf(sort_type);
         let sort_union_rule = ident::type_union_rule(sort_type);
         let tightened_var = format_ident!("__confluent_tightened_{}", conf.analysis_rel.0);
@@ -676,11 +723,18 @@ fn codegen_confluent_propagate(theory: &Theory) -> (TokenStream, TokenStream) {
                 .iter_enumerate()
                 .filter_map(|(c, ty_id)| {
                     let ty = &theory.types[ty_id];
-                    (ty.kind == TypeKind::Symbolic).then(|| {
-                        let col_ident = ident::column(c);
-                        let col_uf = ident::type_uf(ty);
-                        quote! { let #col_ident = self.uf.#col_uf.find(#col_ident); }
-                    })
+                    let col_ident = ident::column(c);
+                    match ty.kind {
+                        TypeKind::Symbolic => {
+                            let col_uf = ident::type_uf(ty);
+                            Some(quote! { let #col_ident = self.uf.#col_uf.find(#col_ident); })
+                        }
+                        TypeKind::Slotted => {
+                            let col_uf = ident::type_uf(ty);
+                            Some(quote! { let #col_ident = self.uf.#col_uf.find_applied(&mut self.uf.slots, #col_ident); })
+                        }
+                        TypeKind::Primitive { .. } => None,
+                    }
                 })
                 .collect();
 
@@ -690,9 +744,14 @@ fn codegen_confluent_propagate(theory: &Theory) -> (TokenStream, TokenStream) {
                 if ctor_rel.columns[c] == conf.sort {
                     let col_ident = ident::column(c);
                     let meta_ident = format_ident!("__cmeta_{}", c.0);
-                    touch_idents.push(col_ident.clone());
+                    let raw_expr = if sort_is_slotted {
+                        quote! { #col_ident.id }
+                    } else {
+                        quote! { #col_ident }
+                    };
+                    touch_idents.push(raw_expr.clone());
                     fetch_metas.push(quote! {
-                        let Some(#meta_ident) = self.#analysis_var.get_analysis(#col_ident) else {
+                        let Some(#meta_ident) = self.#analysis_var.get_analysis(#raw_expr) else {
                             continue;
                         };
                     });
@@ -700,9 +759,14 @@ fn codegen_confluent_propagate(theory: &Theory) -> (TokenStream, TokenStream) {
             }
             let any_out_meta = hooks.iter().any(|h| h.pass_out_meta);
             if any_out_meta {
-                touch_idents.push(out_ident.clone());
+                let raw_out = if sort_is_slotted {
+                    quote! { #out_ident.id }
+                } else {
+                    quote! { #out_ident }
+                };
+                touch_idents.push(raw_out.clone());
                 fetch_metas.push(quote! {
-                    let Some(__cmeta_out) = self.#analysis_var.get_analysis(#out_ident) else {
+                    let Some(__cmeta_out) = self.#analysis_var.get_analysis(#raw_out) else {
                         continue;
                     };
                 });
@@ -744,16 +808,31 @@ fn codegen_confluent_propagate(theory: &Theory) -> (TokenStream, TokenStream) {
 
                 let call = query::prim_call_expr(&fn_ident, uf_arg, ctx_kind, &inputs);
                 let apply_action = match hook.target {
-                    crate::lir::ConfluentTarget::Id => quote! {
-                        let __rhs = self.uf.#sort_uf.find(__res);
-                        let __lhs = self.uf.#sort_uf.find(#out_ident);
-                        if __lhs != __rhs {
-                            self.uf.#sort_union_rule(__lhs, __rhs, "confluent");
+                    crate::lir::ConfluentTarget::Id => {
+                        if sort_is_slotted {
+                            quote! {
+                                let __rhs = self.uf.#sort_uf.find_applied(&mut self.uf.slots, __res);
+                                let __lhs = self.uf.#sort_uf.find_applied(&mut self.uf.slots, #out_ident);
+                                if __lhs != __rhs {
+                                    self.uf.#sort_union_rule(__lhs, __rhs, "confluent");
+                                }
+                                self.delta.#subsume_fn((#(#key_idents,)*));
+                                __confluent_hook_fired = true;
+                                continue;
+                            }
+                        } else {
+                            quote! {
+                                let __rhs = self.uf.#sort_uf.find(__res);
+                                let __lhs = self.uf.#sort_uf.find(#out_ident);
+                                if __lhs != __rhs {
+                                    self.uf.#sort_union_rule(__lhs, __rhs, "confluent");
+                                }
+                                self.delta.#subsume_fn((#(#key_idents,)*));
+                                __confluent_hook_fired = true;
+                                continue;
+                            }
                         }
-                        self.delta.#subsume_fn((#(#key_idents,)*));
-                        __confluent_hook_fired = true;
-                        continue;
-                    },
+                    }
                     crate::lir::ConfluentTarget::Ctor(target_rel_id) => {
                         let target_rel = theory.relations[target_rel_id]
                             .as_ref()
@@ -766,24 +845,48 @@ fn codegen_confluent_propagate(theory: &Theory) -> (TokenStream, TokenStream) {
                                 let arg_uf = ident::type_uf(arg_ty);
                                 quote! { self.uf.#arg_uf.find(__res) }
                             }
+                            TypeKind::Slotted => {
+                                let arg_uf = ident::type_uf(arg_ty);
+                                quote! { self.uf.#arg_uf.find_applied(&mut self.uf.slots, __res) }
+                            }
                             TypeKind::Primitive { .. } => quote! { __res },
                         };
-                        quote! {
-                            let __arg = #canon_arg;
-                            let __rhs = if let Some((__existing,)) = self.#target_var.get_raw((__arg,)) {
-                                self.uf.#sort_uf.find(__existing)
-                            } else {
-                                let __fresh = self.uf.#sort_uf.add_eclass();
-                                self.delta.#target_insert((__arg, __fresh));
-                                __fresh
-                            };
-                            let __lhs = self.uf.#sort_uf.find(#out_ident);
-                            if __lhs != __rhs {
-                                self.uf.#sort_union_rule(__lhs, __rhs, "confluent");
+                        if sort_is_slotted {
+                            quote! {
+                                let __arg = #canon_arg;
+                                let __rhs = if let Some((__existing,)) = self.#target_var.get_raw((__arg,), &mut self.uf) {
+                                    self.uf.#sort_uf.find_applied(&mut self.uf.slots, __existing)
+                                } else {
+                                    let __fresh = runtime::Applied::closed(self.uf.#sort_uf.add_closed());
+                                    self.delta.#target_insert((__arg, __fresh));
+                                    __fresh
+                                };
+                                let __lhs = self.uf.#sort_uf.find_applied(&mut self.uf.slots, #out_ident);
+                                if __lhs != __rhs {
+                                    self.uf.#sort_union_rule(__lhs, __rhs, "confluent");
+                                }
+                                self.delta.#subsume_fn((#(#key_idents,)*));
+                                __confluent_hook_fired = true;
+                                continue;
                             }
-                            self.delta.#subsume_fn((#(#key_idents,)*));
-                            __confluent_hook_fired = true;
-                            continue;
+                        } else {
+                            quote! {
+                                let __arg = #canon_arg;
+                                let __rhs = if let Some((__existing,)) = self.#target_var.get_raw((__arg,)) {
+                                    self.uf.#sort_uf.find(__existing)
+                                } else {
+                                    let __fresh = self.uf.#sort_uf.add_eclass();
+                                    self.delta.#target_insert((__arg, __fresh));
+                                    __fresh
+                                };
+                                let __lhs = self.uf.#sort_uf.find(#out_ident);
+                                if __lhs != __rhs {
+                                    self.uf.#sort_union_rule(__lhs, __rhs, "confluent");
+                                }
+                                self.delta.#subsume_fn((#(#key_idents,)*));
+                                __confluent_hook_fired = true;
+                                continue;
+                            }
                         }
                     }
                 };
@@ -827,14 +930,32 @@ fn codegen_confluent_propagate(theory: &Theory) -> (TokenStream, TokenStream) {
             });
 
             if !touch_idents.is_empty() {
+                let ctor_has_parent_index = ctor_rel
+                    .columns
+                    .iter()
+                    .any(|ty| theory.types[ty].is_slotted())
+                    && !(ctor_rel.columns.len() == 2
+                        && key_columns.len() == 1
+                        && key_columns.contains(&ColumnId(0))
+                        && theory.types[ctor_rel.columns[ColumnId(0)]].is_slotted()
+                        && !theory.types[ctor_rel.columns[ColumnId(1)]].is_slotted());
+                let iter_expr = if ctor_has_parent_index {
+                    quote! { self.#ctor_var.iter_live_rows_touching(&#tightened_var) }
+                } else {
+                    quote! { self.#ctor_var.iter_live_rows() }
+                };
                 pass2_blocks.extend(quote! {
                     {
                         let mut __touched = Vec::new();
-                        for (#(#all_cols,)*) in self.#ctor_var.iter_live_rows() {
+                        for (#(#all_cols,)*) in #iter_expr {
                             let __touches = false #(|| __ct_contains(&#tightened_var, #touch_idents))*;
                             if __touches {
                                 __touched.push((#(#all_cols,)*));
                             }
+                        }
+                        if __touched.len() > 1 {
+                            __touched.sort_unstable();
+                            __touched.dedup();
                         }
                         for (#(#all_cols,)*) in __touched {
                             #(#canon_cols)*
@@ -866,13 +987,238 @@ fn codegen_confluent_propagate(theory: &Theory) -> (TokenStream, TokenStream) {
     (snapshot_stmts, body)
 }
 
+fn codegen_aggregate_propagate(theory: &Theory) -> TokenStream {
+    if theory.aggregates.is_empty() {
+        return quote! {};
+    }
+    let mut blocks = TokenStream::new();
+    for agg in &theory.aggregates {
+        let src_rel = theory.relations[agg.source_rel]
+            .as_ref()
+            .expect("aggregate source relation must exist in LIR");
+        let dst_rel = theory.relations[agg.target_rel]
+            .as_ref()
+            .expect("aggregate target relation must exist in LIR");
+        let src_var = ident::rel_var(src_rel);
+        let dst_var = ident::rel_var(dst_rel);
+        let src_cols = src_rel.columns.enumerate().map(ident::column).collect_vec();
+
+        let key_group_tys: Vec<TokenStream> = agg
+            .key_cols
+            .iter()
+            .map(|&c| {
+                let ty = &theory.types[src_rel.columns[c]];
+                if ty.is_slotted() {
+                    ident::type_raw_ty(ty)
+                } else {
+                    ident::type_ty(ty)
+                }
+            })
+            .collect();
+        let key_group_exprs: Vec<TokenStream> = agg
+            .key_cols
+            .iter()
+            .map(|&c| {
+                let col = ident::column(c);
+                let ty = &theory.types[src_rel.columns[c]];
+                if ty.is_slotted() {
+                    quote! { #col.id }
+                } else {
+                    quote! { #col }
+                }
+            })
+            .collect();
+        let key_unpacked: Vec<syn::Ident> = (0..agg.key_cols.len())
+            .map(|i| format_ident!("__ak_{i}"))
+            .collect();
+        let key_reconstructed: Vec<TokenStream> = agg
+            .key_cols
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let kv = &key_unpacked[i];
+                let ty = &theory.types[src_rel.columns[c]];
+                if ty.is_slotted() {
+                    let uf = ident::type_uf(ty);
+                    quote! { runtime::Applied::new(#kv, self.uf.#uf.live_slots(#kv)) }
+                } else {
+                    quote! { #kv }
+                }
+            })
+            .collect();
+
+        let build_rows = match &agg.op {
+            crate::lir::AggregateOp::Count => quote! {
+                let mut __groups: std::collections::BTreeMap<(#(#key_group_tys,)*), i64> =
+                    std::collections::BTreeMap::new();
+                for (#(#src_cols,)*) in self.#src_var.iter_all() {
+                    *__groups.entry((#(#key_group_exprs,)*)).or_insert(0i64) += 1i64;
+                }
+                let mut __agg_rows = Vec::with_capacity(__groups.len());
+                for ((#(#key_unpacked,)*), __val) in __groups {
+                    __agg_rows.push((#(#key_reconstructed,)* __val,));
+                }
+            },
+            crate::lir::AggregateOp::Sum(val_col) => {
+                let val_ty_data = &theory.types[src_rel.columns[*val_col]];
+                let val_ty = ident::type_ty(val_ty_data);
+                let val_id = ident::column(*val_col);
+                let update_stmt = if val_ty_data.name == "f64" {
+                    quote! {
+                        __groups
+                            .entry((#(#key_group_exprs,)*))
+                            .and_modify(|e| *e = OrdF64(e.0 + #val_id.0))
+                            .or_insert(#val_id);
+                    }
+                } else {
+                    quote! {
+                        *__groups.entry((#(#key_group_exprs,)*)).or_insert(0i64) += #val_id;
+                    }
+                };
+                quote! {
+                    let mut __groups: std::collections::BTreeMap<(#(#key_group_tys,)*), #val_ty> =
+                        std::collections::BTreeMap::new();
+                    for (#(#src_cols,)*) in self.#src_var.iter_all() {
+                        #update_stmt
+                    }
+                    let mut __agg_rows = Vec::with_capacity(__groups.len());
+                    for ((#(#key_unpacked,)*), __val) in __groups {
+                        __agg_rows.push((#(#key_reconstructed,)* __val,));
+                    }
+                }
+            }
+            crate::lir::AggregateOp::Min(val_col) => {
+                let val_ty = ident::type_ty(&theory.types[src_rel.columns[*val_col]]);
+                let val_id = ident::column(*val_col);
+                quote! {
+                    let mut __groups: std::collections::BTreeMap<(#(#key_group_tys,)*), #val_ty> =
+                        std::collections::BTreeMap::new();
+                    for (#(#src_cols,)*) in self.#src_var.iter_all() {
+                        __groups
+                            .entry((#(#key_group_exprs,)*))
+                            .and_modify(|e| { if #val_id < *e { *e = #val_id; } })
+                            .or_insert(#val_id);
+                    }
+                    let mut __agg_rows = Vec::with_capacity(__groups.len());
+                    for ((#(#key_unpacked,)*), __val) in __groups {
+                        __agg_rows.push((#(#key_reconstructed,)* __val,));
+                    }
+                }
+            }
+            crate::lir::AggregateOp::Max(val_col) => {
+                let val_ty = ident::type_ty(&theory.types[src_rel.columns[*val_col]]);
+                let val_id = ident::column(*val_col);
+                quote! {
+                    let mut __groups: std::collections::BTreeMap<(#(#key_group_tys,)*), #val_ty> =
+                        std::collections::BTreeMap::new();
+                    for (#(#src_cols,)*) in self.#src_var.iter_all() {
+                        __groups
+                            .entry((#(#key_group_exprs,)*))
+                            .and_modify(|e| { if #val_id > *e { *e = #val_id; } })
+                            .or_insert(#val_id);
+                    }
+                    let mut __agg_rows = Vec::with_capacity(__groups.len());
+                    for ((#(#key_unpacked,)*), __val) in __groups {
+                        __agg_rows.push((#(#key_reconstructed,)* __val,));
+                    }
+                }
+            }
+            crate::lir::AggregateOp::TopK {
+                item_col,
+                score_col,
+                k,
+                min_score,
+            } => {
+                let item_ty_data = &theory.types[src_rel.columns[*item_col]];
+                let item_id = ident::column(*item_col);
+                let score_ty = ident::type_ty(&theory.types[src_rel.columns[*score_col]]);
+                let score_id = ident::column(*score_col);
+                let item_group_ty = if item_ty_data.is_slotted() {
+                    ident::type_raw_ty(item_ty_data)
+                } else {
+                    ident::type_ty(item_ty_data)
+                };
+                let item_extract = if item_ty_data.is_slotted() {
+                    quote! { #item_id.id }
+                } else {
+                    quote! { #item_id }
+                };
+                let item_reconstruct = if item_ty_data.is_slotted() {
+                    let uf = ident::type_uf(item_ty_data);
+                    quote! { runtime::Applied::new(__item, self.uf.#uf.live_slots(__item)) }
+                } else {
+                    quote! { __item }
+                };
+                let min_filter = match min_score {
+                    Some(m) => quote! { if #score_id < #m { continue; } },
+                    None => quote! {},
+                };
+                quote! {
+                    let mut __groups: std::collections::BTreeMap<
+                        (#(#key_group_tys,)*),
+                        Vec<(#score_ty, #item_group_ty)>
+                    > = std::collections::BTreeMap::new();
+                    for (#(#src_cols,)*) in self.#src_var.iter_all() {
+                        #min_filter
+                        __groups
+                            .entry((#(#key_group_exprs,)*))
+                            .or_default()
+                            .push((#score_id, #item_extract));
+                    }
+                    let mut __agg_rows = Vec::new();
+                    for ((#(#key_unpacked,)*), mut __cands) in __groups {
+                        __cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        let mut __taken: Vec<#item_group_ty> = Vec::with_capacity(#k);
+                        for (_, __item) in __cands {
+                            if __taken.len() >= #k {
+                                break;
+                            }
+                            if !__taken.contains(&__item) {
+                                __taken.push(__item);
+                                __agg_rows.push((#(#key_reconstructed,)* #item_reconstruct,));
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        blocks.extend(quote! {
+            if self.#src_var.changed_last_tick() {
+                #build_rows
+                __agg_any_changed |= self.#dst_var.sync_aggregate_rows(__agg_rows, self.latest_timestamp);
+            }
+        });
+    }
+
+    quote! {
+        let mut __agg_any_changed = false;
+        #blocks
+        changed |= __agg_any_changed;
+    }
+}
+
 pub(crate) fn codegen(theory: &Theory) -> TokenStream {
-    let (uf_ident, uf_ty, uf_ty_names) = theory
+    let has_slotted = theory.types.iter().any(|t| t.is_slotted());
+    let (uf_ident, uf_raw_ty, uf_col_ty, uf_ty_names, uf_is_slotted) = theory
         .types
         .iter()
         .filter_map(|type_| match type_.kind {
             TypeKind::Primitive { .. } => None,
-            TypeKind::Symbolic => Some((ident::type_uf(type_), ident::type_ty(type_), type_.name)),
+            TypeKind::Symbolic => Some((
+                ident::type_uf(type_),
+                ident::type_raw_ty(type_),
+                ident::type_ty(type_),
+                type_.name,
+                false,
+            )),
+            TypeKind::Slotted => Some((
+                ident::type_uf(type_),
+                ident::type_raw_ty(type_),
+                ident::type_ty(type_),
+                type_.name,
+                true,
+            )),
         })
         .collect_vecs();
 
@@ -1567,11 +1913,22 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             .map(|ty| &theory.types[ty])
             .filter(|ty| ty.name != "unit")
             .collect_vec();
-        let (global_type_symbolic, global_type_symbolic_uf) = types_used_in_global_variables
+        let global_type_update_stmts: Vec<TokenStream> = types_used_in_global_variables
             .iter()
-            .filter(|ty| matches!(ty.kind, TypeKind::Symbolic))
-            .map(|ty| (ident::type_global(ty), ident::type_uf(ty)))
-            .collect_vecs();
+            .filter_map(|ty| {
+                let field = ident::type_global(ty);
+                let uf = ident::type_uf(ty);
+                match ty.kind {
+                    TypeKind::Symbolic => Some(quote! {
+                        self.#field.update(&mut self.uf.#uf);
+                    }),
+                    TypeKind::Slotted => Some(quote! {
+                        self.#field.update_with(|x| self.uf.#uf.find_applied(&mut self.uf.slots, x));
+                    }),
+                    TypeKind::Primitive { .. } => None,
+                }
+            })
+            .collect();
         let global_type = types_used_in_global_variables
             .iter()
             .map(|ty| ident::type_global(ty))
@@ -1596,6 +1953,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             theory.confluents.iter().map(|c| c.analysis_rel).collect();
         let analysis_propagate = codegen_analysis_propagate(theory, &confluent_analysis_rels);
         let (confluent_snapshots, confluent_propagate) = codegen_confluent_propagate(theory);
+        let aggregate_propagate = codegen_aggregate_propagate(theory);
         let inner_settle_body = if theory.confluents.is_empty() {
             let call_analyses = if theory.analyses.is_empty() {
                 quote! {}
@@ -1629,6 +1987,9 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 quote! { self.settle_analyses(#ctx_arg_sole); }
             };
             quote! {
+                // apply explicit subsumes on raw pre-uproot keys so cross-key merges stay live-wins
+                #(self.#subsumable_rel_ident.apply_subsumes_raw(&mut self.delta.#subsumable_delta_field);)*
+
                 // initial
                 #(self.#relation_ident.update_begin(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
 
@@ -1642,8 +2003,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     }
                 }
 
-                // apply pending subsumes and deletes before finalizing new/all
-                #(self.#subsumable_rel_ident.apply_subsumes(&mut self.delta.#subsumable_delta_field, &mut self.uf);)*
+                // apply deferred subsumes (for rows inserted+subsumed in this tick) and deletes before finalizing new/all
+                #(self.#subsumable_rel_ident.apply_subsumes_deferred(&mut self.uf);)*
                 let mut any_deleted = false;
                 #(any_deleted |= self.#deletable_rel_ident.apply_deletes(&mut self.delta.#deletable_delta_field, &mut self.uf);)*
 
@@ -1705,6 +2066,9 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             quote! {
                 let mut any_deleted = false;
                 for __hook_iter in 0..16usize {
+                    // apply explicit subsumes on raw pre-uproot keys so cross-key merges stay live-wins
+                    #(self.#subsumable_rel_ident.apply_subsumes_raw(&mut self.delta.#subsumable_delta_field);)*
+
                     // initial
                     #(self.#relation_ident.update_begin(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
 
@@ -1721,8 +2085,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     // FD tables have already consumed their delta rows; clear them before confluent hooks push new ones.
                     #(self.delta.#fd_delta_row.clear();)*
 
-                    // apply pending subsumes and deletes before analysis/confluent hooks
-                    #(self.#subsumable_rel_ident.apply_subsumes(&mut self.delta.#subsumable_delta_field, &mut self.uf);)*
+                    // apply deferred subsumes and deletes before analysis/confluent hooks
+                    #(self.#subsumable_rel_ident.apply_subsumes_deferred(&mut self.uf);)*
                     #(any_deleted |= self.#deletable_rel_ident.apply_deletes(&mut self.delta.#deletable_delta_field, &mut self.uf);)*
 
                     let __confluent_hook_fired = #call_settle;
@@ -1813,10 +2177,9 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 // finalize
                 #(self.#relation_ident.update_finalize(&mut self.delta.#delta_row, &mut self.uf, ctx, self.latest_timestamp);)*
 
-                #(
-                    self.#global_type_symbolic.update(&mut self.uf.#global_type_symbolic_uf);
-                )*
+                #(#global_type_update_stmts)*
                 let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
+                #aggregate_propagate
                 #( changed |= self.#global_type.update_finalize(self.latest_timestamp); )*
                 #( changed |= self.#relation_ident.has_new(); )*
                 self.uf.reset_num_uprooted();
@@ -1831,6 +2194,11 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #[allow(unreachable_pub)]
             pub fn clear_delta(&mut self) {
                 self.delta.clear();
+            }
+            #[allow(dead_code, unreachable_pub)]
+            #[inline]
+            pub fn latest_timestamp(&self) -> runtime::TimeStamp {
+                self.latest_timestamp
             }
             #[allow(unreachable_pub)]
             #[inline(never)]
@@ -1951,7 +2319,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         .iter()
         .filter_map(|type_| match type_.kind {
             TypeKind::Primitive { .. } => None,
-            TypeKind::Symbolic => Some((
+            TypeKind::Symbolic | TypeKind::Slotted => Some((
                 ident::type_union_rule(type_),
                 ident::type_union_explicit(type_),
             )),
@@ -1960,7 +2328,157 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
 
     let serde_attr = serde_derive();
     let serde_skip_attr = serde_skip();
-    let eclass_serde_attr = vec![serde_attr.clone(); uf_ty.len()];
+    let eclass_serde_attr = vec![serde_attr.clone(); uf_raw_ty.len()];
+
+    let uf_fields: Vec<TokenStream> = uf_ident
+        .iter()
+        .zip(&uf_raw_ty)
+        .zip(&uf_is_slotted)
+        .map(|((ident, raw_ty), &slotted)| {
+            if slotted {
+                quote! { pub #ident: runtime::SlottedUnionFind<#raw_ty>, }
+            } else {
+                quote! { pub #ident: UnionFind<#raw_ty>, }
+            }
+        })
+        .collect();
+    let slots_field = if has_slotted {
+        quote! { pub slots: runtime::SlotMapArena, }
+    } else {
+        quote! {}
+    };
+    let clear_slots = if has_slotted {
+        quote! { self.slots.clear(); }
+    } else {
+        quote! {}
+    };
+    let uf_union_methods: Vec<TokenStream> = uf_ident
+        .iter()
+        .zip(&uf_col_ty)
+        .zip(&uf_ty_names)
+        .zip(&uf_union_rule)
+        .zip(&uf_union_explicit)
+        .zip(&uf_is_slotted)
+        .map(
+            |(((((ident, col_ty), ty_name), union_rule), union_explicit), &slotted)| {
+                if slotted {
+                    quote! {
+                        #[inline]
+                        pub fn #union_rule(&mut self, a: #col_ty, b: #col_ty, label: &'static str) -> #col_ty {
+                            let ra = self.#ident.find_applied(&mut self.slots, a);
+                            let rb = self.#ident.find_applied(&mut self.slots, b);
+                            if ra != rb {
+                                if let Some(ex) = &mut self.explain {
+                                    ex.record_union(#ty_name, a.id.inner(), b.id.inner(), RawReason::Rule(label.to_owned()));
+                                }
+                                self.#ident.union_applied(&mut self.slots, ra, rb)
+                            } else {
+                                ra
+                            }
+                        }
+                        #[inline]
+                        pub fn #union_explicit(&mut self, a: #col_ty, b: #col_ty, label: &'static str) -> #col_ty {
+                            let ra = self.#ident.find_applied(&mut self.slots, a);
+                            let rb = self.#ident.find_applied(&mut self.slots, b);
+                            if ra != rb {
+                                if let Some(ex) = &mut self.explain {
+                                    ex.record_union(#ty_name, a.id.inner(), b.id.inner(), RawReason::Explicit(label.to_owned()));
+                                }
+                                self.#ident.union_applied(&mut self.slots, ra, rb)
+                            } else {
+                                ra
+                            }
+                        }
+                    }
+                } else {
+                    quote! {
+                        #[inline]
+                        pub fn #union_rule(&mut self, a: #col_ty, b: #col_ty, label: &'static str) -> #col_ty {
+                            let ra = self.#ident.find(a);
+                            let rb = self.#ident.find(b);
+                            if ra != rb {
+                                if let Some(ex) = &mut self.explain {
+                                    ex.record_union(#ty_name, a.inner(), b.inner(), RawReason::Rule(label.to_owned()));
+                                }
+                                self.#ident.union(ra, rb)
+                            } else {
+                                ra
+                            }
+                        }
+                        #[inline]
+                        pub fn #union_explicit(&mut self, a: #col_ty, b: #col_ty, label: &'static str) -> #col_ty {
+                            let ra = self.#ident.find(a);
+                            let rb = self.#ident.find(b);
+                            if ra != rb {
+                                if let Some(ex) = &mut self.explain {
+                                    ex.record_union(#ty_name, a.inner(), b.inner(), RawReason::Explicit(label.to_owned()));
+                                }
+                                self.#ident.union(ra, rb)
+                            } else {
+                                ra
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .collect();
+    let explain_match_arms: Vec<TokenStream> = uf_raw_ty
+        .iter()
+        .zip(&uf_ty_names)
+        .zip(&uf_is_slotted)
+        .map(|((raw_ty, ty_name), &slotted)| {
+            if slotted {
+                quote! {
+                    (Eclass::#raw_ty(a), Eclass::#raw_ty(b)) => {
+                        ex.explain(#ty_name, a.id.inner(), b.id.inner())
+                    }
+                }
+            } else {
+                quote! {
+                    (Eclass::#raw_ty(a), Eclass::#raw_ty(b)) => {
+                        ex.explain(#ty_name, a.inner(), b.inner())
+                    }
+                }
+            }
+        })
+        .collect();
+    let eclass_provider_impls: Vec<TokenStream> = uf_ident
+        .iter()
+        .zip(&uf_col_ty)
+        .zip(&uf_union_explicit)
+        .zip(&uf_is_slotted)
+        .map(|(((ident, col_ty), union_explicit), &slotted)| {
+            if slotted {
+                quote! {
+                    impl EclassProvider<#col_ty> for #theory_ty {
+                        fn make(&mut self) -> #col_ty { runtime::Applied::closed(self.uf.#ident.add_closed()) }
+                        fn find(&mut self, t: #col_ty) -> #col_ty { self.uf.#ident.find_applied(&mut self.uf.slots, t) }
+                        fn union(&mut self, a: #col_ty, b: #col_ty) { let _ = self.uf.#union_explicit(a, b, "union"); }
+                    }
+                }
+            } else {
+                quote! {
+                    impl EclassProvider<#col_ty> for #theory_ty {
+                        fn make(&mut self) -> #col_ty { self.uf.#ident.add_eclass() }
+                        fn find(&mut self, t: #col_ty) -> #col_ty { self.uf.#ident.find(t) }
+                        fn union(&mut self, a: #col_ty, b: #col_ty) { let _ = self.uf.#union_explicit(a, b, "union"); }
+                    }
+                }
+            }
+        })
+        .collect();
+    let fresh_slot_method = if has_slotted {
+        quote! {
+            #[allow(dead_code, unreachable_pub)]
+            #[inline]
+            pub fn fresh_slot(&mut self) -> runtime::Slot {
+                self.uf.slots.fresh_slot()
+            }
+        }
+    } else {
+        quote! {}
+    };
 
     let default_budget_methods = if theory.emit_budget {
         quote! {
@@ -2067,7 +2585,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     quote! {
         use oatlog::runtime::{self, *};
 
-        #(eclass_wrapper_ty!(#eclass_serde_attr #uf_ty);)*
+        #(eclass_wrapper_ty!(#eclass_serde_attr #uf_raw_ty);)*
         #(#prim_container_wrappers)*
         #(#relations)*
 
@@ -2081,7 +2599,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         #[derive(Clone, Debug, Default)]
         #serde_attr
         pub struct Unification {
-            #(pub #uf_ident: UnionFind<#uf_ty>,)*
+            #(#uf_fields)*
+            #slots_field
             pub containers: Containers,
             #serde_skip_attr
             pub explain: Option<ExplainForest>,
@@ -2090,6 +2609,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         impl Unification {
             fn clear(&mut self) {
                 #(self.#uf_ident.clear();)*
+                #clear_slots
                 self.containers.clear();
                 if let Some(ex) = &mut self.explain {
                     ex.clear();
@@ -2110,34 +2630,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 #canonicalize_containers_body
                 progress
             }
-            #(
-                #[inline]
-                pub fn #uf_union_rule(&mut self, a: #uf_ty, b: #uf_ty, label: &'static str) -> #uf_ty {
-                    let ra = self.#uf_ident.find(a);
-                    let rb = self.#uf_ident.find(b);
-                    if ra != rb {
-                        if let Some(ex) = &mut self.explain {
-                            ex.record_union(#uf_ty_names, a.inner(), b.inner(), RawReason::Rule(label.to_owned()));
-                        }
-                        self.#uf_ident.union(ra, rb)
-                    } else {
-                        ra
-                    }
-                }
-                #[inline]
-                pub fn #uf_union_explicit(&mut self, a: #uf_ty, b: #uf_ty, label: &'static str) -> #uf_ty {
-                    let ra = self.#uf_ident.find(a);
-                    let rb = self.#uf_ident.find(b);
-                    if ra != rb {
-                        if let Some(ex) = &mut self.explain {
-                            ex.record_union(#uf_ty_names, a.inner(), b.inner(), RawReason::Explicit(label.to_owned()));
-                        }
-                        self.#uf_ident.union(ra, rb)
-                    } else {
-                        ra
-                    }
-                }
-            )*
+            #(#uf_union_methods)*
         }
 
         #[allow(unreachable_pub, unnameable_types)]
@@ -2255,6 +2748,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #(#named_global_accessors)*
             #per_sort_enode_methods
             #typed_api_methods
+            #fresh_slot_method
             #container_api_methods
             pub fn get_total_relation_entry_count(&self) -> usize {
                 self.get_relation_entry_count().values().sum()
@@ -2355,11 +2849,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
                 let ex = self.uf.explain.as_ref()?;
                 match (a.into(), b.into()) {
-                    #(
-                        (Eclass::#uf_ty(a), Eclass::#uf_ty(b)) => {
-                            ex.explain(#uf_ty_names, a.inner(), b.inner())
-                        }
-                    )*
+                    #(#explain_match_arms)*
                     #[allow(unreachable_patterns)]
                     _ => None,
                 }
@@ -2372,13 +2862,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #canonicalize
         }
 
-        #(
-            impl EclassProvider<#uf_ty> for #theory_ty {
-                fn make(&mut self) -> #uf_ty { self.uf.#uf_ident.add_eclass() }
-                fn find(&mut self, t: #uf_ty) -> #uf_ty { self.uf.#uf_ident.find(t) }
-                fn union(&mut self, a: #uf_ty, b: #uf_ty) { let _ = self.uf.#uf_union_explicit(a, b, "union"); }
-            }
-        )*
+        #(#eclass_provider_impls)*
 
         // make insert functions "for free"
         impl std::ops::Deref for #theory_ty {
@@ -2430,14 +2914,14 @@ fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
                 continue;
             }
 
-            let is_symbolic = |x: ColumnId| theory.types[rel.columns[x]].kind == TypeKind::Symbolic;
+            let is_symbolic = |x: ColumnId| theory.types[rel.columns[x]].is_eclass();
 
             let rel_ty = ident::rel_enode_ty(rel);
 
             if extract_cost.is_some() {
                 let out_col = *value_columns.keys().next().unwrap();
                 let out_type_id = rel.columns[out_col];
-                if theory.types[out_type_id].kind == TypeKind::Symbolic {
+                if theory.types[out_type_id].is_eclass() {
                     let typed_inner = key_columns
                         .iter()
                         .copied()
@@ -2558,17 +3042,18 @@ fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
     let mut eclass_into = TokenStream::new();
 
     for ty in &theory.types {
-        let TypeKind::Symbolic = ty.kind else {
+        if !ty.is_eclass() {
             continue;
-        };
+        }
 
+        let variant_ident = ident::type_raw_ty(ty);
         let ty_ident = ident::type_ty(ty);
-        eclass_ty.extend(quote!(#ty_ident(#ty_ident),));
+        eclass_ty.extend(quote!(#variant_ident(#ty_ident),));
 
         eclass_into.extend(quote! {
             impl From<#ty_ident> for Eclass {
                 fn from(val: #ty_ident) -> Self {
-                    Eclass::#ty_ident(val)
+                    Eclass::#variant_ident(val)
                 }
             }
         });
@@ -2582,6 +3067,7 @@ fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
         let sort_ty = ident::type_ty(ty_data);
         let sort_enode_ty = ident::sort_enode_ty(ty_data);
         let for_each_fn = ident::sort_for_each_enode(ty_data);
+        let for_each_since_fn = format_ident!("{for_each_fn}_since");
         let count_fn = ident::sort_enode_count(ty_data);
 
         per_sort_enode_enums.extend(quote! {
@@ -2596,6 +3082,15 @@ fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
             #[allow(dead_code, unreachable_pub)]
             pub fn #for_each_fn(&self, mut f: impl FnMut(#sort_ty, #sort_enode_ty)) {
                 #(self.#rel_vars.for_each_enode(&mut f);)*
+            }
+            #[allow(dead_code, unreachable_pub)]
+            pub fn #for_each_since_fn(
+                &self,
+                since: runtime::TimeStamp,
+                mut f: impl FnMut(#sort_ty, #sort_enode_ty),
+            ) {
+                let latest = self.latest_timestamp;
+                #(self.#rel_vars.for_each_enode_since(since, latest, &mut f);)*
             }
             #[allow(dead_code, unreachable_pub)]
             pub fn #count_fn(&self) -> usize {
@@ -2807,6 +3302,16 @@ fn codegen_globals_and_initial(
                             let ty_ = &theory.types[ty];
                             if ty_.is_zero_sized() {
                                 (vec![], quote! {})
+                            } else if ty_.is_slotted() {
+                                let tmp = format_ident!("tmp_res");
+                                let make_fn = ident::rel_make(relation_);
+                                return quote! {
+                                    {
+                                        #(#compute_row)*
+                                        let #tmp = theory.#make_fn(#(#row),*);
+                                        #tmp
+                                    }
+                                };
                             } else {
                                 let tmp = format_ident!("tmp_res");
                                 let uf = ident::type_uf(ty_);
@@ -2946,7 +3451,10 @@ fn codegen_globals_and_initial(
                 } else {
                     let field = ident::type_global(ty_data);
                     quote! {
-                        theory.#field.define(#idx, #expr);
+                        {
+                            let __global_val = #expr;
+                            theory.#field.define(#idx, __global_val);
+                        }
                     }
                 }
             }
@@ -3089,18 +3597,42 @@ fn codegen_relation(rel: &RelationData, theory: &Theory) -> TokenStream {
             extract_cost,
             is_analysis_target,
             is_analysis_source,
+            is_aggregate_target,
+            is_aggregate_source,
             commutative,
-        } => table_relation::codegen_table_relation(
-            rel,
-            theory,
-            index_to_info,
-            *can_subsume,
-            *can_delete,
-            extract_cost.is_some(),
-            *is_analysis_target,
-            *is_analysis_source,
-            *commutative,
-        ),
+            bound_slots,
+        } => {
+            if rel.columns.iter().any(|ty| theory.types[ty].is_slotted()) {
+                slotted_relation::codegen_slotted_table_relation(
+                    rel,
+                    theory,
+                    index_to_info,
+                    *can_subsume,
+                    *can_delete,
+                    extract_cost.is_some(),
+                    *is_analysis_target,
+                    *is_analysis_source,
+                    *is_aggregate_target,
+                    *is_aggregate_source,
+                    *commutative,
+                    bound_slots,
+                )
+            } else {
+                table_relation::codegen_table_relation(
+                    rel,
+                    theory,
+                    index_to_info,
+                    *can_subsume,
+                    *can_delete,
+                    extract_cost.is_some(),
+                    *is_analysis_target,
+                    *is_analysis_source,
+                    *is_aggregate_target,
+                    *is_aggregate_source,
+                    *commutative,
+                )
+            }
+        }
         RelationKind::Primitive { codegen, .. } => codegen.clone(),
     }
 }
@@ -3148,10 +3680,24 @@ mod ident {
     pub(crate) fn var_var(var: &VariableData) -> Ident {
         format_ident!("{}", var.name.to_snake_case())
     }
-    /// `Math`, `std::primitive::i64`
+    /// `Math`, `runtime::Applied<Expr>`, `std::primitive::i64`
     pub(crate) fn type_ty(ty: &TypeData) -> TokenStream {
         match ty.kind {
             TypeKind::Symbolic => {
+                let x = format_ident!("{}", ty.name.to_pascal_case());
+                quote! { #x }
+            }
+            TypeKind::Slotted => {
+                let x = format_ident!("{}", ty.name.to_pascal_case());
+                quote! { runtime::Applied<#x> }
+            }
+            TypeKind::Primitive { type_path, .. } => type_path.parse().unwrap(),
+        }
+    }
+    /// Underlying `u32` e-class wrapper type (`Math`, `Expr`) for both Symbolic and Slotted sorts.
+    pub(crate) fn type_raw_ty(ty: &TypeData) -> TokenStream {
+        match ty.kind {
+            TypeKind::Symbolic | TypeKind::Slotted => {
                 let x = format_ident!("{}", ty.name.to_pascal_case());
                 quote! { #x }
             }
@@ -3461,6 +4007,10 @@ fn codegen_typed_api(theory: &Theory) -> TokenStream {
                         let uf = ident::type_uf(ty);
                         quote! { let #arg = self.uf.#uf.find(#arg); }
                     }
+                    TypeKind::Slotted => {
+                        let uf = ident::type_uf(ty);
+                        quote! { let #arg = self.uf.#uf.find_applied(&mut self.uf.slots, #arg); }
+                    }
                     TypeKind::Primitive { .. } => quote! {},
                 }
             })
@@ -3473,10 +4023,21 @@ fn codegen_typed_api(theory: &Theory) -> TokenStream {
                 let uf = ident::type_uf(out_ty_data);
                 quote! { self.uf.#uf.find(out) }
             }
+            TypeKind::Slotted => {
+                let uf = ident::type_uf(out_ty_data);
+                quote! { self.uf.#uf.find_applied(&mut self.uf.slots, out) }
+            }
             TypeKind::Primitive { .. } => quote! { out },
         };
         let iter_all_ident = ident::index(ident::Q::IterAll, fd_info);
+        let entry_ident = ident::index(ident::Q::Entry, fd_info);
         let insert_fn = ident::delta_insert_row(rel);
+        let rel_has_slotted = rel.columns.iter().any(|ty| theory.types[ty].is_slotted());
+        let is_unary_slotted_fd = rel.columns.len() == 2
+            && key_columns.len() == 1
+            && key_columns.contains(&ColumnId(0))
+            && theory.types[rel.columns[ColumnId(0)]].is_slotted()
+            && !out_ty_data.is_slotted();
 
         let snake = {
             use heck::ToSnakeCase as _;
@@ -3484,11 +4045,16 @@ fn codegen_typed_api(theory: &Theory) -> TokenStream {
         };
         if !RESERVED_GET_NAMES.contains(&snake.as_str()) {
             let get_fn = ident::rel_get_api(rel);
+            let iter_call = if rel_has_slotted && !is_unary_slotted_fd {
+                quote! { self.#rel_var.#iter_all_ident((#(#key_args,)*), &mut self.uf) }
+            } else {
+                quote! { self.#rel_var.#iter_all_ident((#(#key_args,)*)) }
+            };
             methods.extend(quote! {
                 #[allow(clippy::too_many_arguments)]
                 pub fn #get_fn(&mut self #(, #key_args: #key_tys)*) -> Option<#out_ty> {
                     #(#canon_keys)*
-                    self.#rel_var.#iter_all_ident((#(#key_args,)*))
+                    #iter_call
                         .next()
                         .map(|(out,)| #canon_out)
                 }
@@ -3496,14 +4062,30 @@ fn codegen_typed_api(theory: &Theory) -> TokenStream {
         }
 
         match merge_ty {
-            MergeTy::Union if out_ty_data.kind == TypeKind::Symbolic => {
+            MergeTy::Union if out_ty_data.kind == TypeKind::Slotted => {
                 let make_fn = ident::rel_make(rel);
-                let out_uf = ident::type_uf(out_ty_data);
                 methods.extend(quote! {
                     #[allow(clippy::too_many_arguments)]
                     pub fn #make_fn(&mut self #(, #key_args: #key_tys)*) -> #out_ty {
                         #(#canon_keys)*
-                        if let Some((out,)) = self.#rel_var.get_raw((#(#key_args,)*)) {
+                        let (out,) = self.#rel_var.#entry_ident((#(#key_args,)*), &mut self.delta, &mut self.uf);
+                        out
+                    }
+                });
+            }
+            MergeTy::Union if out_ty_data.kind == TypeKind::Symbolic => {
+                let make_fn = ident::rel_make(rel);
+                let out_uf = ident::type_uf(out_ty_data);
+                let get_raw_call = if rel_has_slotted {
+                    quote! { self.#rel_var.get_raw((#(#key_args,)*), &mut self.uf) }
+                } else {
+                    quote! { self.#rel_var.get_raw((#(#key_args,)*)) }
+                };
+                methods.extend(quote! {
+                    #[allow(clippy::too_many_arguments)]
+                    pub fn #make_fn(&mut self #(, #key_args: #key_tys)*) -> #out_ty {
+                        #(#canon_keys)*
+                        if let Some((out,)) = #get_raw_call {
                             return self.uf.#out_uf.find(out);
                         }
                         let out = self.uf.#out_uf.add_eclass();

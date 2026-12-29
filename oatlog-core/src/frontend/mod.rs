@@ -135,6 +135,7 @@ struct TypeData {
     /// `i64 -> std::primitive::i64`
     primitive: Option<&'static str>,
     repr_u32: bool,
+    slotted: bool,
 }
 impl TypeData {
     fn can_unify(&self) -> bool {
@@ -192,6 +193,7 @@ enum EggFunctionKind {
         #[allow(unused, reason = "fix when implementing extraction.")]
         cost: Option<u64>,
         commutative: bool,
+        bound_slots: Vec<usize>,
     },
     Function {
         output: TypeId,
@@ -242,11 +244,12 @@ const BUILTIN_F64: &str = "f64";
 const BUILTIN_STRING: &str = "String";
 const BUILTIN_BOOL: &str = "bool";
 const BUILTIN_U32: &str = "u32";
+const BUILTIN_SLOT: &str = "Slot";
 const BUILTIN_UNIT: &str = "()"; // TODO: "()" -> "unit" to avoid fixup in backend.
 
 pub(crate) const TYPE_UNIT: TypeId = TypeId(0);
 
-const BUILTIN_SORTS: [(&str, &str, bool, TypeId); 6] = [
+const BUILTIN_SORTS: [(&str, &str, bool, TypeId); 7] = [
     (BUILTIN_UNIT, "std::primitive::unit", false, TYPE_UNIT),
     (BUILTIN_I64, "std::primitive::i64", false, TypeId(1)),
     (BUILTIN_F64, "OrdF64", false, TypeId(2)),
@@ -254,6 +257,7 @@ const BUILTIN_SORTS: [(&str, &str, bool, TypeId); 6] = [
     (BUILTIN_BOOL, "std::primitive::bool", true, TypeId(3)),
     (BUILTIN_STRING, "runtime::IString", true, TypeId(4)),
     (BUILTIN_U32, "std::primitive::u32", true, TypeId(5)),
+    (BUILTIN_SLOT, "runtime::Slot", true, TypeId(6)),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -365,6 +369,8 @@ pub(crate) struct Parser {
     analyses: Vec<lir::AnalysisSpec>,
     /// Declared eager confluent rewrite hooks (`(confluent ...)`).
     confluents: Vec<lir::ConfluentSpec>,
+    /// Declared incremental grouped aggregates (`(aggregate ...)`).
+    aggregates: Vec<lir::AggregateSpec>,
 
     /// Every type has a forall relation containing all its instances.
     type_to_forall: BTreeMap<TypeId, RelationId>,
@@ -383,6 +389,8 @@ pub(crate) struct Parser {
     context_ty: Option<&'static str>,
     /// Whether to emit budgeted/stats rule-application methods (`(no-budget)` disables them).
     emit_budget: bool,
+    /// True once `(fresh-slot)` has been registered (for theories with `:slotted` sorts).
+    registered_fresh_slot: bool,
     /// Instructions to execute upon theory creation.
     initial: Vec<lir::Initial>,
 
@@ -402,6 +410,7 @@ impl Parser {
             named_schedules: Vec::new(),
             context_ty: None,
             emit_budget: true,
+            registered_fresh_slot: false,
             function_possible_ids: BTreeMap::new(),
             global_variable_names: BTreeMap::new(),
             global_variables: TVec::new(),
@@ -416,12 +425,19 @@ impl Parser {
             containers: Vec::new(),
             analyses: Vec::new(),
             confluents: Vec::new(),
+            aggregates: Vec::new(),
             interner: crate::runtime::StringIntern::new(),
             lang_relations: BTreeMap::new(),
         };
         for (builtin, path, repr_u32, expected_id) in BUILTIN_SORTS {
             let id: TypeId = parser
-                .add_sort(Spanned::new(builtin, None), None, Some(path), repr_u32)
+                .add_sort(
+                    Spanned::new(builtin, None),
+                    None,
+                    Some(path),
+                    repr_u32,
+                    false,
+                )
                 .unwrap();
             assert_eq!(id, expected_id);
         }
@@ -453,6 +469,7 @@ impl Parser {
             .iter()
             .map(|t| match t.primitive {
                 Some(primitive) => hir::Type::new_primitive(*t.name, primitive, t.repr_u32),
+                None if t.slotted => hir::Type::new_slotted(*t.name),
                 None => hir::Type::new_symbolic(*t.name),
             })
             .collect();
@@ -471,6 +488,7 @@ impl Parser {
             containers: self.containers.clone(),
             analyses: self.analyses.clone(),
             confluents: self.confluents.clone(),
+            aggregates: self.aggregates.clone(),
             global_types: self.global_variables.iter().map(|i| i.ty).collect(),
             global_to_relation: self
                 .global_variables
@@ -525,11 +543,15 @@ impl Parser {
         let refuse_msg = err!("will not implement, this only makes sense for an interpreter");
         match ast.x {
             egglog_ast::Statement::SetOption { .. } => return refuse_msg,
-            egglog_ast::Statement::Sort { name, primitive } => {
+            egglog_ast::Statement::Sort {
+                name,
+                primitive,
+                slotted,
+            } => {
                 if let Some((container, args)) = primitive {
                     let _: TypeId = self.add_container_sort(name, container, args)?;
                 } else {
-                    let _: TypeId = self.add_sort(name, None, None, true)?;
+                    let _: TypeId = self.add_sort(name, None, None, !slotted, slotted)?;
                 }
             }
             egglog_ast::Statement::ExternSort {
@@ -537,7 +559,7 @@ impl Parser {
                 type_path,
                 repr_u32,
             } => {
-                let _: TypeId = self.add_sort(name, None, Some(*type_path), repr_u32)?;
+                let _: TypeId = self.add_sort(name, None, Some(*type_path), repr_u32, false)?;
             }
             egglog_ast::Statement::ExternConst { name, ty, expr } => {
                 let ty_id = self.type_ids.lookup(ty)?;
@@ -563,11 +585,16 @@ impl Parser {
             egglog_ast::Statement::NoBudget => {
                 self.emit_budget = false;
             }
-            egglog_ast::Statement::Datatype { name, variants } => {
-                let output = self.add_sort(name, None, None, true)?;
+            egglog_ast::Statement::Datatype {
+                name,
+                slotted,
+                variants,
+            } => {
+                let output = self.add_sort(name, None, None, !slotted, slotted)?;
                 for egglog_ast::Variant {
                     name,
                     types,
+                    bound_slots,
                     cost,
                     commutative,
                 } in variants.into_iter().map(|x| x.x)
@@ -579,6 +606,7 @@ impl Parser {
                             output,
                             cost,
                             commutative,
+                            bound_slots,
                         },
                     })?;
                 }
@@ -587,8 +615,8 @@ impl Parser {
                 // Pass 1a: register all regular datatype sorts so mutually recursive references resolve.
                 for item in &datatypes {
                     let (name, sub) = &item.x;
-                    if matches!(sub, egglog_ast::SubDatatypes::Variants(_)) {
-                        let _: TypeId = self.add_sort(*name, None, None, true)?;
+                    if let egglog_ast::SubDatatypes::Variants { slotted, .. } = sub {
+                        let _: TypeId = self.add_sort(*name, None, None, !*slotted, *slotted)?;
                     }
                 }
                 // Pass 1b: register any nested sort declarations (e.g., containers) that may reference the sorts above.
@@ -600,6 +628,7 @@ impl Parser {
                                 egglog_ast::Statement::Sort {
                                     name: *name,
                                     primitive: Some((*container, args.clone())),
+                                    slotted: false,
                                 },
                                 item.span,
                             ),
@@ -610,11 +639,12 @@ impl Parser {
                 // Pass 2: register all constructors for every datatype.
                 for item in datatypes {
                     let (name, sub) = item.x;
-                    if let egglog_ast::SubDatatypes::Variants(variants) = sub {
+                    if let egglog_ast::SubDatatypes::Variants { variants, .. } = sub {
                         let output = self.type_ids.lookup(name)?;
                         for egglog_ast::Variant {
                             name,
                             types,
+                            bound_slots,
                             cost,
                             commutative,
                         } in variants.into_iter().map(|x| x.x)
@@ -626,6 +656,7 @@ impl Parser {
                                     output,
                                     cost,
                                     commutative,
+                                    bound_slots,
                                 },
                             })?;
                         }
@@ -635,6 +666,7 @@ impl Parser {
             egglog_ast::Statement::Constructor {
                 name,
                 input,
+                bound_slots,
                 output,
                 cost,
                 commutative,
@@ -646,6 +678,7 @@ impl Parser {
                         output: self.type_ids.lookup(output)?,
                         cost,
                         commutative,
+                        bound_slots,
                     },
                 })?;
             }
@@ -686,6 +719,17 @@ impl Parser {
                 on_insert,
             } => {
                 self.add_confluent(sort, analysis, on_insert)?;
+            }
+            egglog_ast::Statement::Aggregate {
+                name,
+                keys,
+                out_item,
+                out_sort,
+                from_rel,
+                from_vars,
+                op,
+            } => {
+                self.add_aggregate(name, keys, out_item, out_sort, from_rel, from_vars, op)?;
             }
             egglog_ast::Statement::AddRuleSet { name, confluent } => {
                 self.rulesets.insert_unique(name, confluent, "ruleset")?;
@@ -991,6 +1035,7 @@ impl Parser {
         collection: Option<Vec<Str>>,
         primitive: Option<&'static str>,
         repr_u32: bool,
+        slotted: bool,
     ) -> MResult<TypeId> {
         let type_id = self.type_ids.add_unique(name)?;
         self.types.push_expected(
@@ -1000,28 +1045,44 @@ impl Parser {
                 collection: collection.clone(),
                 primitive,
                 repr_u32,
+                slotted,
             },
         );
         // Auto-register `!=` for every sort except `()` and `i64` (which defines `!=` in runtime primitives).
         if *name != BUILTIN_UNIT && *name != BUILTIN_I64 {
-            let rust_ty: proc_macro2::TokenStream = match primitive {
-                Some(path) => path.parse().unwrap(),
-                None => {
-                    use heck::ToPascalCase as _;
-                    let ident = quote::format_ident!("{}", name.to_pascal_case());
-                    quote::quote!(#ident)
-                }
+            use heck::{ToPascalCase as _, ToSnakeCase as _};
+            let snake = name.to_snake_case();
+            let fn_ident = quote::format_ident!("oatlog_ne_{snake}");
+            let (item_fn, takes_uf): (syn::ItemFn, bool) = if slotted {
+                let pascal = quote::format_ident!("{}", name.to_pascal_case());
+                let uf_field = quote::format_ident!("{snake}_");
+                (
+                    syn::parse2(quote::quote! {
+                        fn #fn_ident(uf: &mut Unification, a: runtime::Applied<#pascal>, b: runtime::Applied<#pascal>) -> bool {
+                            !uf.#uf_field.are_equal_applied(&mut uf.slots, a, b)
+                        }
+                    })
+                    .unwrap(),
+                    true,
+                )
+            } else {
+                let rust_ty: proc_macro2::TokenStream = match primitive {
+                    Some(path) => path.parse().unwrap(),
+                    None => {
+                        let ident = quote::format_ident!("{}", name.to_pascal_case());
+                        quote::quote!(#ident)
+                    }
+                };
+                (
+                    syn::parse2(quote::quote! {
+                        fn #fn_ident(a: #rust_ty, b: #rust_ty) -> bool {
+                            a != b
+                        }
+                    })
+                    .unwrap(),
+                    false,
+                )
             };
-            let fn_ident = {
-                use heck::ToSnakeCase as _;
-                quote::format_ident!("oatlog_ne_{}", name.to_snake_case())
-            };
-            let item_fn: syn::ItemFn = syn::parse2(quote::quote! {
-                fn #fn_ident(a: #rust_ty, b: #rust_ty) -> bool {
-                    a != b
-                }
-            })
-            .unwrap();
             let ne_prim = primitive::PrimFunc {
                 name: Spanned::new("!=", None),
                 columns: [type_id, type_id].into_iter().collect(),
@@ -1031,7 +1092,7 @@ impl Parser {
                     fd: true,
                     syn: item_fn,
                     ident: fn_ident.to_string(),
-                    takes_uf: false,
+                    takes_uf,
                     ctx_kind: primitive::PrimCtxKind::None,
                     return_kind: primitive::PrimReturnKind::BoolPred,
                 }]
@@ -1039,6 +1100,83 @@ impl Parser {
                 .collect(),
             };
             self.add_function(FunctionKind::Primitive(ne_prim))?;
+        }
+        if slotted {
+            use heck::{ToPascalCase as _, ToSnakeCase as _};
+            let slot_ty = self
+                .type_ids
+                .lookup(Spanned::new(BUILTIN_SLOT, None))
+                .unwrap();
+            if !self.registered_fresh_slot {
+                self.registered_fresh_slot = true;
+                let fresh_fn: syn::ItemFn = syn::parse2(quote::quote! {
+                    fn oatlog_fresh_slot(uf: &mut Unification) -> runtime::Slot {
+                        uf.slots.fresh_slot()
+                    }
+                })
+                .unwrap();
+                let fresh_prim = primitive::PrimFunc {
+                    name: Spanned::new("fresh-slot", None),
+                    columns: [slot_ty].into_iter().collect(),
+                    indexes: [primitive::PrimIndex {
+                        out: std::iter::once(ColumnId(0)).collect(),
+                        index_to_main: [ColumnId(0)].into_iter().collect(),
+                        fd: true,
+                        syn: fresh_fn,
+                        ident: "oatlog_fresh_slot".to_owned(),
+                        takes_uf: true,
+                        ctx_kind: primitive::PrimCtxKind::None,
+                        return_kind: primitive::PrimReturnKind::DirectVal,
+                    }]
+                    .into_iter()
+                    .collect(),
+                };
+                self.add_function(FunctionKind::Primitive(fresh_prim))?;
+            }
+            let pascal = quote::format_ident!("{}", name.to_pascal_case());
+            let snake = name.to_snake_case();
+            let uf_field = quote::format_ident!("{snake}_");
+            let free_ident = quote::format_ident!("oatlog_slot_free_in_{snake}");
+            let not_free_ident = quote::format_ident!("oatlog_slot_not_free_in_{snake}");
+            for (egg_name, fn_ident, negated) in [
+                ("slot-free-in", free_ident, false),
+                ("slot-not-free-in", not_free_ident, true),
+            ] {
+                let body = if negated {
+                    quote::quote! {
+                        let c = uf.#uf_field.find_applied(&mut uf.slots, x);
+                        !uf.slots.contains_value(c.map, s)
+                    }
+                } else {
+                    quote::quote! {
+                        let c = uf.#uf_field.find_applied(&mut uf.slots, x);
+                        uf.slots.contains_value(c.map, s)
+                    }
+                };
+                let item_fn: syn::ItemFn = syn::parse2(quote::quote! {
+                    fn #fn_ident(uf: &mut Unification, x: runtime::Applied<#pascal>, s: runtime::Slot) -> bool {
+                        #body
+                    }
+                })
+                .unwrap();
+                let prim = primitive::PrimFunc {
+                    name: Spanned::new(egg_name, None),
+                    columns: [type_id, slot_ty].into_iter().collect(),
+                    indexes: [primitive::PrimIndex {
+                        out: std::collections::BTreeSet::new(),
+                        index_to_main: [ColumnId(0), ColumnId(1)].into_iter().collect(),
+                        fd: true,
+                        syn: item_fn,
+                        ident: fn_ident.to_string(),
+                        takes_uf: true,
+                        ctx_kind: primitive::PrimCtxKind::None,
+                        return_kind: primitive::PrimReturnKind::BoolPred,
+                    }]
+                    .into_iter()
+                    .collect(),
+                };
+                self.add_function(FunctionKind::Primitive(prim))?;
+            }
         }
         if primitive.is_none() {
             let relation_id = self
@@ -1056,6 +1194,10 @@ impl Parser {
         use heck::ToPascalCase as _;
         match self.types[ty].primitive {
             Some(path) => path.parse().unwrap(),
+            None if self.types[ty].slotted => {
+                let ident = quote::format_ident!("{}", self.types[ty].name.to_pascal_case());
+                quote::quote!(runtime::Applied<#ident>)
+            }
             None => {
                 let ident = quote::format_ident!("{}", self.types[ty].name.to_pascal_case());
                 quote::quote!(#ident)
@@ -1065,7 +1207,10 @@ impl Parser {
 
     fn canon_var_tokens(&self, ty: TypeId, var: &syn::Ident) -> proc_macro2::TokenStream {
         use heck::ToSnakeCase as _;
-        if self.types[ty].can_unify() {
+        if self.types[ty].slotted {
+            let uf = quote::format_ident!("{}_", self.types[ty].name.to_snake_case());
+            quote::quote!(let #var = uf.#uf.find_applied(&mut uf.slots, #var);)
+        } else if self.types[ty].can_unify() {
             let uf = quote::format_ident!("{}_", self.types[ty].name.to_snake_case());
             quote::quote!(let #var = uf.#uf.find(#var);)
         } else {
@@ -1163,7 +1308,7 @@ impl Parser {
         let pascal_name: &'static str = name.to_pascal_case().leak();
         let snake_name = name.to_snake_case();
         let prim_path = if is_symbolic { None } else { Some(pascal_name) };
-        let sort_ty_id = self.add_sort(name, Some(vec![container]), prim_path, true)?;
+        let sort_ty_id = self.add_sort(name, Some(vec![container]), prim_path, true, false)?;
         self.containers.push(lir::ContainerSpec {
             ty: sort_ty_id,
             kind: kind.clone(),
@@ -1826,9 +1971,12 @@ impl Parser {
                     inputs.iter().copied().chain(output).collect();
                 let num_columns = columns.len();
 
-                let (extract_cost, commutative) = match &kind {
+                let (extract_cost, commutative, bound_slots) = match &kind {
                     EggFunctionKind::Constructor {
-                        cost, commutative, ..
+                        cost,
+                        commutative,
+                        bound_slots,
+                        ..
                     } => {
                         if *commutative && (inputs.len() != 2 || inputs[0] != inputs[1]) {
                             return err_!(
@@ -1836,9 +1984,13 @@ impl Parser {
                                 ":commutative requires a constructor with exactly 2 inputs of the same sort"
                             );
                         }
-                        (*cost, *commutative)
+                        let bound_set: std::collections::BTreeSet<ColumnId> =
+                            bound_slots.iter().copied().map(ColumnId).collect();
+                        (*cost, *commutative, bound_set)
                     }
-                    EggFunctionKind::Function { .. } | EggFunctionKind::Relation => (None, false),
+                    EggFunctionKind::Function { .. } | EggFunctionKind::Relation => {
+                        (None, false, std::collections::BTreeSet::new())
+                    }
                 };
                 let mut insert_only = false;
                 let relation_id = self.hir_relations.push(hir::Relation::table(
@@ -1952,6 +2104,7 @@ impl Parser {
                     },
                     extract_cost,
                     commutative,
+                    bound_slots,
                 ));
 
                 self.lang_relations.insert(
@@ -2351,6 +2504,177 @@ impl Parser {
             sort: sort_ty,
             analysis_rel,
             hooks,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_aggregate(
+        &mut self,
+        name: Str,
+        keys: Vec<(Str, Str)>,
+        out_item: Option<Str>,
+        out_sort: Str,
+        from_rel_name: Str,
+        from_vars: Vec<Str>,
+        op: egglog_ast::AggregateOp,
+    ) -> MResult<()> {
+        let out_ty = self.type_ids.lookup(out_sort)?;
+        let mut key_tys = Vec::with_capacity(keys.len());
+        for &(_, ksort) in &keys {
+            key_tys.push(self.type_ids.lookup(ksort)?);
+        }
+
+        let src_candidates = self
+            .function_possible_ids
+            .lookup(from_rel_name, "relation")?;
+        let matching_srcs: Vec<RelationId> = src_candidates
+            .iter()
+            .copied()
+            .filter(|&id| {
+                matches!(self.hir_relations[id].kind, hir::RelationTy::Table)
+                    && self.hir_relations[id].columns.len() == from_vars.len()
+            })
+            .collect();
+        let source_rel = match matching_srcs.as_slice() {
+            [id] => *id,
+            [] => {
+                let arity = from_vars.len();
+                return err_!(
+                    from_rel_name.span,
+                    "table relation `{from_rel_name}` with {arity} columns not found for aggregate `{name}`"
+                );
+            }
+            _ => {
+                return err_!(
+                    from_rel_name.span,
+                    "ambiguous source relation `{from_rel_name}` for aggregate `{name}`"
+                );
+            }
+        };
+
+        let find_col = |var: Str, expected_ty: Option<TypeId>| -> MResult<ColumnId> {
+            let matches: Vec<ColumnId> = from_vars
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| (**v == *var).then_some(ColumnId(i)))
+                .collect();
+            let col = match matches.as_slice() {
+                [c] => *c,
+                [] => {
+                    return err_!(
+                        var.span,
+                        "variable `{var}` not bound in `:from ({from_rel_name} ...)`"
+                    );
+                }
+                _ => {
+                    return err_!(
+                        var.span,
+                        "variable `{var}` appears multiple times in `:from ({from_rel_name} ...)`"
+                    );
+                }
+            };
+            if let Some(exp) = expected_ty {
+                let actual = self.hir_relations[source_rel].columns[col];
+                if actual != exp {
+                    let actual_name = self.types[actual].name;
+                    let exp_name = self.types[exp].name;
+                    return err_!(
+                        var.span,
+                        "aggregate column `{var}` has sort `{actual_name}`, expected `{exp_name}`"
+                    );
+                }
+            }
+            Ok(col)
+        };
+
+        let mut key_cols = Vec::with_capacity(keys.len());
+        for (&(kvar, _), &kty) in keys.iter().zip(&key_tys) {
+            key_cols.push(find_col(kvar, Some(kty))?);
+        }
+
+        let lir_op = match op {
+            egglog_ast::AggregateOp::Count => {
+                if *self.types[out_ty].name != "i64" {
+                    return err_!(
+                        out_sort.span,
+                        "`:count` aggregate output sort must be `i64`"
+                    );
+                }
+                lir::AggregateOp::Count
+            }
+            egglog_ast::AggregateOp::Sum(v) => {
+                let col = find_col(v, Some(out_ty))?;
+                let ty_name = *self.types[out_ty].name;
+                if ty_name != "i64" && ty_name != "f64" {
+                    return err_!(
+                        out_sort.span,
+                        "`:sum` aggregate output sort must be `i64` or `f64`, got `{ty_name}`"
+                    );
+                }
+                lir::AggregateOp::Sum(col)
+            }
+            egglog_ast::AggregateOp::Min(v) => {
+                let col = find_col(v, Some(out_ty))?;
+                lir::AggregateOp::Min(col)
+            }
+            egglog_ast::AggregateOp::Max(v) => {
+                let col = find_col(v, Some(out_ty))?;
+                lir::AggregateOp::Max(col)
+            }
+            egglog_ast::AggregateOp::TopK { k, by, min_score } => {
+                let item_var = out_item.expect("top-k requires output item var");
+                let item_col = find_col(item_var, Some(out_ty))?;
+                let score_col = find_col(by, None)?;
+                let score_ty_name =
+                    *self.types[self.hir_relations[source_rel].columns[score_col]].name;
+                if min_score.is_some() && score_ty_name != "i64" {
+                    return err_!(
+                        by.span,
+                        "`:min-score` requires `:by` column `{by}` to have sort `i64`, got `{score_ty_name}`"
+                    );
+                }
+                let Ok(k_usize) = usize::try_from(k) else {
+                    return err_!(name.span, "`:top-k` count out of usize range");
+                };
+                lir::AggregateOp::TopK {
+                    item_col,
+                    score_col,
+                    k: k_usize,
+                    min_score,
+                }
+            }
+        };
+
+        let target_rel = match &lir_op {
+            lir::AggregateOp::TopK { .. } => {
+                let mut rel_inputs = key_tys;
+                rel_inputs.push(out_ty);
+                self.add_function(FunctionKind::Egg {
+                    name,
+                    inputs: rel_inputs,
+                    kind: EggFunctionKind::Relation,
+                })?;
+                *self.function_possible_ids[&name].last().unwrap()
+            }
+            _ => {
+                self.add_function(FunctionKind::Egg {
+                    name,
+                    inputs: key_tys,
+                    kind: EggFunctionKind::Function {
+                        output: out_ty,
+                        merge: None,
+                    },
+                })?;
+                *self.function_possible_ids[&name].last().unwrap()
+            }
+        };
+
+        self.aggregates.push(lir::AggregateSpec {
+            target_rel,
+            source_rel,
+            key_cols,
+            op: lir_op,
         });
         Ok(())
     }

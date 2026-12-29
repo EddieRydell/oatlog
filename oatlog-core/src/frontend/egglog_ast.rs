@@ -143,6 +143,7 @@ mod ast {
         Sort {
             name: Str,
             primitive: Option<(Str, Vec<Spanned<Expr>>)>,
+            slotted: bool,
         },
         /// Declare an external `Copy + Eq + Ord + Hash + RelationElement` primitive sort.
         /// ```egglog
@@ -187,6 +188,7 @@ mod ast {
         /// ```
         Datatype {
             name: Str,
+            slotted: bool,
             variants: Vec<Spanned<Variant>>,
         },
         /// Create a set of mutually recursive datatypes.
@@ -240,6 +242,7 @@ mod ast {
         Constructor {
             name: Str,
             input: Vec<Str>,
+            bound_slots: Vec<usize>,
             output: Str,
             /// None => can not extract.
             cost: Option<u64>,
@@ -303,6 +306,17 @@ mod ast {
             sort: Str,
             analysis: Str,
             on_insert: Vec<(Str, Str, Option<Str>)>,
+        },
+        /// Declare an incremental grouped aggregate or top-K selection relation maintained
+        /// automatically inside `canonicalize()`.
+        Aggregate {
+            name: Str,
+            keys: Vec<(Str, Str)>,
+            out_item: Option<Str>,
+            out_sort: Str,
+            from_rel: Str,
+            from_vars: Vec<Str>,
+            op: AggregateOp,
         },
         /// Declare a ruleset.
         /// ```egglog
@@ -417,6 +431,19 @@ mod ast {
         /// The only difference between just including the file contents is the error messages.
         Include(Str),
     }
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) enum AggregateOp {
+        Count,
+        Sum(Str),
+        Min(Str),
+        Max(Str),
+        TopK {
+            k: u64,
+            by: Str,
+            min_score: Option<i64>,
+        },
+    }
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub(crate) enum Schedule {
         /// Run schedule until saturation.
@@ -468,13 +495,17 @@ mod ast {
     }
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub(crate) enum SubDatatypes {
-        Variants(Vec<Spanned<Variant>>),
+        Variants {
+            slotted: bool,
+            variants: Vec<Spanned<Variant>>,
+        },
         NewSort(Str, Vec<Spanned<Expr>>),
     }
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub(crate) struct Variant {
         pub(crate) name: Str,
         pub(crate) types: Vec<Str>,
+        pub(crate) bound_slots: Vec<usize>,
         pub(crate) cost: Option<u64>,
         pub(crate) commutative: bool,
     }
@@ -626,15 +657,19 @@ mod parse {
                 pattern!(args, [(Atom name), (value parse_expr)]);
                 Statement::SetOption { name, value }
             }),
-            "sort" => usage!("(sort <name> (<container sort> <argument sort>*)?)", {
-                pattern!(args,
-                    [(Atom name)] => { Statement::Sort { name, primitive: None } }
-                    [(Atom name), (List primitive)] => {
-                        pattern!(primitive, [(Atom primitive), (args @ .. parse_expr)]);
-                        Statement::Sort { name, primitive: Some((primitive, args)) }
-                    }
-                )
-            }),
+            "sort" => usage!(
+                "(sort <name> <:slotted>? | (<container sort> <argument sort>*))",
+                {
+                    pattern!(args,
+                        [(Atom name)] => { Statement::Sort { name, primitive: None, slotted: false } }
+                        [(Atom name), (Atom ":slotted")] => { Statement::Sort { name, primitive: None, slotted: true } }
+                        [(Atom name), (List primitive)] => {
+                            pattern!(primitive, [(Atom primitive), (args @ .. parse_expr)]);
+                            Statement::Sort { name, primitive: Some((primitive, args)), slotted: false }
+                        }
+                    )
+                }
+            ),
             "extern-sort" => usage!(
                 "(extern-sort <name> \"<rust::path::Type>\" <:repr-u32>?)",
                 {
@@ -662,9 +697,15 @@ mod parse {
                 pattern!(args, []);
                 Statement::NoBudget
             }),
-            "datatype" => usage!("(datatype name <variant>*)", {
-                pattern!(args, [(Atom name), (variants @ .. parse_variant)]);
-                Statement::Datatype { name, variants }
+            "datatype" => usage!("(datatype name <:slotted>? <variant>*)", {
+                pattern!(args,
+                    [(Atom name), (Atom ":slotted"), (variants @ .. parse_variant)] => {
+                        Statement::Datatype { name, slotted: true, variants }
+                    }
+                    [(Atom name), (variants @ .. parse_variant)] => {
+                        Statement::Datatype { name, slotted: false, variants }
+                    }
+                )
             }),
             "datatype*" => usage!("(datatype* <datatypes>*)", {
                 pattern!(args, [(datatypes @ ..parse_subvariant)]);
@@ -759,13 +800,136 @@ mod parse {
                     }
                 }
             ),
+            "aggregate" => usage!(
+                "(aggregate <name> ((<kvar> <KSort>)*) <ValSort>|(<ivar> <ISort>) :from (<SrcRel> <col>*) :count | :sum <v> | :min <v> | :max <v> | :top-k <N> :by <score> (:min-score <M>)?)",
+                {
+                    pattern!(args, [(Atom name), (List raw_keys), (out_sexp), (options @ ..)]);
+                    let mut keys = Vec::with_capacity(raw_keys.len());
+                    for entry in *raw_keys {
+                        let Sexp::List(pair) = **entry else {
+                            return err_!(
+                                entry.span,
+                                "expected (<var> <Sort>) in aggregate key list"
+                            );
+                        };
+                        pattern!(pair, [(Atom kvar), (Atom ksort)]);
+                        keys.push((kvar, ksort));
+                    }
+                    let (out_item, out_sort) = match **out_sexp {
+                        Sexp::Atom(sort) => (None, sort),
+                        Sexp::List(pair) => {
+                            pattern!(pair, [(Atom ivar), (Atom isort)]);
+                            (Some(ivar), isort)
+                        }
+                        _ => {
+                            return err_!(
+                                out_sexp.span,
+                                "expected output sort or (<item_var> <ItemSort>)"
+                            );
+                        }
+                    };
+                    let mut from_spec: Option<(Str, Vec<Str>)> = None;
+                    let mut op: Option<AggregateOp> = None;
+                    let mut top_k: Option<u64> = None;
+                    let mut by_var: Option<Str> = None;
+                    let mut min_score: Option<i64> = None;
+                    options!(options,
+                        (":from", [x]) => {
+                            let Sexp::List(items) = **x else {
+                                return err_!(x.span, "expected (<SrcRel> <var>*) for :from");
+                            };
+                            pattern!(items, [(Atom rel), (vars @ ..(|v| v.atom("column variable")))]);
+                            from_spec = Some((rel, vars));
+                        }
+                        (":count", []) => {
+                            op = Some(AggregateOp::Count);
+                        }
+                        (":sum", [x]) => {
+                            op = Some(AggregateOp::Sum(x.atom("sum variable")?));
+                        }
+                        (":min", [x]) => {
+                            op = Some(AggregateOp::Min(x.atom("min variable")?));
+                        }
+                        (":max", [x]) => {
+                            op = Some(AggregateOp::Max(x.atom("max variable")?));
+                        }
+                        (":top-k", [x]) => {
+                            let Sexp::Literal(lit) = **x else {
+                                return err_!(x.span, "expected positive integer for :top-k");
+                            };
+                            let Literal::I64(n) = *lit else {
+                                return err_!(x.span, "expected positive integer for :top-k");
+                            };
+                            let Ok(n) = u64::try_from(n) else {
+                                return err_!(x.span, ":top-k must be non-negative");
+                            };
+                            top_k = Some(n);
+                        }
+                        (":by", [x]) => {
+                            by_var = Some(x.atom("score variable")?);
+                        }
+                        (":min-score", [x]) => {
+                            let Sexp::Literal(lit) = **x else {
+                                return err_!(x.span, "expected integer for :min-score");
+                            };
+                            let Literal::I64(n) = *lit else {
+                                return err_!(x.span, "expected integer for :min-score");
+                            };
+                            min_score = Some(n);
+                        }
+                    );
+                    let Some((from_rel, from_vars)) = from_spec else {
+                        return err!("aggregate requires `:from (<SrcRel> <var>*)`");
+                    };
+                    let final_op = if let Some(k) = top_k {
+                        if op.is_some() {
+                            return err!(
+                                "cannot combine `:top-k` with `:count`/`:sum`/`:min`/`:max`"
+                            );
+                        }
+                        let Some(by) = by_var else {
+                            return err!("`:top-k` requires `:by <score_var>`");
+                        };
+                        if out_item.is_none() {
+                            return err!(
+                                "`:top-k` aggregate output must be `(<item_var> <ItemSort>)`"
+                            );
+                        }
+                        AggregateOp::TopK { k, by, min_score }
+                    } else if let Some(scalar_op) = op {
+                        if by_var.is_some() || min_score.is_some() {
+                            return err!("`:by` and `:min-score` are only valid with `:top-k`");
+                        }
+                        if out_item.is_some() {
+                            return err!(
+                                "scalar aggregate output must be `<ValSort>`, not `(<var> <Sort>)`"
+                            );
+                        }
+                        scalar_op
+                    } else {
+                        return err!(
+                            "aggregate requires one of `:count`, `:sum`, `:min`, `:max`, or `:top-k`"
+                        );
+                    };
+                    Statement::Aggregate {
+                        name,
+                        keys,
+                        out_item,
+                        out_sort,
+                        from_rel,
+                        from_vars,
+                        op: final_op,
+                    }
+                }
+            ),
             "constructor" => usage!(
                 "(constructor <name> (<input sort>*) <output sort>)",
                 "(constructor <name> (<input sort>*) <output sort> :cost <cost>)",
                 "(constructor <name> (<input sort>*) <output sort> :unextractable)",
                 "(constructor <name> (<input sort>*) <output sort> :commutative)",
                 {
-                    pattern!(args, [(Atom name), (List input (|x| x.atom("sort"))), (Atom output), (options @ ..)]);
+                    pattern!(args, [(Atom name), (List raw_input), (Atom output), (options @ ..)]);
+                    let (input, bound_slots) = parse_ctor_input_types(raw_input)?;
                     let mut cost = Some(1);
                     let mut commutative = false;
                     options!(options,
@@ -776,6 +940,7 @@ mod parse {
                     Statement::Constructor {
                         name,
                         input,
+                        bound_slots,
                         output,
                         cost,
                         commutative,
@@ -1083,6 +1248,41 @@ mod parse {
             }
         }
     }
+    fn parse_ctor_input_types(items: &[SexpSpan]) -> MResult<(Vec<Str>, Vec<usize>)> {
+        let mut types = Vec::with_capacity(items.len());
+        let mut bound_slots = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            match **item {
+                Sexp::Atom(a) if *a == "BindSlot" => {
+                    types.push(Spanned::new("Slot", a.span));
+                    bound_slots.push(idx);
+                }
+                Sexp::Atom(a) => {
+                    types.push(a);
+                }
+                Sexp::List(list) => {
+                    if let [first, second] = list
+                        && let Sexp::Atom(kw) = **first
+                        && *kw == "bind"
+                        && let Sexp::Atom(sort) = **second
+                        && *sort == "Slot"
+                    {
+                        types.push(sort);
+                        bound_slots.push(idx);
+                    } else {
+                        return err_!(
+                            item.span,
+                            "expected sort name, `BindSlot`, or `(bind Slot)`"
+                        );
+                    }
+                }
+                Sexp::Literal(_) => {
+                    return err_!(item.span, "expected sort name");
+                }
+            }
+        }
+        Ok((types, bound_slots))
+    }
     fn parse_variant(x: SexpSpan) -> MResult<Spanned<Variant>> {
         register_span!(x.span);
         usage!(
@@ -1093,10 +1293,7 @@ mod parse {
                     .iter()
                     .position(|s| matches!(**s, Sexp::Atom(a) if a.starts_with(':')))
                     .unwrap_or(tail.len());
-                let types = tail[..opt_start]
-                    .iter()
-                    .map(|s| s.atom("sort"))
-                    .collect::<MResult<Vec<_>>>()?;
+                let (types, bound_slots) = parse_ctor_input_types(&tail[..opt_start])?;
                 let mut cost = Some(1);
                 let mut commutative = false;
                 options!(&tail[opt_start..],
@@ -1107,6 +1304,7 @@ mod parse {
                 Variant {
                     name,
                     types,
+                    bound_slots,
                     cost,
                     commutative,
                 }
@@ -1129,8 +1327,14 @@ mod parse {
                 })
             }
             _ => {
-                pattern!(args, [(variants @ ..parse_variant)]);
-                Ok(spanned!((function_name, SubDatatypes::Variants(variants))))
+                pattern!(args,
+                    [(Atom ":slotted"), (variants @ ..parse_variant)] => {
+                        Ok(spanned!((function_name, SubDatatypes::Variants { slotted: true, variants })))
+                    }
+                    [(variants @ ..parse_variant)] => {
+                        Ok(spanned!((function_name, SubDatatypes::Variants { slotted: false, variants })))
+                    }
+                )
             }
         }
     }
@@ -1296,7 +1500,17 @@ mod roundtrip {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
                 Statement::SetOption { name, value } => write!(f, "(set-option {name} {value})"),
-                Statement::Sort { name, primitive: _ } => write!(f, "(sort {name})"),
+                Statement::Sort {
+                    name,
+                    primitive: _,
+                    slotted,
+                } => {
+                    if *slotted {
+                        write!(f, "(sort {name} :slotted)")
+                    } else {
+                        write!(f, "(sort {name})")
+                    }
+                }
                 Statement::ExternSort {
                     name,
                     type_path,
@@ -1315,9 +1529,17 @@ mod roundtrip {
                     write!(f, "(extern-context \"{type_path}\")")
                 }
                 Statement::NoBudget => write!(f, "(no-budget)"),
-                Statement::Datatype { name, variants } => {
+                Statement::Datatype {
+                    name,
+                    slotted,
+                    variants,
+                } => {
                     let variants = comma(variants);
-                    write!(f, "(datatype {name} {variants})")
+                    if *slotted {
+                        write!(f, "(datatype {name} :slotted {variants})")
+                    } else {
+                        write!(f, "(datatype {name} {variants})")
+                    }
                 }
                 Statement::Datatypes { datatypes: _ } => {
                     panic!();
@@ -1325,6 +1547,7 @@ mod roundtrip {
                 Statement::Constructor {
                     name,
                     input,
+                    bound_slots: _,
                     output,
                     cost: _,
                     commutative,
@@ -1390,6 +1613,36 @@ mod roundtrip {
                     write!(
                         f,
                         "(confluent {sort} :analysis {analysis} :on-insert ({hooks}))"
+                    )
+                }
+                Statement::Aggregate {
+                    name,
+                    keys,
+                    out_item,
+                    out_sort,
+                    from_rel,
+                    from_vars,
+                    op,
+                } => {
+                    let keys_s = keys.iter().map(|(v, s)| format!("({v} {s})")).join(" ");
+                    let out_s = match out_item {
+                        Some(v) => format!("({v} {out_sort})"),
+                        None => format!("{out_sort}"),
+                    };
+                    let from_s = from_vars.iter().join(" ");
+                    let op_s = match op {
+                        AggregateOp::Count => ":count".to_owned(),
+                        AggregateOp::Sum(v) => format!(":sum {v}"),
+                        AggregateOp::Min(v) => format!(":min {v}"),
+                        AggregateOp::Max(v) => format!(":max {v}"),
+                        AggregateOp::TopK { k, by, min_score } => match min_score {
+                            Some(m) => format!(":top-k {k} :by {by} :min-score {m}"),
+                            None => format!(":top-k {k} :by {by}"),
+                        },
+                    };
+                    write!(
+                        f,
+                        "(aggregate {name} ({keys_s}) {out_s} :from ({from_rel} {from_s}) {op_s})"
                     )
                 }
                 Statement::AddRuleSet { name, confluent } => {
@@ -1473,6 +1726,7 @@ mod roundtrip {
             let Variant {
                 name,
                 types,
+                bound_slots: _,
                 cost: _,
                 commutative,
             } = self;
@@ -1646,6 +1900,7 @@ mod shrink {
                 Statement::Sort {
                     name: _,
                     primitive: _,
+                    slotted: _,
                 }
                 | Statement::ExternSort {
                     name: _,
@@ -1659,19 +1914,29 @@ mod shrink {
                 }
                 | Statement::ExternContext { type_path: _ }
                 | Statement::NoBudget => none,
-                Statement::Datatype { name, variants } => {
+                Statement::Datatype {
+                    name,
+                    slotted,
+                    variants,
+                } => {
                     let name = *name;
+                    let slotted = *slotted;
                     Box::new(
                         variants
                             .clone()
                             .shrink()
-                            .map(move |variants| Statement::Datatype { name, variants }),
+                            .map(move |variants| Statement::Datatype {
+                                name,
+                                slotted,
+                                variants,
+                            }),
                     )
                 }
                 Statement::Datatypes { datatypes: _ } => none,
                 Statement::Constructor {
                     name: _,
                     input: _,
+                    bound_slots: _,
                     output: _,
                     cost: _,
                     commutative: _,
@@ -1694,7 +1959,8 @@ mod shrink {
                     sort: _,
                     analysis: _,
                     on_insert: _,
-                } => none,
+                }
+                | Statement::Aggregate { .. } => none,
                 Statement::AddRuleSet { .. } => none,
                 Statement::UnstableCombinedRuleset(_name, _vec) => none,
                 Statement::Rule {

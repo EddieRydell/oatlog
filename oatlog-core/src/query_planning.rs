@@ -93,6 +93,8 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
     let mut table_can_delete: TVec<RelationId, bool> = tvec![false; non_new_relations];
     let mut table_is_analysis_target: TVec<RelationId, bool> = tvec![false; non_new_relations];
     let mut table_is_analysis_source: TVec<RelationId, bool> = tvec![false; non_new_relations];
+    let mut table_is_aggregate_target: TVec<RelationId, bool> = tvec![false; non_new_relations];
+    let mut table_is_aggregate_source: TVec<RelationId, bool> = tvec![false; non_new_relations];
     for analysis in &theory.analyses {
         table_is_analysis_target[analysis.analysis_rel] = true;
         for hook in &analysis.hooks {
@@ -105,6 +107,10 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
             table_can_subsume[hook.ctor_rel] = true;
             table_is_analysis_source[hook.ctor_rel] = true;
         }
+    }
+    for agg in &theory.aggregates {
+        table_is_aggregate_target[agg.target_rel] = true;
+        table_is_aggregate_source[agg.source_rel] = true;
     }
     for rule in &theory.symbolic_rules {
         for &(rel, _) in &rule.subsume {
@@ -200,7 +206,10 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                     relation.extract_cost,
                     table_is_analysis_target[relation_id],
                     table_is_analysis_source[relation_id],
+                    table_is_aggregate_target[relation_id],
+                    table_is_aggregate_source[relation_id],
                     relation.commutative,
+                    relation.bound_slots.clone(),
                 );
                 lir_relations.push_expected(relation_id, Some(lir_relation));
 
@@ -250,6 +259,7 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
         .iter()
         .map(|x| match x.kind {
             hir::TypeKind::Symbolic => lir::TypeData::new_symbolic(x.name),
+            hir::TypeKind::Slotted => lir::TypeData::new_slotted(x.name),
             hir::TypeKind::Primitive {
                 type_path,
                 repr_u32,
@@ -271,6 +281,7 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
         containers: theory.containers.clone(),
         analyses: theory.analyses.clone(),
         confluents: theory.confluents.clone(),
+        aggregates: theory.aggregates.clone(),
         relations: lir_relations,
         global_variable_types: theory.global_types.clone(),
         named_globals: theory.named_globals.clone(),

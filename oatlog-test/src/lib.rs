@@ -1776,5 +1776,498 @@ mod test {
                 assert_eq!(t.kept_.len(), 0);
             }
         }
+
+        mod phase8_safe_subsumption {
+            use oatlog::runtime::{EclassProvider, Relation};
+
+            oatlog::compile_egraph_strict!((
+                (datatype Expr
+                    (Var i64)
+                    (Yes)
+                    (No)
+                    (Missing)
+                    (Wrap Expr)
+                    (Choose Expr Expr Expr)
+                    (ValueOr Expr Expr)
+                )
+
+                (let $yes (Yes))
+                (let $no (No))
+                (let $missing (Missing))
+
+                (ruleset simplify :confluent)
+
+                // Classic Choose reduction + subsuming ValueOr-over-Choose lift
+                (rewrite (Choose $yes a b) a :ruleset simplify)
+                (rewrite (Choose $no a b) b :ruleset simplify)
+                (rule ((= t (ValueOr (Choose c x $missing) b)) (!= c $yes) (!= c $no))
+                      ((let inner (ValueOr x b))
+                       (let r (Choose c inner b))
+                       (union t r)
+                       (subsume (ValueOr (Choose c x $missing) b)))
+                      :ruleset simplify)
+
+                // Unary symbolic FD subsumption test
+                (rule ((= t (Wrap (Choose c x $missing))) (!= c $yes) (!= c $no))
+                      ((let inner (Wrap x))
+                       (let r (Choose c inner $missing))
+                       (union t r)
+                       (subsume (Wrap (Choose c x $missing))))
+                      :ruleset simplify)
+            ));
+
+            #[test]
+            fn test_cross_key_collision_live_wins_both_directions() {
+                // Case 1: union(c, $yes) after lift -> Choose(c, x, Missing) merges with x.
+                // Regardless of which ID UF chooses as root, live ValueOr(x, b) and Wrap(x) MUST survive!
+                for make_choose_first in [true, false] {
+                    let mut t = Theory::new();
+                    let yes = t.global_yes();
+                    let missing = t.global_missing();
+
+                    let (c, _x, b, ch) = if make_choose_first {
+                        let ch = t.make();
+                        let c = t.make_var(1);
+                        let x = t.make_var(2);
+                        let b = t.make_var(3);
+                        t.insert_choose((c, x, missing, ch));
+                        (c, x, b, ch)
+                    } else {
+                        let c = t.make_var(1);
+                        let x = t.make_var(2);
+                        let b = t.make_var(3);
+                        let ch = t.make_choose(c, x, missing);
+                        (c, x, b, ch)
+                    };
+
+                    let vo = t.make_value_or(ch, b);
+                    let wr = t.make_wrap(ch);
+                    t.canonicalize();
+
+                    // Lift fired and subsumed ValueOr(ch, b) & Wrap(ch); live ValueOr(x, b) & Wrap(x) exist.
+                    assert_eq!(t.value_or_.len(), 1);
+                    assert_eq!(t.wrap_.len(), 1);
+
+                    // Now c simplifies to $yes -> ch unions with x, colliding subsumed (ch, b) with live (x, b).
+                    t.union(c, yes);
+                    t.canonicalize();
+
+                    // Live ValueOr(x, b) and Wrap(x) MUST still be alive and extractable!
+                    assert_eq!(
+                        t.value_or_.len(),
+                        1,
+                        "live ValueOr poisoned (first={make_choose_first})"
+                    );
+                    assert_eq!(
+                        t.wrap_.len(),
+                        1,
+                        "live Wrap poisoned (first={make_choose_first})"
+                    );
+                    let vo_expr = t.extract(vo).expect("ValueOr root must remain extractable");
+                    assert_eq!(
+                        vo_expr,
+                        ExtractExpr::ValueOr(
+                            Box::new(ExtractExpr::Var(2)),
+                            Box::new(ExtractExpr::Var(3))
+                        )
+                    );
+                    let wr_expr = t.extract(wr).expect("Wrap root must remain extractable");
+                    assert_eq!(wr_expr, ExtractExpr::Wrap(Box::new(ExtractExpr::Var(2))));
+                }
+            }
+
+            #[test]
+            fn test_same_tick_subsume_insert_and_union() {
+                // Both the lift-subsume AND the union(ch, x) + union(c, $yes) happen in the SAME canonicalize() call!
+                for root_is_ch in [true, false] {
+                    let mut t = Theory::new();
+                    let yes = t.global_yes();
+                    let missing = t.global_missing();
+                    let c = t.make_var(10);
+                    let (ch, _x) = if root_is_ch {
+                        let ch = t.make();
+                        let x = t.make_var(20);
+                        t.insert_choose((c, x, missing, ch));
+                        (ch, x)
+                    } else {
+                        let x = t.make_var(20);
+                        let ch = t.make_choose(c, x, missing);
+                        (ch, x)
+                    };
+                    let b = t.make_var(30);
+                    let vo = t.make_value_or(ch, b);
+                    let wr = t.make_wrap(ch);
+                    // Only canonicalize_once wouldn't run simplify, so insert without Choose first?
+                    // Here `ch` is already in `Choose`, so `t.canonicalize()` runs simplify lift,
+                    // OR we test raw same-tick subsume + insert + union on a fresh non-Choose node:
+                    let k1 = t.make_var(100);
+                    let k2 = t.make_var(200);
+                    let (lhs_sub, lhs_live) = if root_is_ch { (k1, k2) } else { (k2, k1) };
+                    let vo_sub = t.make_value_or(lhs_sub, b);
+                    let wr_sub = t.make_wrap(lhs_sub);
+                    t.canonicalize();
+
+                    // Same-tick: subsume (lhs_sub, b), insert live (lhs_live, b), and union(lhs_sub, lhs_live)!
+                    let vo_live = t.make_value_or(lhs_live, b);
+                    let wr_live = t.make_wrap(lhs_live);
+                    t.subsume_value_or((lhs_sub, b));
+                    t.subsume_wrap((lhs_sub,));
+                    t.union(lhs_sub, lhs_live);
+                    // Also trigger c == yes simultaneously on the earlier lifted nodes!
+                    t.union(c, yes);
+                    t.canonicalize();
+
+                    assert_eq!(t.find(vo_sub), t.find(vo_live));
+                    assert_eq!(t.find(wr_sub), t.find(wr_live));
+                    assert_eq!(
+                        t.value_or_.len(),
+                        2,
+                        "same-tick live ValueOr poisoned (root_is_ch={root_is_ch})"
+                    );
+                    assert_eq!(
+                        t.wrap_.len(),
+                        2,
+                        "same-tick live Wrap poisoned (root_is_ch={root_is_ch})"
+                    );
+                    assert!(t.extract(vo_sub).is_some());
+                    assert!(t.extract(wr_sub).is_some());
+                    assert!(t.extract(vo).is_some());
+                    assert!(t.extract(wr).is_some());
+                }
+            }
+        }
+
+        mod phase9_slotted_egraphs {
+            use oatlog::runtime::{EclassProvider, Relation};
+
+            oatlog::compile_egraph_strict!(
+                (
+                    (datatype Expr :slotted
+                        (Var Slot)
+                        (Num i64)
+                        (Add Expr Expr)
+                        (Mul Expr Expr)
+                        (Lam (bind Slot) Expr)
+                        (App Expr Expr)
+                        (Subst Expr (bind Slot) Expr :unextractable)
+                    )
+                )
+                {
+                    #[prim_func(name = "meta-num")]
+                    fn meta_num(n: i64) -> Option<i64> {
+                        Some(n)
+                    }
+
+                    #[prim_func(name = "meta-add")]
+                    fn meta_add(a: i64, b: i64) -> i64 {
+                        a + b
+                    }
+
+                    #[prim_func(name = "merge-const")]
+                    fn merge_const(a: i64, _b: i64) -> i64 {
+                        a
+                    }
+                }
+                (
+                    (analysis const-val (Expr) i64
+                        :merge (merge-const old new)
+                        :on-insert (
+                            (Num meta-num)
+                            (Add meta-add)
+                        ))
+
+                    (let $zero (Num 0))
+
+                    (ruleset simplify :confluent)
+                    (ruleset beta)
+                    (ruleset comm)
+
+                    // Redundancy: Mul(x, 0) -> 0 drops x's slot!
+                    (rewrite (Mul x $zero) $zero :ruleset simplify)
+                    // Eta reduction using built-in `slot-not-free-in`:
+                    (rewrite (Lam s (App f (Var s))) f
+                             :when ((slot-not-free-in f s))
+                             :ruleset simplify)
+
+                    // Capture-avoiding beta reduction via Subst
+                    (rule ((= e (App (Lam s body) arg)))
+                          ((union e (Subst body s arg)))
+                          :ruleset beta)
+                    (rule ((= e (Subst (Var s) s arg)))
+                          ((union e arg) (subsume (Subst (Var s) s arg)))
+                          :ruleset beta)
+                    (rule ((= e (Subst (Var v) s arg)) (!= v s))
+                          ((union e (Var v)) (subsume (Subst (Var v) s arg)))
+                          :ruleset beta)
+                    (rule ((= e (Subst body s arg)) (slot-not-free-in body s))
+                          ((union e body) (subsume (Subst body s arg)))
+                          :ruleset beta)
+                    (rule ((= e (Subst (Add a b) s arg)) (slot-free-in (Add a b) s))
+                          ((union e (Add (Subst a s arg) (Subst b s arg)))
+                           (subsume (Subst (Add a b) s arg)))
+                          :ruleset beta)
+                    // Capture-avoiding push into Lam:
+                    // Because `Lam` binds `x` with a fresh slot during slotted join,
+                    // `x` is automatically distinct from `s` and all free slots of `arg`!
+                    (rule ((= e (Subst (Lam x body) s arg)) (!= x s) (slot-not-free-in arg x))
+                          ((union e (Lam x (Subst body s arg)))
+                           (subsume (Subst (Lam x body) s arg)))
+                          :ruleset beta)
+
+                    // Commutativity creates a symmetry group on Add(Var(s0), Var(s1))!
+                    (rewrite (Add a b) (Add b a) :ruleset comm)
+                )
+            );
+
+            #[test]
+            fn test_slotted_alpha_equiv_eta_beta_redundancy_and_symmetry() {
+                let mut t = Theory::new();
+                let sx = t.fresh_slot();
+                let sy = t.fresh_slot();
+                let sz = t.fresh_slot();
+
+                // 1. Alpha-equivalence: (Lam x (Var x)) == (Lam y (Var y)) with ZERO rule steps!
+                let vx = t.make_var(sx);
+                let vy = t.make_var(sy);
+                let id_x = t.make_lam(sx, vx);
+                let id_y = t.make_lam(sy, vy);
+                t.canonicalize();
+                assert_eq!(t.find(id_x), t.find(id_y));
+                assert_eq!(t.lam_.len(), 1);
+
+                // 2. Eta-reduction: (Lam x (App f (Var x))) -> f when x not free in f!
+                let f = t.make_var(sz);
+                let app_fx = t.make_app(f, vx);
+                let eta_lam = t.make_lam(sx, app_fx);
+                t.canonicalize();
+                assert_eq!(t.find(eta_lam), t.find(f));
+
+                // 3. Redundancy: Mul(Var(sx), Num(0)) -> Num(0) drops sx from public slots!
+                let zero = t.global_zero();
+                let mul0 = t.make_mul(vx, zero);
+                t.canonicalize();
+                assert_eq!(t.find(mul0), t.find(zero));
+                assert_eq!(t.find(mul0).map, oatlog::runtime::SlotMapId::EMPTY);
+
+                // 4. Capture-avoiding beta-reduction:
+                // (App (Lam x (Lam y (Add (Var x) (Var y)))) (Var y))
+                // MUST reduce to (Lam z (Add (Var y) (Var z))), NOT (Lam y (Add (Var y) (Var y)))!
+                let add_xy = t.make_add(vx, vy);
+                let inner_lam = t.make_lam(sy, add_xy);
+                let outer_lam = t.make_lam(sx, inner_lam);
+                let redex = t.make_app(outer_lam, vy);
+                t.canonicalize();
+
+                let mut steps = 0;
+                while t.step_beta() && steps < 10 {
+                    steps += 1;
+                }
+
+                // Build expected: (Lam sz (Add (Var sy) (Var sz)))
+                let vz = t.make_var(sz);
+                let add_yz = t.make_add(vy, vz);
+                let expected = t.make_lam(sz, add_yz);
+                // Build captured (WRONG): (Lam sy (Add (Var sy) (Var sy)))
+                let add_yy = t.make_add(vy, vy);
+                let captured = t.make_lam(sy, add_yy);
+                t.canonicalize();
+
+                assert_eq!(
+                    t.find(redex),
+                    t.find(expected),
+                    "capture-avoiding beta-reduction must match (Lam z (Add y z))"
+                );
+                assert_ne!(
+                    t.find(redex),
+                    t.find(captured),
+                    "beta-reduction must NOT capture free variable y"
+                );
+
+                // 5. Commutativity & symmetry group: Add(Var(sx), Var(sy)) == Add(Var(sy), Var(sx))
+                let a_xy = t.make_add(vx, vy);
+                let a_yx = t.make_add(vy, vx);
+                t.canonicalize();
+                assert_ne!(t.find(a_xy), t.find(a_yx));
+                while t.step_comm() {}
+                assert_eq!(t.find(a_xy), t.find(a_yx));
+
+                // 6. Eager analysis on slotted sort: Num(3) + Num(4) -> 7!
+                let n3 = t.make_num(3);
+                let n4 = t.make_num(4);
+                let sum34 = t.make_add(n3, n4);
+                t.canonicalize();
+                let sum34_root = t.find(sum34);
+                assert_eq!(t.const_val_.get_analysis(sum34_root.id), Some(7));
+            }
+
+            #[cfg(feature = "serde")]
+            #[test]
+            fn test_slotted_serde_roundtrip() {
+                let mut t = Theory::new();
+                let sx = t.fresh_slot();
+                let sy = t.fresh_slot();
+                let vx = t.make_var(sx);
+                let vy = t.make_var(sy);
+                let add_xy = t.make_add(vx, vy);
+                let lam = t.make_lam(sx, add_xy);
+                t.canonicalize();
+                let json = serde_json::to_string(&t).expect("serialize slotted Theory");
+                let mut restored: Theory =
+                    serde_json::from_str(&json).expect("deserialize slotted Theory");
+                let sz = restored.fresh_slot();
+                let vz = restored.make_var(sz);
+                let add_zy = restored.make_add(vz, vy);
+                let lam2 = restored.make_lam(sz, add_zy);
+                restored.canonicalize();
+                assert_eq!(restored.find(lam), restored.find(lam2));
+            }
+        }
+
+        mod phase10_grouped_aggregates {
+            use oatlog::runtime::{EclassProvider, Relation};
+
+            oatlog::compile_egraph_strict!(
+                (
+                    (datatype Body :slotted
+                        (Param Slot)
+                        (Op Body i64)
+                    )
+                    (relation ClipUse (Body i64 i64))
+                    (relation CandScore (Body i64 i64))
+                    (relation MarkedHot (Body))
+                    (relation PromotedSpec (Body i64))
+
+                    (aggregate BodyWeight ((b Body)) i64
+                        :from (ClipUse b _clip w)
+                        :sum w)
+                    (aggregate BodyCount ((b Body)) i64
+                        :from (ClipUse b _clip _w)
+                        :count)
+                    (aggregate BodyMinW ((b Body)) i64
+                        :from (ClipUse b _clip w)
+                        :min w)
+                    (aggregate BodyMaxW ((b Body)) i64
+                        :from (ClipUse b _clip w)
+                        :max w)
+
+                    // Chained global Top-K over BodyWeight with :min-score threshold
+                    (aggregate HotBody () (b Body)
+                        :from (BodyWeight b total)
+                        :top-k 2
+                        :by total
+                        :min-score 5)
+
+                    // Per-group Top-1 candidate per body
+                    (aggregate BestCand ((b Body)) (spec i64)
+                        :from (CandScore b spec score)
+                        :top-k 1
+                        :by score
+                        :min-score 1)
+
+                    (ruleset promote)
+                    (rule ((HotBody b))
+                          ((MarkedHot b))
+                          :ruleset promote)
+                    (rule ((HotBody b) (BestCand b spec))
+                          ((PromotedSpec b spec))
+                          :ruleset promote)
+                )
+            );
+
+            #[test]
+            fn test_grouped_aggregates_chaining_union_pooling_and_top_k() {
+                let mut t = Theory::new();
+                let s0 = t.fresh_slot();
+                let s1 = t.fresh_slot();
+                let p0 = t.make_param(s0);
+                let p1 = t.make_param(s1);
+                let b1 = t.make_op(p0, 1);
+                let b2 = t.make_op(p1, 2);
+                let b3 = t.make_op(p0, 3);
+                let b4 = t.make_op(p0, 4);
+
+                // b1 has weight 3, b2 has weight 4 (both < min-score 5),
+                // b3 has weight 10 (clips 6 + 4), b4 has weight 6.
+                t.insert_clip_use((b1, 100, 3));
+                t.insert_clip_use((b2, 101, 4));
+                t.insert_clip_use((b3, 102, 6));
+                t.insert_clip_use((b3, 103, 4));
+                t.insert_clip_use((b4, 104, 6));
+
+                // Candidates for b1/b2/b3
+                t.insert_cand_score((b1, 11, 50));
+                t.insert_cand_score((b2, 22, 80));
+                t.insert_cand_score((b3, 33, 20));
+                t.insert_cand_score((b3, 34, 90));
+                t.canonicalize();
+
+                assert_eq!(t.get_body_weight(b1), Some(3));
+                assert_eq!(t.get_body_weight(b2), Some(4));
+                assert_eq!(t.get_body_weight(b3), Some(10));
+                assert_eq!(t.get_body_count(b3), Some(2));
+                assert_eq!(t.get_body_min_w(b3), Some(4));
+                assert_eq!(t.get_body_max_w(b3), Some(6));
+
+                // Global top-2 hot bodies with weight >= 5: b3 (10) and b4 (6)
+                t.step_promote();
+                let b1_r = t.find(b1);
+                let b3_r = t.find(b3);
+                let b4_r = t.find(b4);
+                assert_eq!(t.hot_body_.len(), 2);
+                assert!(t.marked_hot_.iter_all().any(|(b,)| b.id == b3_r.id));
+                assert!(t.marked_hot_.iter_all().any(|(b,)| b.id == b4_r.id));
+                assert!(!t.marked_hot_.iter_all().any(|(b,)| b.id == b1_r.id));
+                // BestCand for b3 is spec 34 (score 90 > 20)
+                assert!(
+                    t.promoted_spec_
+                        .iter_all()
+                        .any(|(b, spec)| b.id == b3_r.id && spec == 34)
+                );
+                assert!(
+                    !t.promoted_spec_
+                        .iter_all()
+                        .any(|(b, spec)| b.id == b3_r.id && spec == 33)
+                );
+
+                // Now union b1 (weight 3) and b2 (weight 4) with matching slot s0!
+                // Combined weight = 7 > b4 (6), so unified (b1 == b2) MUST enter top-2
+                // and evict b4, while BestCand pools candidates {11:50, 22:80} -> picks 22!
+                let b2_s0 = t.make_op(p0, 2);
+                t.union(b1, b2_s0);
+                t.canonicalize();
+
+                let unified = t.find(b1);
+                assert_eq!(t.get_body_weight(unified), Some(7));
+                assert_eq!(t.get_body_count(unified), Some(2));
+                assert_eq!(t.hot_body_.len(), 2);
+                assert!(t.hot_body_.iter_all().any(|(b,)| b.id == unified.id));
+                assert!(!t.hot_body_.iter_all().any(|(b,)| b.id == b4_r.id));
+
+                // Demand-gated promote rule fires for the newly-pooled hot body!
+                t.step_promote();
+                assert!(t.marked_hot_.iter_all().any(|(b,)| b.id == unified.id));
+                assert!(
+                    t.promoted_spec_
+                        .iter_all()
+                        .any(|(b, spec)| b.id == unified.id && spec == 22)
+                );
+            }
+
+            #[cfg(feature = "serde")]
+            #[test]
+            fn test_aggregates_serde_roundtrip() {
+                let mut t = Theory::new();
+                let s0 = t.fresh_slot();
+                let p0 = t.make_param(s0);
+                let b1 = t.make_op(p0, 1);
+                t.insert_clip_use((b1, 1, 7));
+                t.canonicalize();
+                let json = serde_json::to_string(&t).expect("serialize aggregate Theory");
+                let mut restored: Theory =
+                    serde_json::from_str(&json).expect("deserialize aggregate Theory");
+                assert_eq!(restored.get_body_weight(b1), Some(7));
+                assert_eq!(restored.hot_body_.len(), 1);
+            }
+        }
     }
 }

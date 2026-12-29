@@ -72,6 +72,18 @@ impl<T: RelationElement> GlobalVars<T> {
     pub fn clear(&mut self) {
         self.0.clear();
     }
+    pub fn update_with(&mut self, mut canon: impl FnMut(T) -> T) {
+        for GlobalVar { val, ts: _, next } in self.0.iter_mut().flatten() {
+            if let Some(n) = next {
+                *n = canon(*n);
+            } else {
+                let c = canon(*val);
+                if *val != c {
+                    *next = Some(c);
+                }
+            }
+        }
+    }
 }
 impl<T: EclassRepr> GlobalVars<T> {
     pub fn update(&mut self, uf: &mut UnionFind<T>) {

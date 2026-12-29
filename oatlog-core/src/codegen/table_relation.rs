@@ -115,6 +115,8 @@ pub(crate) fn codegen_table_relation(
     extractable: bool,
     is_analysis_target: bool,
     is_analysis_source: bool,
+    is_aggregate_target: bool,
+    is_aggregate_source: bool,
     commutative: bool,
 ) -> TokenStream {
     assert!(matches!(rel.kind, RelationKind::Table { .. }));
@@ -340,6 +342,8 @@ pub(crate) fn codegen_table_relation(
             can_delete,
             is_analysis_target,
             is_analysis_source,
+            is_aggregate_target,
+            is_aggregate_source,
             commutative,
             &ctx_ty,
             &secondary_deferred_flags,
@@ -357,8 +361,14 @@ pub(crate) fn codegen_table_relation(
 
     let (clear_pending_subsumes, clone_pending_subsumes) = if can_subsume {
         (
-            quote! { self.pending_subsumes.clear(); },
-            quote! { pending_subsumes: self.pending_subsumes.clone(), },
+            quote! {
+                self.deferred_subsumes.clear();
+                self.uprooted_buf.clear();
+            },
+            quote! {
+                deferred_subsumes: self.deferred_subsumes.clone(),
+                uprooted_buf: self.uprooted_buf.clone(),
+            },
         )
     } else {
         (quote! {}, quote! {})
@@ -408,6 +418,291 @@ pub(crate) fn codegen_table_relation(
             (quote! {}, quote! {}, quote! {})
         };
 
+    let (aggregate_source_field, clear_aggregate_source, clone_aggregate_source) =
+        if is_aggregate_source {
+            (
+                quote! {
+                    #serde_skip
+                    agg_changed: bool,
+                },
+                quote! { self.agg_changed = false; },
+                quote! { agg_changed: self.agg_changed, },
+            )
+        } else {
+            (quote! {}, quote! {}, quote! {})
+        };
+
+    let aggregate_source_method = if is_aggregate_source {
+        quote! {
+            #[allow(dead_code)]
+            #[inline]
+            pub(crate) fn changed_last_tick(&self) -> bool {
+                self.agg_changed
+            }
+        }
+    } else {
+        quote! {}
+    };
+
+    let aggregate_target_method = if is_aggregate_target {
+        let set_agg_changed = if is_aggregate_source {
+            quote! { self.agg_changed = __changed; }
+        } else {
+            quote! {}
+        };
+        match primary {
+            PrimaryKind::UnarySymbolicFd { .. } => {
+                let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+                let v_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(1)]]);
+                let read_old = if can_subsume {
+                    quote! { self.fd_vec[k.0 as usize].take().map(|(v, ts, _)| (v, ts)) }
+                } else {
+                    quote! { self.fd_vec[k.0 as usize].take() }
+                };
+                let make_entry = |ts_expr: TokenStream| {
+                    if can_subsume {
+                        quote! { Some((v, #ts_expr, false,)) }
+                    } else {
+                        quote! { Some((v, #ts_expr,)) }
+                    }
+                };
+                let old_entry = make_entry(quote!(old_ts));
+                let new_entry = make_entry(quote!(latest_timestamp));
+                let read_rebuild = if can_subsume {
+                    quote! { let (v, ts, _) = self.fd_vec[k.0 as usize].unwrap(); }
+                } else {
+                    quote! { let (v, ts) = self.fd_vec[k.0 as usize].unwrap(); }
+                };
+                quote! {
+                    #[allow(dead_code, clippy::unwrap_used)]
+                    #[inline(never)]
+                    pub(crate) fn sync_aggregate_rows(
+                        &mut self,
+                        rows: Vec<(<Self as Relation>::Row)>,
+                        latest_timestamp: TimeStamp,
+                    ) -> bool {
+                        let old_live = std::mem::take(&mut self.live_keys);
+                        let mut old_map: runtime::HashMap<#k_ty, (#v_ty, TimeStamp)> =
+                            runtime::HashMap::with_capacity_and_hasher(old_live.len(), Default::default());
+                        for k in old_live {
+                            if let Some((v, ts)) = #read_old {
+                                old_map.insert(k, (v, ts));
+                            }
+                        }
+                        self.new.clear();
+                        let mut __changed = false;
+                        for (k, v) in rows {
+                            let idx = k.0 as usize;
+                            if idx >= self.fd_vec.len() {
+                                self.fd_vec.resize(idx + 1, None);
+                            }
+                            if let Some((old_v, old_ts)) = old_map.remove(&k)
+                                && old_v == v
+                            {
+                                self.fd_vec[idx] = #old_entry;
+                            } else {
+                                __changed = true;
+                                self.fd_vec[idx] = #new_entry;
+                                self.new.push((k, v));
+                            }
+                            self.live_keys.push(k);
+                        }
+                        if !old_map.is_empty() {
+                            __changed = true;
+                        }
+                        if __changed {
+                            self.all.clear();
+                            for &k in &self.live_keys {
+                                #read_rebuild
+                                self.all.push((k, v, ts,));
+                            }
+                            self.new.sort_unstable();
+                            self.all.sort_unstable_by_key(|&(_, _, ts,)| ts.0);
+                            self.last_modified = latest_timestamp;
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                        #set_agg_changed
+                        __changed
+                    }
+                }
+            }
+            PrimaryKind::HashMapFd {
+                primary_index,
+                key_columns,
+                value_columns,
+                ..
+            } => {
+                let field_ident = ident::index_field(&index_to_info[primary_index]);
+                let key_idents = key_columns.iter().copied().map(ident::column).collect_vec();
+                let val_idents = value_columns
+                    .keys()
+                    .copied()
+                    .map(ident::column)
+                    .collect_vec();
+                let old_val_idents = value_columns
+                    .keys()
+                    .copied()
+                    .map(ident::column_alt)
+                    .collect_vec();
+                let old_pat = if can_subsume {
+                    quote! { (#(#old_val_idents,)* old_ts, _sub,) }
+                } else {
+                    quote! { (#(#old_val_idents,)* old_ts,) }
+                };
+                let make_entry = |ts_expr: TokenStream| {
+                    if can_subsume {
+                        quote! { (#(#val_idents,)* #ts_expr, false,) }
+                    } else {
+                        quote! { (#(#val_idents,)* #ts_expr,) }
+                    }
+                };
+                let old_entry = make_entry(quote!(old_ts));
+                let new_entry = make_entry(quote!(latest_timestamp));
+                let rebuild_pat = if can_subsume {
+                    quote! { (#(#val_idents,)* ts, _sub,) }
+                } else {
+                    quote! { (#(#val_idents,)* ts,) }
+                };
+                quote! {
+                    #[allow(dead_code)]
+                    #[inline(never)]
+                    pub(crate) fn sync_aggregate_rows(
+                        &mut self,
+                        rows: Vec<(<Self as Relation>::Row)>,
+                        latest_timestamp: TimeStamp,
+                    ) -> bool {
+                        let mut old_map = std::mem::take(&mut self.#field_ident);
+                        self.new.clear();
+                        let mut __changed = false;
+                        for (#(#all_cols,)*) in rows {
+                            let key = (#(#key_idents,)*);
+                            if let Some(#old_pat) = old_map.remove(&key)
+                                && (#(#old_val_idents,)*) == (#(#val_idents,)*)
+                            {
+                                self.#field_ident.insert(key, #old_entry);
+                            } else {
+                                __changed = true;
+                                self.#field_ident.insert(key, #new_entry);
+                                self.new.push((#(#all_cols,)*));
+                            }
+                        }
+                        if !old_map.is_empty() {
+                            __changed = true;
+                        }
+                        if __changed {
+                            self.all.clear();
+                            for (&(#(#key_idents,)*), &#rebuild_pat) in self.#field_ident.iter() {
+                                self.all.push((#(#all_cols,)* ts,));
+                            }
+                            self.new.sort_unstable();
+                            self.all.sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                            self.last_modified = latest_timestamp;
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                        #set_agg_changed
+                        __changed
+                    }
+                }
+            }
+            PrimaryKind::UnarySymbolicRel { .. } => {
+                let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+                quote! {
+                    #[allow(dead_code)]
+                    #[inline(never)]
+                    pub(crate) fn sync_aggregate_rows(
+                        &mut self,
+                        rows: Vec<(<Self as Relation>::Row)>,
+                        latest_timestamp: TimeStamp,
+                    ) -> bool {
+                        let old_live = std::mem::take(&mut self.live_keys);
+                        let mut old_map: runtime::HashMap<#k_ty, TimeStamp> =
+                            runtime::HashMap::with_capacity_and_hasher(old_live.len(), Default::default());
+                        for k in old_live {
+                            let ts = self.present[k.0 as usize];
+                            self.present[k.0 as usize] = TimeStamp(0);
+                            if ts.0 != 0 {
+                                old_map.insert(k, ts);
+                            }
+                        }
+                        self.new.clear();
+                        let mut __changed = false;
+                        for (k,) in rows {
+                            let idx = k.0 as usize;
+                            if idx >= self.present.len() {
+                                self.present.resize(idx + 1, TimeStamp(0));
+                            }
+                            if let Some(old_ts) = old_map.remove(&k) {
+                                self.present[idx] = old_ts;
+                            } else {
+                                __changed = true;
+                                self.present[idx] = latest_timestamp;
+                                self.new.push((k,));
+                            }
+                            self.live_keys.push(k);
+                        }
+                        if !old_map.is_empty() {
+                            __changed = true;
+                        }
+                        if __changed {
+                            self.all.clear();
+                            for &k in &self.live_keys {
+                                let ts = self.present[k.0 as usize];
+                                self.all.push((k, ts,));
+                            }
+                            self.new.sort_unstable();
+                            self.all.sort_unstable_by_key(|&(_, ts,)| ts.0);
+                            self.last_modified = latest_timestamp;
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                        #set_agg_changed
+                        __changed
+                    }
+                }
+            }
+            PrimaryKind::HashMapRel { .. } => {
+                quote! {
+                    #[allow(dead_code)]
+                    #[inline(never)]
+                    pub(crate) fn sync_aggregate_rows(
+                        &mut self,
+                        rows: Vec<(<Self as Relation>::Row)>,
+                        latest_timestamp: TimeStamp,
+                    ) -> bool {
+                        let mut old_set = std::mem::take(&mut self.primary_set);
+                        self.new.clear();
+                        let mut __changed = false;
+                        for row in rows {
+                            if let Some(old_ts) = old_set.remove(&row) {
+                                self.primary_set.insert(row, old_ts);
+                            } else {
+                                __changed = true;
+                                self.primary_set.insert(row, latest_timestamp);
+                                self.new.push(row);
+                            }
+                        }
+                        if !old_set.is_empty() {
+                            __changed = true;
+                        }
+                        if __changed {
+                            self.all.clear();
+                            for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
+                                self.all.push((#(#all_cols,)* ts,));
+                            }
+                            self.new.sort_unstable();
+                            self.all.sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                            self.last_modified = latest_timestamp;
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                        #set_agg_changed
+                        __changed
+                    }
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+
     let primary_def = quote! {
         #[allow(unreachable_pub, unnameable_types)]
         #[derive(Debug, Default)]
@@ -422,6 +717,7 @@ pub(crate) fn codegen_table_relation(
             #delete_field
             #analysis_target_field
             #analysis_source_field
+            #aggregate_source_field
             #(#uf_num_uprooted_at_latest_retain: usize,)*
             #(#max_sym_fields: u32,)*
             dirty: bool,
@@ -432,6 +728,8 @@ pub(crate) fn codegen_table_relation(
             #subsume_method
             #delete_method
             #relation_extras
+            #aggregate_source_method
+            #aggregate_target_method
             #for_each_enode_method
             #query_functions
         }
@@ -452,6 +750,7 @@ pub(crate) fn codegen_table_relation(
                     #clone_pending_deletes
                     #clone_analysis_target
                     #clone_analysis_source
+                    #clone_aggregate_source
                     #(#uf_num_uprooted_at_latest_retain: self.#uf_num_uprooted_at_latest_retain,)*
                     #(#max_sym_fields: self.#max_sym_fields,)*
                     dirty: self.dirty,
@@ -483,6 +782,7 @@ pub(crate) fn codegen_table_relation(
                 #clear_pending_deletes
                 #clear_analysis_target
                 #clear_analysis_source
+                #clear_aggregate_source
                 #(self.#uf_num_uprooted_at_latest_retain = 0;)*
                 #(self.#max_sym_fields = 0;)*
                 self.dirty = false;
@@ -599,6 +899,17 @@ fn codegen_serialize(
                                 }
                             }
                         }
+                        #[allow(dead_code)]
+                        pub fn for_each_enode_since(
+                            &self,
+                            since: TimeStamp,
+                            latest_timestamp: TimeStamp,
+                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                        ) {
+                            for (x0, value,) in self.iter_since(since, latest_timestamp) {
+                                f(value, #sort_enode_ty::#rel_ty(x0));
+                            }
+                        }
                     },
                 )
             } else {
@@ -619,6 +930,17 @@ fn codegen_serialize(
                                 if let Some((value, _timestamp,)) = self.fd_vec[x0.0 as usize] {
                                     f(value, #sort_enode_ty::#rel_ty(x0));
                                 }
+                            }
+                        }
+                        #[allow(dead_code)]
+                        pub fn for_each_enode_since(
+                            &self,
+                            since: TimeStamp,
+                            latest_timestamp: TimeStamp,
+                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                        ) {
+                            for (x0, value,) in self.iter_since(since, latest_timestamp) {
+                                f(value, #sort_enode_ty::#rel_ty(x0));
                             }
                         }
                     },
@@ -660,6 +982,17 @@ fn codegen_serialize(
                                 }
                             }
                         }
+                        #[allow(dead_code)]
+                        pub fn for_each_enode_since(
+                            &self,
+                            since: TimeStamp,
+                            latest_timestamp: TimeStamp,
+                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                        ) {
+                            for (#(#key_idents,)* value,) in self.iter_since(since, latest_timestamp) {
+                                f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
+                            }
+                        }
                     },
                 )
             } else {
@@ -675,6 +1008,17 @@ fn codegen_serialize(
                         #[allow(dead_code)]
                         pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
                             for (&(#(#key_idents,)*), &(value, _timestamp,)) in self.#index_ident.iter() {
+                                f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
+                            }
+                        }
+                        #[allow(dead_code)]
+                        pub fn for_each_enode_since(
+                            &self,
+                            since: TimeStamp,
+                            latest_timestamp: TimeStamp,
+                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                        ) {
+                            for (#(#key_idents,)* value,) in self.iter_since(since, latest_timestamp) {
                                 f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
                             }
                         }
@@ -776,6 +1120,7 @@ fn find_col_expr(rel: &RelationData, theory: &Theory, col: ColumnId) -> TokenStr
             quote!(uf.#uf_ident.find(#col_ident))
         }
         TypeKind::Primitive { .. } => quote!(#col_ident),
+        TypeKind::Slotted => unreachable!("slotted tables use slotted_relation"),
     }
 }
 
@@ -833,6 +1178,7 @@ fn codegen_merge_stmt(
                         }
                     }
                 }
+                TypeKind::Slotted => unreachable!("slotted tables use slotted_relation"),
             }
         }
         MergeTy::Lattice { call } => {
@@ -880,6 +1226,8 @@ fn codegen_update_and_extras(
     can_delete: bool,
     is_analysis_target: bool,
     is_analysis_source: bool,
+    is_aggregate_target: bool,
+    is_aggregate_source: bool,
     commutative: bool,
     ctx_ty: &TokenStream,
     secondary_deferred_flags: &[syn::Ident],
@@ -1048,37 +1396,110 @@ fn codegen_update_and_extras(
             let bump_v = bump_sym(ColumnId(1), quote!(v));
             let bump_y1 = bump_sym(ColumnId(1), quote!((*y1)));
 
-            let update_begin = quote! {
-                for &(x0, mut x1) in insertions {
-                    let k = uf.#k_uf.find(x0);
-                    let __canon_key = (k,);
-                    let k_idx = k.0 as usize;
-                    if k_idx >= self.fd_vec.len() {
-                        self.fd_vec.resize(k_idx + 1, None);
-                    }
-                    if let Some(#occ_pat) = &mut self.fd_vec[k_idx] {
-                        let changed = false;
-                        #merge_stmt
-                        if changed {
-                            #bump_y1
-                            *timestamp = latest_timestamp;
+            let serde_skip = crate::codegen::serde_skip();
+            let push_source_revived = if is_analysis_source {
+                quote! { self.analysis_new.push((k, __revived_val)); }
+            } else {
+                quote! {}
+            };
+            let push_source_in_place = if is_analysis_source {
+                quote! { self.analysis_new.push((x0, x1_cur)); }
+            } else {
+                quote! {}
+            };
+
+            let update_begin = if can_subsume {
+                quote! {
+                    for &(x0, mut x1) in insertions {
+                        let k = uf.#k_uf.find(x0);
+                        let __canon_key = (k,);
+                        let k_idx = k.0 as usize;
+                        if k_idx >= self.fd_vec.len() {
+                            self.fd_vec.resize(k_idx + 1, None);
+                        }
+                        let mut __check_revive = false;
+                        if let Some((y1, timestamp, subsumed,)) = &mut self.fd_vec[k_idx] {
+                            let changed = false;
+                            #merge_stmt
+                            if changed {
+                                #bump_y1
+                                *timestamp = latest_timestamp;
+                                self.dirty = true;
+                                self.all_needs_rebuild = true;
+                                #push_tightened_on_merge
+                                if !*subsumed {
+                                    #push_source_occupied
+                                }
+                            }
+                            if *subsumed && x0 != k && uf.#k_uf.num_uprooted() > 0 {
+                                __check_revive = true;
+                            }
+                        } else {
+                            let v = #find_v;
+                            #register_vacant_explain
+                            #bump_k
+                            #bump_v
+                            self.fd_vec[k_idx] = Some((v, latest_timestamp, false,));
+                            self.live_keys.push(k);
+                            if !self.all_needs_rebuild {
+                                self.new.push((k, v));
+                            }
+                            #push_source_vacant
                             self.dirty = true;
-                            self.all_needs_rebuild = true;
-                            #push_tightened_on_merge
-                            #push_source_occupied
                         }
-                    } else {
-                        let v = #find_v;
-                        #register_vacant_explain
-                        #bump_k
-                        #bump_v
-                        self.fd_vec[k_idx] = Some(#vac_val);
-                        self.live_keys.push(k);
-                        if !self.all_needs_rebuild {
-                            self.new.push((k, v));
+                        if __check_revive {
+                            let __raw_subsumed = self
+                                .fd_vec
+                                .get(x0.0 as usize)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|(_, _, s,)| s);
+                            if !__raw_subsumed {
+                                if let Some((y1, timestamp, subsumed,)) = &mut self.fd_vec[k_idx] {
+                                    *subsumed = false;
+                                    *timestamp = latest_timestamp;
+                                    self.dirty = true;
+                                    self.all_needs_rebuild = true;
+                                    let __revived_val = *y1;
+                                    #push_source_revived
+                                }
+                            }
                         }
-                        #push_source_vacant
-                        self.dirty = true;
+                    }
+                }
+            } else {
+                quote! {
+                    for &(x0, mut x1) in insertions {
+                        let k = uf.#k_uf.find(x0);
+                        let __canon_key = (k,);
+                        let k_idx = k.0 as usize;
+                        if k_idx >= self.fd_vec.len() {
+                            self.fd_vec.resize(k_idx + 1, None);
+                        }
+                        if let Some(#occ_pat) = &mut self.fd_vec[k_idx] {
+                            let changed = false;
+                            #merge_stmt
+                            if changed {
+                                #bump_y1
+                                *timestamp = latest_timestamp;
+                                self.dirty = true;
+                                self.all_needs_rebuild = true;
+                                #push_tightened_on_merge
+                                #push_source_occupied
+                            }
+                        } else {
+                            let v = #find_v;
+                            #register_vacant_explain
+                            #bump_k
+                            #bump_v
+                            self.fd_vec[k_idx] = Some(#vac_val);
+                            self.live_keys.push(k);
+                            if !self.all_needs_rebuild {
+                                self.new.push((k, v));
+                            }
+                            #push_source_vacant
+                            self.dirty = true;
+                        }
                     }
                 }
             };
@@ -1089,6 +1510,7 @@ fn codegen_update_and_extras(
             } else {
                 quote! { true }
             };
+            let bump_x1_cur = bump_sym(ColumnId(1), quote!(x1_cur));
 
             let (capture_orig_hash, stage_uprooted_explain, clear_staged_explain) =
                 if has_union_merge {
@@ -1117,39 +1539,6 @@ fn codegen_update_and_extras(
                     (quote! {}, quote! {}, quote! {})
                 };
 
-            let retain_body = if can_subsume {
-                quote! {
-                    let mut x0_cur = x0;
-                    let (mut x1_cur, _ts, subsumed,) = self.fd_vec[x0.0 as usize].unwrap();
-                    #capture_orig_hash
-                    if uf.#k_uf.is_root_mut(&mut x0_cur) & #v_is_root {
-                        true
-                    } else {
-                        #stage_uprooted_explain
-                        self.fd_vec[x0.0 as usize] = None;
-                        insertions.push((x0_cur, x1_cur));
-                        if subsumed {
-                            self.pending_subsumes.push((x0_cur,));
-                        }
-                        false
-                    }
-                }
-            } else {
-                quote! {
-                    let mut x0_cur = x0;
-                    let (mut x1_cur, _ts,) = self.fd_vec[x0.0 as usize].unwrap();
-                    #capture_orig_hash
-                    if uf.#k_uf.is_root_mut(&mut x0_cur) & #v_is_root {
-                        true
-                    } else {
-                        #stage_uprooted_explain
-                        self.fd_vec[x0.0 as usize] = None;
-                        insertions.push((x0_cur, x1_cur));
-                        false
-                    }
-                }
-            };
-
             let record_uproot_new_root = if is_analysis_target {
                 quote! {
                     for &(k_uproot, _) in &insertions[offset..] {
@@ -1163,22 +1552,128 @@ fn codegen_update_and_extras(
                 quote! {}
             };
 
-            let update = quote! {
-                if #no_fresh_uprooted {
-                    return false;
-                }
-                let offset = insertions.len();
-                #(#update_num_uprooted)*
-                self.live_keys.retain(|&x0| { #retain_body });
-                if insertions.len() > offset {
-                    self.dirty = true;
-                    self.all_needs_rebuild = true;
-                    #record_uproot_new_root
-                    self.update_begin(&insertions[offset..], uf, ctx, latest_timestamp);
-                    #clear_staged_explain
-                    true
+            let update = if can_subsume {
+                let in_place_val = if val_is_symbolic {
+                    quote! {
+                        if let Some((x1_ref, _ts, subsumed,)) = &mut self.fd_vec[x0.0 as usize] {
+                            let mut x1_cur = *x1_ref;
+                            if !(#v_is_root) {
+                                *x1_ref = x1_cur;
+                                #bump_x1_cur
+                                __any_val_uprooted = true;
+                                if !*subsumed {
+                                    #push_source_in_place
+                                }
+                            }
+                        }
+                    }
                 } else {
-                    false
+                    quote! {}
+                };
+                quote! {
+                    if #no_fresh_uprooted {
+                        return false;
+                    }
+                    #(#update_num_uprooted)*
+                    let mut __any_val_uprooted = false;
+                    self.live_keys.retain(|&x0| {
+                        let mut x0_cur = x0;
+                        if uf.#k_uf.is_root_mut(&mut x0_cur) {
+                            #in_place_val
+                            true
+                        } else {
+                            let (mut x1_cur, _ts, subsumed,) = self.fd_vec[x0.0 as usize].take().unwrap();
+                            #capture_orig_hash
+                            let _ = #v_is_root;
+                            #stage_uprooted_explain
+                            self.uprooted_buf.push(((x0_cur, x1_cur), subsumed,));
+                            false
+                        }
+                    });
+                    if __any_val_uprooted {
+                        self.dirty = true;
+                        self.all_needs_rebuild = true;
+                    }
+                    if !self.uprooted_buf.is_empty() {
+                        self.dirty = true;
+                        self.all_needs_rebuild = true;
+                        let mut __buf = std::mem::take(&mut self.uprooted_buf);
+                        for ((x0, mut x1), was_subsumed,) in __buf.drain(..) {
+                            let k = uf.#k_uf.find(x0);
+                            let __canon_key = (k,);
+                            let k_idx = k.0 as usize;
+                            if k_idx >= self.fd_vec.len() {
+                                self.fd_vec.resize(k_idx + 1, None);
+                            }
+                            if let Some((y1, timestamp, subsumed,)) = &mut self.fd_vec[k_idx] {
+                                let changed = false;
+                                #merge_stmt
+                                let __revived = *subsumed && !was_subsumed;
+                                if __revived {
+                                    *subsumed = false;
+                                }
+                                if changed || __revived {
+                                    #bump_y1
+                                    *timestamp = latest_timestamp;
+                                    self.dirty = true;
+                                    self.all_needs_rebuild = true;
+                                    #push_tightened_on_merge
+                                    if !*subsumed {
+                                        let __revived_val = *y1;
+                                        #push_source_revived
+                                    }
+                                }
+                            } else {
+                                let v = #find_v;
+                                #register_vacant_explain
+                                #bump_k
+                                #bump_v
+                                self.fd_vec[k_idx] = Some((v, latest_timestamp, was_subsumed,));
+                                self.live_keys.push(k);
+                                if !was_subsumed {
+                                    #push_source_vacant
+                                }
+                                self.dirty = true;
+                            }
+                        }
+                        self.uprooted_buf = __buf;
+                        #clear_staged_explain
+                        true
+                    } else {
+                        false
+                    }
+                }
+            } else {
+                let retain_body = quote! {
+                    let mut x0_cur = x0;
+                    let (mut x1_cur, _ts,) = self.fd_vec[x0.0 as usize].unwrap();
+                    #capture_orig_hash
+                    if uf.#k_uf.is_root_mut(&mut x0_cur) & #v_is_root {
+                        true
+                    } else {
+                        #stage_uprooted_explain
+                        self.fd_vec[x0.0 as usize] = None;
+                        insertions.push((x0_cur, x1_cur));
+                        false
+                    }
+                };
+                quote! {
+                    if #no_fresh_uprooted {
+                        return false;
+                    }
+                    let offset = insertions.len();
+                    #(#update_num_uprooted)*
+                    self.live_keys.retain(|&x0| { #retain_body });
+                    if insertions.len() > offset {
+                        self.dirty = true;
+                        self.all_needs_rebuild = true;
+                        #record_uproot_new_root
+                        self.update_begin(&insertions[offset..], uf, ctx, latest_timestamp);
+                        #clear_staged_explain
+                        true
+                    } else {
+                        false
+                    }
                 }
             };
 
@@ -1236,18 +1731,38 @@ fn codegen_update_and_extras(
 
             let (s_field, s_method) = if can_subsume {
                 (
-                    quote! { pending_subsumes: Vec<(#k_ty,)>, },
+                    quote! {
+                        #serde_skip
+                        deferred_subsumes: Vec<(#k_ty,)>,
+                        #serde_skip
+                        uprooted_buf: Vec<(<Self as Relation>::Row, bool,)>,
+                    },
                     quote! {
                         #[allow(unused_variables)]
                         #[inline(never)]
-                        fn apply_subsumes(
-                            &mut self,
-                            subsumes: &mut Vec<(#k_ty,)>,
-                            uf: &mut Unification,
-                        ) {
-                            for (x0,) in subsumes.drain(..).chain(self.pending_subsumes.drain(..)) {
+                        fn apply_subsumes_raw(&mut self, subsumes: &mut Vec<(#k_ty,)>) {
+                            for (x0,) in subsumes.drain(..) {
+                                if let Some(Some((_, _timestamp, subsumed,))) =
+                                    self.fd_vec.get_mut(x0.0 as usize)
+                                {
+                                    if !*subsumed {
+                                        *subsumed = true;
+                                        self.dirty = true;
+                                        self.all_needs_rebuild = true;
+                                    }
+                                } else {
+                                    self.deferred_subsumes.push((x0,));
+                                }
+                            }
+                        }
+                        #[allow(unused_variables)]
+                        #[inline(never)]
+                        fn apply_subsumes_deferred(&mut self, uf: &mut Unification) {
+                            for (x0,) in self.deferred_subsumes.drain(..) {
                                 let k = uf.#k_uf.find(x0);
-                                if let Some(Some((_, _timestamp, subsumed,))) = self.fd_vec.get_mut(k.0 as usize) {
+                                if let Some(Some((_, _timestamp, subsumed,))) =
+                                    self.fd_vec.get_mut(k.0 as usize)
+                                {
                                     if !*subsumed {
                                         *subsumed = true;
                                         self.dirty = true;
@@ -1498,34 +2013,113 @@ fn codegen_update_and_extras(
                 })
                 .collect();
 
-            let update_begin = quote! {
-                for &(#(mut #columns,)*) in insertions {
-                    let (#(#key_ident,)*) = (#(#find_keys,)*);
-                    #canon_comm_keys
-                    let __canon_key = (#(#key_ident,)*);
-                    match self.#field_ident.entry(__canon_key) {
-                        runtime::HashMapEntry::Occupied(mut entry) => {
-                            let #entry_pat = entry.get_mut();
-                            let changed = false;
-                            #merge_stmts
-                            if changed {
-                                #bump_occupied_vals
-                                *timestamp = latest_timestamp;
+            let serde_skip = crate::codegen::serde_skip();
+            let sym_key_ufs: Vec<_> = key_columns
+                .iter()
+                .map(|&c| rel.columns[c])
+                .unique()
+                .filter_map(|ty| {
+                    let type_ = &theory.types[ty];
+                    (type_.kind == TypeKind::Symbolic).then(|| ident::type_uf(type_))
+                })
+                .collect();
+            let has_sym_keys = !sym_key_ufs.is_empty();
+            let val_ignore = value_columns.keys().map(|_| quote!(_)).collect_vec();
+
+            let update_begin = if can_subsume && has_sym_keys {
+                let key_has_fresh_uproots = quote! {
+                    (false #(|| uf.#sym_key_ufs.num_uprooted() > 0)*)
+                };
+                quote! {
+                    for &(#(mut #columns,)*) in insertions {
+                        let __raw_key = {
+                            #canon_comm_keys
+                            (#(#key_ident,)*)
+                        };
+                        let (#(#key_ident,)*) = (#(#find_keys,)*);
+                        #canon_comm_keys
+                        let __canon_key = (#(#key_ident,)*);
+                        let mut __check_revive = false;
+                        match self.#field_ident.entry(__canon_key) {
+                            runtime::HashMapEntry::Occupied(mut entry) => {
+                                let (#(#val_y,)* timestamp, subsumed,) = entry.get_mut();
+                                let changed = false;
+                                #merge_stmts
+                                if changed {
+                                    #bump_occupied_vals
+                                    *timestamp = latest_timestamp;
+                                    self.dirty = true;
+                                    self.all_needs_rebuild = true;
+                                    if !*subsumed {
+                                        #push_source_occupied
+                                    }
+                                }
+                                if *subsumed && __raw_key != __canon_key && #key_has_fresh_uproots {
+                                    __check_revive = true;
+                                }
+                            }
+                            runtime::HashMapEntry::Vacant(entry) => {
+                                let (#(#value_ident,)*) = (#(#find_values,)*);
+                                #register_vacant_explain
+                                entry.insert((#(#value_ident,)* latest_timestamp, false,));
+                                #bump_vacant_all
+                                if !self.all_needs_rebuild {
+                                    self.new.push((#(#columns,)*));
+                                }
+                                #push_source_vacant
                                 self.dirty = true;
-                                self.all_needs_rebuild = true;
-                                #push_source_occupied
                             }
                         }
-                        runtime::HashMapEntry::Vacant(entry) => {
-                            let (#(#value_ident,)*) = (#(#find_values,)*);
-                            #register_vacant_explain
-                            entry.insert(#vacant_val);
-                            #bump_vacant_all
-                            if !self.all_needs_rebuild {
-                                self.new.push((#(#columns,)*));
+                        if __check_revive {
+                            let __raw_subsumed = self
+                                .#field_ident
+                                .get(&__raw_key)
+                                .is_some_and(|&(#(#val_ignore,)* _ts, s,)| s);
+                            if !__raw_subsumed {
+                                if let Some((#(#val_y,)* timestamp, subsumed,)) =
+                                    self.#field_ident.get_mut(&__canon_key)
+                                {
+                                    *subsumed = false;
+                                    *timestamp = latest_timestamp;
+                                    self.dirty = true;
+                                    self.all_needs_rebuild = true;
+                                    let (#(#value_ident,)*) = (#(*#val_y,)*);
+                                    #push_source_occupied
+                                }
                             }
-                            #push_source_vacant
-                            self.dirty = true;
+                        }
+                    }
+                }
+            } else {
+                quote! {
+                    for &(#(mut #columns,)*) in insertions {
+                        let (#(#key_ident,)*) = (#(#find_keys,)*);
+                        #canon_comm_keys
+                        let __canon_key = (#(#key_ident,)*);
+                        match self.#field_ident.entry(__canon_key) {
+                            runtime::HashMapEntry::Occupied(mut entry) => {
+                                let #entry_pat = entry.get_mut();
+                                let changed = false;
+                                #merge_stmts
+                                if changed {
+                                    #bump_occupied_vals
+                                    *timestamp = latest_timestamp;
+                                    self.dirty = true;
+                                    self.all_needs_rebuild = true;
+                                    #push_source_occupied
+                                }
+                            }
+                            runtime::HashMapEntry::Vacant(entry) => {
+                                let (#(#value_ident,)*) = (#(#find_values,)*);
+                                #register_vacant_explain
+                                entry.insert(#vacant_val);
+                                #bump_vacant_all
+                                if !self.all_needs_rebuild {
+                                    self.new.push((#(#columns,)*));
+                                }
+                                #push_source_vacant
+                                self.dirty = true;
+                            }
                         }
                     }
                 }
@@ -1574,24 +2168,139 @@ fn codegen_update_and_extras(
                         (quote! {}, quote! {}, quote! {})
                     };
 
-                let retain_impl = if can_subsume {
-                    quote! {
-                        self.#field_ident.retain(|&(#(mut #key_ident,)*), &mut (#(mut #value_ident,)* _timestamp, subsumed,)| {
-                            #capture_orig_hash
-                            if #is_root {
+                if can_subsume {
+                    let keys_are_root = key_columns
+                        .iter()
+                        .copied()
+                        .filter_map(|c| {
+                            let type_ = &theory.types[rel.columns[c]];
+                            (type_.kind == TypeKind::Symbolic).then(|| {
+                                let uf = ident::type_uf(type_);
+                                let col = ident::column(c);
+                                quote! { uf.#uf.is_root_mut(&mut #col) }
+                            })
+                        })
+                        .reduce(|a, b| quote! { #a & #b })
+                        .unwrap_or(quote! { true });
+                    let vals_are_root_ref = value_columns
+                        .keys()
+                        .copied()
+                        .filter_map(|c| {
+                            let type_ = &theory.types[rel.columns[c]];
+                            (type_.kind == TypeKind::Symbolic).then(|| {
+                                let uf = ident::type_uf(type_);
+                                let col = ident::column_alt(c);
+                                quote! { uf.#uf.is_root_mut(#col) }
+                            })
+                        })
+                        .reduce(|a, b| quote! { #a & #b })
+                        .unwrap_or(quote! { true });
+
+                    if !has_sym_keys {
+                        quote! {
+                            if #no_fresh_uprooted {
+                                return false;
+                            }
+                            #(#update_num_uprooted)*
+                            let mut __any_val_uprooted = false;
+                            self.#field_ident.retain(|&(#(#key_ident,)*), (#(#val_y,)* _timestamp, subsumed,)| {
+                                if !(#vals_are_root_ref) {
+                                    __any_val_uprooted = true;
+                                    #bump_occupied_vals
+                                    if !*subsumed {
+                                        let (#(#value_ident,)*) = (#(*#val_y,)*);
+                                        #push_source_occupied
+                                    }
+                                }
+                                true
+                            });
+                            if __any_val_uprooted {
+                                self.dirty = true;
+                                self.all_needs_rebuild = true;
+                            }
+                            false
+                        }
+                    } else {
+                        quote! {
+                            if #no_fresh_uprooted {
+                                return false;
+                            }
+                            #(#update_num_uprooted)*
+                            let mut __any_val_uprooted = false;
+                            self.#field_ident.retain(|&(#(mut #key_ident,)*), (#(#val_y,)* _timestamp, subsumed,)| {
+                                #capture_orig_hash
+                                if #keys_are_root {
+                                    if !(#vals_are_root_ref) {
+                                        __any_val_uprooted = true;
+                                        #bump_occupied_vals
+                                        if !*subsumed {
+                                            let (#(#value_ident,)*) = (#(*#val_y,)*);
+                                            #push_source_occupied
+                                        }
+                                    }
+                                    true
+                                } else {
+                                    let _ = #vals_are_root_ref;
+                                    let (#(#value_ident,)*) = (#(*#val_y,)*);
+                                    #stage_uprooted_explain
+                                    self.uprooted_buf.push(((#(#columns,)*), *subsumed,));
+                                    false
+                                }
+                            });
+                            if __any_val_uprooted {
+                                self.dirty = true;
+                                self.all_needs_rebuild = true;
+                            }
+                            if !self.uprooted_buf.is_empty() {
+                                self.dirty = true;
+                                self.all_needs_rebuild = true;
+                                let mut __buf = std::mem::take(&mut self.uprooted_buf);
+                                for ((#(mut #columns,)*), was_subsumed,) in __buf.drain(..) {
+                                    let (#(#key_ident,)*) = (#(#find_keys,)*);
+                                    #canon_comm_keys
+                                    let __canon_key = (#(#key_ident,)*);
+                                    match self.#field_ident.entry(__canon_key) {
+                                        runtime::HashMapEntry::Occupied(mut entry) => {
+                                            let (#(#val_y,)* timestamp, subsumed,) = entry.get_mut();
+                                            let changed = false;
+                                            #merge_stmts
+                                            let __revived = *subsumed && !was_subsumed;
+                                            if __revived {
+                                                *subsumed = false;
+                                            }
+                                            if changed || __revived {
+                                                #bump_occupied_vals
+                                                *timestamp = latest_timestamp;
+                                                self.dirty = true;
+                                                self.all_needs_rebuild = true;
+                                                if !*subsumed {
+                                                    let (#(#value_ident,)*) = (#(*#val_y,)*);
+                                                    #push_source_occupied
+                                                }
+                                            }
+                                        }
+                                        runtime::HashMapEntry::Vacant(entry) => {
+                                            let (#(#value_ident,)*) = (#(#find_values,)*);
+                                            #register_vacant_explain
+                                            entry.insert((#(#value_ident,)* latest_timestamp, was_subsumed,));
+                                            #bump_vacant_all
+                                            if !was_subsumed {
+                                                #push_source_vacant
+                                            }
+                                            self.dirty = true;
+                                        }
+                                    }
+                                }
+                                self.uprooted_buf = __buf;
+                                #clear_staged_explain
                                 true
                             } else {
-                                #stage_uprooted_explain
-                                insertions.push((#(#columns,)*));
-                                if subsumed {
-                                    self.pending_subsumes.push((#(#key_ident,)*));
-                                }
                                 false
                             }
-                        });
+                        }
                     }
                 } else {
-                    quote! {
+                    let retain_impl = quote! {
                         self.#field_ident.retain(|&(#(mut #key_ident,)*), &mut (#(mut #value_ident,)* _timestamp,)| {
                             #capture_orig_hash
                             if #is_root {
@@ -1602,24 +2311,24 @@ fn codegen_update_and_extras(
                                 false
                             }
                         });
-                    }
-                };
+                    };
 
-                quote! {
-                    if #no_fresh_uprooted {
-                        return false;
-                    }
-                    let offset = insertions.len();
-                    #(#update_num_uprooted)*
-                    #retain_impl
-                    if insertions.len() > offset {
-                        self.dirty = true;
-                        self.all_needs_rebuild = true;
-                        self.update_begin(&insertions[offset..], uf, ctx, latest_timestamp);
-                        #clear_staged_explain
-                        true
-                    } else {
-                        false
+                    quote! {
+                        if #no_fresh_uprooted {
+                            return false;
+                        }
+                        let offset = insertions.len();
+                        #(#update_num_uprooted)*
+                        #retain_impl
+                        if insertions.len() > offset {
+                            self.dirty = true;
+                            self.all_needs_rebuild = true;
+                            self.update_begin(&insertions[offset..], uf, ctx, latest_timestamp);
+                            #clear_staged_explain
+                            true
+                        } else {
+                            false
+                        }
                     }
                 }
             } else {
@@ -1682,18 +2391,36 @@ fn codegen_update_and_extras(
                 .collect_vec();
 
             let (s_field, s_method) = if can_subsume {
-                let val_ignore = value_columns.keys().map(|_| quote!(_)).collect_vec();
                 (
-                    quote! { pending_subsumes: Vec<(#(#key_ty,)*)>, },
+                    quote! {
+                        #serde_skip
+                        deferred_subsumes: Vec<(#(#key_ty,)*)>,
+                        #serde_skip
+                        uprooted_buf: Vec<(<Self as Relation>::Row, bool,)>,
+                    },
                     quote! {
                         #[allow(unused_variables)]
                         #[inline(never)]
-                        fn apply_subsumes(
-                            &mut self,
-                            subsumes: &mut Vec<(#(#key_ty,)*)>,
-                            uf: &mut Unification,
-                        ) {
-                            for (#(#key_ident,)*) in subsumes.drain(..).chain(self.pending_subsumes.drain(..)) {
+                        fn apply_subsumes_raw(&mut self, subsumes: &mut Vec<(#(#key_ty,)*)>) {
+                            for (#(#key_ident,)*) in subsumes.drain(..) {
+                                #canon_comm_keys
+                                if let Some((#(#val_ignore,)* _timestamp, subsumed,)) =
+                                    self.#field_ident.get_mut(&(#(#key_ident,)*))
+                                {
+                                    if !*subsumed {
+                                        *subsumed = true;
+                                        self.dirty = true;
+                                        self.all_needs_rebuild = true;
+                                    }
+                                } else {
+                                    self.deferred_subsumes.push((#(#key_ident,)*));
+                                }
+                            }
+                        }
+                        #[allow(unused_variables)]
+                        #[inline(never)]
+                        fn apply_subsumes_deferred(&mut self, uf: &mut Unification) {
+                            for (#(#key_ident,)*) in self.deferred_subsumes.drain(..) {
                                 let (#(#key_ident,)*) = (#(#find_keys,)*);
                                 #canon_comm_keys
                                 if let Some((#(#val_ignore,)* _timestamp, subsumed,)) =
@@ -2132,25 +2859,61 @@ fn codegen_update_and_extras(
         }
     };
 
-    let update_trait_methods = quote! {
-        #[allow(unreachable_code, unused_variables, clippy::panic, clippy::unwrap_used)]
-        #[inline(never)]
-        fn update_begin(&mut self, insertions: &[Self::Row], uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) {
-            #update_begin_impl
+    let agg_src_reset = if is_aggregate_source {
+        quote! { self.agg_changed = false; }
+    } else {
+        quote! {}
+    };
+    let agg_src_mark = if is_aggregate_source {
+        quote! { self.agg_changed = true; }
+    } else {
+        quote! {}
+    };
+
+    let update_trait_methods = if is_aggregate_target {
+        quote! {
+            #[allow(unused_variables)]
+            #[inline(never)]
+            fn update_begin(&mut self, _insertions: &[Self::Row], _uf: &mut Unification, _ctx: &mut #ctx_ty, _latest_timestamp: TimeStamp) {}
+            #[allow(unused_variables)]
+            #[inline(never)]
+            fn update(&mut self, _insertions: &mut Vec<Self::Row>, _uf: &mut Unification, _ctx: &mut #ctx_ty, _latest_timestamp: TimeStamp) -> bool {
+                false
+            }
+            #[allow(unused_variables)]
+            #[inline(never)]
+            fn update_finalize(&mut self, insertions: &mut Vec<Self::Row>, _uf: &mut Unification, _ctx: &mut #ctx_ty, _latest_timestamp: TimeStamp) {
+                #agg_src_reset
+                insertions.clear();
+            }
+            #[inline(never)]
+            fn deferred_update(&mut self) {
+                #(self.#secondary_deferred_fns();)*
+            }
         }
-        #[allow(unused_variables, clippy::unwrap_used)]
-        #[inline(never)]
-        fn update(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) -> bool {
-            #update_impl
-        }
-        #[allow(unused_variables, clippy::unwrap_used)]
-        #[inline(never)]
-        fn update_finalize(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) {
-            #update_finalize_impl
-        }
-        #[inline(never)]
-        fn deferred_update(&mut self) {
-            #(self.#secondary_deferred_fns();)*
+    } else {
+        quote! {
+            #[allow(unreachable_code, unused_variables, clippy::panic, clippy::unwrap_used)]
+            #[inline(never)]
+            fn update_begin(&mut self, insertions: &[Self::Row], uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) {
+                #update_begin_impl
+            }
+            #[allow(unused_variables, clippy::unwrap_used)]
+            #[inline(never)]
+            fn update(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) -> bool {
+                #update_impl
+            }
+            #[allow(unused_variables, clippy::unwrap_used)]
+            #[inline(never)]
+            fn update_finalize(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) {
+                #agg_src_reset
+                #update_finalize_impl
+                #agg_src_mark
+            }
+            #[inline(never)]
+            fn deferred_update(&mut self) {
+                #(self.#secondary_deferred_fns();)*
+            }
         }
     };
 
