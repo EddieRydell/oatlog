@@ -327,6 +327,13 @@ mod ast {
             analysis: Option<Str>,
             cost_fn: Option<Str>,
         },
+        /// Register a custom Rust rule function `fn(&mut Theory, TimeStamp[, &mut Context])`
+        /// inside a ruleset (optionally gated by trigger relation modification timestamps).
+        CustomRule {
+            fn_path: Str,
+            ruleset: Option<Str>,
+            triggers: Vec<Str>,
+        },
         /// Declare a ruleset.
         /// ```egglog
         /// (ruleset foo)
@@ -1010,6 +1017,45 @@ mod parse {
                         sort,
                         analysis,
                         cost_fn,
+                    }
+                }
+            ),
+            "custom-rule" => usage!(
+                "(custom-rule \"<rust_fn>\" (:ruleset <name>)? (:triggers (<Rel>*))?)",
+                {
+                    pattern!(args, [(lit_fn), (options @ ..)]);
+                    let Sexp::Literal(lit) = **lit_fn else {
+                        return err_!(
+                            lit_fn.span,
+                            "expected string literal for custom-rule fn path"
+                        );
+                    };
+                    let Literal::String(s) = *lit else {
+                        return err_!(
+                            lit_fn.span,
+                            "expected string literal for custom-rule fn path"
+                        );
+                    };
+                    let fn_path = Spanned::new(s, lit_fn.span);
+                    let mut ruleset: Option<Str> = None;
+                    let mut triggers: Vec<Str> = Vec::new();
+                    options!(options,
+                        (":ruleset", [x]) => {
+                            ruleset = Some(x.atom("ruleset name")?);
+                        }
+                        (":triggers", [x]) => {
+                            let Sexp::List(list) = **x else {
+                                return err_!(x.span, "expected list of trigger relations");
+                            };
+                            for item in list {
+                                triggers.push(item.atom("trigger relation")?);
+                            }
+                        }
+                    );
+                    Statement::CustomRule {
+                        fn_path,
+                        ruleset,
+                        triggers,
                     }
                 }
             ),
@@ -1784,6 +1830,21 @@ mod roundtrip {
                     }
                     write!(f, ")")
                 }
+                Statement::CustomRule {
+                    fn_path,
+                    ruleset,
+                    triggers,
+                } => {
+                    write!(f, "(custom-rule {fn_path:?}")?;
+                    if let Some(rs) = ruleset {
+                        write!(f, " :ruleset {rs}")?;
+                    }
+                    if !triggers.is_empty() {
+                        let trigs = comma(triggers);
+                        write!(f, " :triggers ({trigs})")?;
+                    }
+                    write!(f, ")")
+                }
                 Statement::AddRuleSet { name, confluent } => {
                     if *confluent {
                         write!(f, "(ruleset {name:?} :confluent)")
@@ -2110,7 +2171,8 @@ mod shrink {
                     on_insert: _,
                 }
                 | Statement::Aggregate { .. }
-                | Statement::BestEnode { .. } => none,
+                | Statement::BestEnode { .. }
+                | Statement::CustomRule { .. } => none,
                 Statement::AddRuleSet { .. } => none,
                 Statement::UnstableCombinedRuleset(_name, _vec) => none,
                 Statement::Rule {

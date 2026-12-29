@@ -2764,5 +2764,99 @@ mod test {
                 assert!(!t.seen_.iter_all().next().is_none());
             }
         }
+
+        mod phase14_subst_best_action_and_custom_rules {
+            use oatlog::runtime::{EclassProvider, Relation, TimeStamp};
+
+            #[derive(Default)]
+            pub struct CustomCtx {
+                custom_calls: usize,
+            }
+
+            fn custom_double_nums(theory: &mut Theory, _since: TimeStamp, ctx: &mut CustomCtx) {
+                ctx.custom_calls += 1;
+                let nums: Vec<_> = theory.num_.iter_all().collect();
+                for (n, out) in nums {
+                    if n == 7 {
+                        let fourteen = theory.make_num(14);
+                        theory.union(out, fourteen);
+                    }
+                }
+            }
+
+            oatlog::compile_egraph_strict!(
+                (
+                    (no-budget)
+                    (extern-context "CustomCtx")
+                    (datatype Term :slotted
+                        (Var Slot :cost 1)
+                        (Num i64 :cost 1)
+                        (Neg Term :cost 2)
+                        (Add Term Term :cost 3)
+                        (Lam (bind Slot) Term :cost 4)
+                    )
+                    (best-enode Term)
+                    (relation SubstReq (Term Term Term))
+                    (relation SubstOut (Term Term Term Term))
+                    (ruleset do_subst)
+                    (ruleset custom_pass)
+                    (rule ((SubstReq r g val))
+                          ((let fast (subst-best-term r g val))
+                           (SubstOut r g val fast))
+                          :ruleset do_subst)
+                    (custom-rule "custom_double_nums" :ruleset custom_pass :triggers (Num))
+                )
+            );
+
+            #[test]
+            fn test_subst_best_action_and_custom_rule_triggers() {
+                let mut ctx = CustomCtx::default();
+                let mut t = Theory::new(&mut ctx);
+                let g = t.make_num(10);
+                let z = t.make_num(0);
+                let seven = t.make_num(7);
+                let s = t.fresh_slot();
+                let v = t.make_var(s);
+                let a = t.make_add(g, v);
+                let lam = t.make_lam(s, a);
+                let root = t.make_add(lam, seven);
+                t.canonicalize(&mut ctx);
+
+                // Custom rule fires once on Num, unions 7 -> 14, then early-skips on unchanged Num.
+                assert!(t.step_custom_pass(&mut ctx));
+                assert_eq!(ctx.custom_calls, 1);
+                let fourteen = t.make_num(14);
+                t.canonicalize(&mut ctx);
+                assert_eq!(t.find(seven), t.find(fourteen));
+                // Step 1 inserted Num(14), so step 2 sees the new Num row and runs once more
+                // without changing anything; step 3 then early-skips without calling the fn!
+                assert!(!t.step_custom_pass(&mut ctx));
+                assert_eq!(ctx.custom_calls, 2);
+                assert!(!t.step_custom_pass(&mut ctx));
+                assert_eq!(ctx.custom_calls, 2);
+
+                // Declarative rule invokes `(subst-best-term r g val)` inside its action.
+                let r_c = t.find(root);
+                let g_c = t.find(g);
+                let z_c = t.find(z);
+                t.insert_subst_req((r_c, g_c, z_c));
+                t.canonicalize(&mut ctx);
+                assert!(t.step_do_subst(&mut ctx));
+
+                let outs: Vec<_> = t.subst_out_.iter_all().collect();
+                assert_eq!(outs.len(), 1);
+                let (_, _, _, fast) = outs[0];
+                let expected = {
+                    let s2 = t.fresh_slot();
+                    let v2 = t.make_var(s2);
+                    let a2 = t.make_add(z, v2);
+                    let lam2 = t.make_lam(s2, a2);
+                    let r2 = t.make_add(lam2, seven);
+                    t.canonicalize(&mut ctx);
+                    t.find(r2)
+                };
+                assert_eq!(t.find(fast), expected);
+            }
+        }
     }
 }

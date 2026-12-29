@@ -57,6 +57,15 @@ impl BestRelDirectInfo {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct SubstBestCodegenInfo {
+    pub(crate) theory_ty: Ident,
+    pub(crate) view_ty: Ident,
+    pub(crate) fields_fn: Ident,
+    pub(crate) best_field: Ident,
+    pub(crate) ctor_vars: Vec<Ident>,
+}
+
 pub(crate) struct CodegenRuleTrieCtx<'a> {
     pub(crate) types: &'a TVec<TypeId, TypeData>,
     pub(crate) relations: &'a TVec<RelationId, Option<RelationData>>,
@@ -64,6 +73,7 @@ pub(crate) struct CodegenRuleTrieCtx<'a> {
     pub(crate) global_variable_types: &'a TVec<GlobalId, TypeId>,
     pub(crate) global_idx: &'a TVec<GlobalId, usize>,
     pub(crate) best_direct: &'a BTreeMap<RelationId, BestRelDirectInfo>,
+    pub(crate) subst_best: &'a BTreeMap<TypeId, SubstBestCodegenInfo>,
 
     pub(crate) variables_bound: &'a mut TVec<VariableId, bool>,
     pub(crate) variable_bindings: Vec<VariableId>,
@@ -367,9 +377,11 @@ impl CodegenRuleTrieCtx<'_> {
                         let row = args.iter().map(|x| ident::var_var(self.var_of(*x)));
                         quote! { self.delta.#insert_ident((#(#row,)*)); }
                     }
-                    RelationKind::Global { .. } | RelationKind::ExternConst { .. } => {
+                    RelationKind::Global { .. }
+                    | RelationKind::ExternConst { .. }
+                    | RelationKind::SubstBest { .. } => {
                         panic!(
-                            "Are you sure you wanted to insert into a global/const instead of entry?"
+                            "Are you sure you wanted to insert into a global/const/subst-best instead of entry?"
                         );
                     }
                     RelationKind::Primitive { .. } => {
@@ -467,6 +479,50 @@ impl CodegenRuleTrieCtx<'_> {
                             quote! { let #name = #const_ident; }
                         }
                     }
+                    RelationKind::SubstBest { sort } => {
+                        let root_v = args[ColumnId(0)];
+                        let from_v = args[ColumnId(1)];
+                        let to_v = args[ColumnId(2)];
+                        let out_v = args[ColumnId(3)];
+                        assert!(self.is_bound(root_v));
+                        assert!(self.is_bound(from_v));
+                        assert!(self.is_bound(to_v));
+                        let root_id = ident::var_var(self.var_of(root_v));
+                        let from_id = ident::var_var(self.var_of(from_v));
+                        let to_id = ident::var_var(self.var_of(to_v));
+                        let out_id = ident::var_var(self.var_of(out_v));
+                        let sinfo = &self.subst_best[sort];
+                        let theory_ty = &sinfo.theory_ty;
+                        let view_ty = &sinfo.view_ty;
+                        let fields_fn = &sinfo.fields_fn;
+                        let best_field = &sinfo.best_field;
+                        let ctor_vars = &sinfo.ctor_vars;
+                        let call = quote! {{
+                            let __sb_view = #view_ty {
+                                best: &self.#best_field,
+                                #(#ctor_vars: &self.#ctor_vars,)*
+                            };
+                            #theory_ty::#fields_fn(
+                                &__sb_view,
+                                &mut self.delta,
+                                &mut self.uf,
+                                #root_id,
+                                &[(#from_id, #to_id)],
+                            )
+                        }};
+                        if self.is_bound(out_v) {
+                            let union_rule_fn = ident::type_union_rule(&self.types[*sort]);
+                            quote! {
+                                let __sb_out = #call;
+                                self.uf.#union_rule_fn(#out_id, __sb_out, #rule_label);
+                            }
+                        } else {
+                            self.bind_var(out_v);
+                            quote! {
+                                let #out_id = #call;
+                            }
+                        }
+                    }
                     RelationKind::Primitive {
                         codegen: _,
                         out_col,
@@ -531,6 +587,7 @@ impl CodegenRuleTrieCtx<'_> {
                     }
                     RelationKind::Global { .. }
                     | RelationKind::ExternConst { .. }
+                    | RelationKind::SubstBest { .. }
                     | RelationKind::Primitive { .. } => {
                         panic!("Subsume is only supported for table relations")
                     }
@@ -552,6 +609,7 @@ impl CodegenRuleTrieCtx<'_> {
                     }
                     RelationKind::Global { .. }
                     | RelationKind::ExternConst { .. }
+                    | RelationKind::SubstBest { .. }
                     | RelationKind::Primitive { .. } => {
                         panic!("Delete is only supported for table relations")
                     }
@@ -923,8 +981,12 @@ impl CodegenRuleTrieCtx<'_> {
                             for (#(#vars,)*) in self.#relation.iter_since(since, self.latest_timestamp)
                         })
                     }
-                    RelationKind::ExternConst { .. } | RelationKind::Primitive { .. } => {
-                        unreachable!("extern-const and primitive functions do not have new")
+                    RelationKind::ExternConst { .. }
+                    | RelationKind::SubstBest { .. }
+                    | RelationKind::Primitive { .. } => {
+                        unreachable!(
+                            "extern-const, subst-best, and primitive functions do not have new"
+                        )
                     }
                 }
             }
@@ -964,6 +1026,9 @@ impl CodegenRuleTrieCtx<'_> {
                         PremiseWrap::Header(quote! {
                             if let #name = #const_ident
                         })
+                    }
+                    RelationKind::SubstBest { .. } => {
+                        panic!("subst-best is action-only and cannot be joined in a premise")
                     }
                     RelationKind::Table { index_to_info, .. } => {
                         let index_info = &index_to_info[index];
@@ -1348,6 +1413,9 @@ impl CodegenRuleTrieCtx<'_> {
                         PremiseWrap::Header(quote! {
                             if #name == #const_ident
                         })
+                    }
+                    RelationKind::SubstBest { .. } => {
+                        panic!("subst-best is action-only and cannot be semi-joined in a premise")
                     }
                     RelationKind::Table { index_to_info, .. } => {
                         let index_info = &index_to_info[index];

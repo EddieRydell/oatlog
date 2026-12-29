@@ -25,12 +25,19 @@ use std::{
 // only applicable as part of culling rules which will mismatch later, but query planning handles
 // this by placing the iteration over `new` first. Rules that run a few times in sequence, at
 // startup, seem useful though.)
+#[derive(Clone, Debug)]
+pub(crate) struct CustomRule {
+    pub(crate) fn_path: &'static str,
+    pub(crate) triggers: Vec<RelationId>,
+}
+
 #[derive(Debug)]
 pub(crate) struct RulesetPlan {
     pub(crate) name: &'static str,
     pub(crate) confluent: bool,
     pub(crate) rule_variables: TVec<VariableId, VariableData>,
     pub(crate) rule_tries: Vec<RuleTrie>,
+    pub(crate) custom_rules: Vec<CustomRule>,
 }
 
 #[derive(Debug)]
@@ -146,6 +153,7 @@ pub(crate) struct Theory {
     pub(crate) context_ty: Option<&'static str>,
     pub(crate) emit_budget: bool,
     pub(crate) rule_tries: Vec<RuleTrie>,
+    pub(crate) default_custom_rules: Vec<CustomRule>,
     pub(crate) named_rulesets: Vec<RulesetPlan>,
     pub(crate) check_plans: Vec<CheckPlan>,
     pub(crate) initial: Vec<Initial>,
@@ -331,6 +339,13 @@ impl RelationData {
             kind: RelationKind::ExternConst { expr },
         }
     }
+    pub(crate) fn new_subst_best(name: &'static str, sort: TypeId) -> Self {
+        Self {
+            name,
+            columns: [sort, sort, sort, sort].into_iter().collect(),
+            kind: RelationKind::SubstBest { sort },
+        }
+    }
     pub(crate) fn new_primitive(
         ident: &'static str,
         columns: TVec<ColumnId, TypeId>,
@@ -391,6 +406,9 @@ pub enum RelationKind {
     },
     ExternConst {
         expr: &'static str,
+    },
+    SubstBest {
+        sort: TypeId,
     },
     Primitive {
         codegen: proc_macro2::TokenStream,
@@ -612,6 +630,7 @@ impl Theory {
                     context_ty: _,
                     emit_budget: _,
                     rule_tries,
+                    default_custom_rules: _,
                     named_rulesets,
                     check_plans: _,
                     initial,
@@ -756,6 +775,13 @@ impl Theory {
                             f,
                             "{:?}",
                             DbgStr(["ExternConst".to_string(), (*expr).to_string()])
+                        )
+                    }
+                    RelationKind::SubstBest { sort } => {
+                        write!(
+                            f,
+                            "{:?}",
+                            DbgStr(["SubstBest".to_string(), sort.to_string()])
                         )
                     }
                     RelationKind::Primitive {

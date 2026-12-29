@@ -485,7 +485,9 @@ fn trigger_condition(
                 let idx = global_idx[*id];
                 checks.push(quote! { self.#g_field.last_modified(#idx) > since });
             }
-            RelationKind::ExternConst { .. } | RelationKind::Primitive { .. } => {}
+            RelationKind::ExternConst { .. }
+            | RelationKind::SubstBest { .. }
+            | RelationKind::Primitive { .. } => {}
         }
     }
     for ty_id in set.uf_types {
@@ -1835,18 +1837,88 @@ fn codegen_best_enode_propagate(
     }
 }
 
-fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) -> TokenStream {
-    use heck::ToSnakeCase as _;
+fn codegen_custom_rule_calls(
+    custom_rules: &[crate::lir::CustomRule],
+    theory: &Theory,
+    ctx_arg_pass: &TokenStream,
+) -> Vec<TokenStream> {
+    custom_rules
+        .iter()
+        .map(|cr| {
+            let fn_tok: TokenStream = cr
+                .fn_path
+                .parse()
+                .expect("valid custom-rule Rust function path");
+            if cr.triggers.is_empty() {
+                quote! {
+                    #fn_tok(self, since #ctx_arg_pass);
+                }
+            } else {
+                let trig_vars: Vec<syn::Ident> = cr
+                    .triggers
+                    .iter()
+                    .map(|&rid| ident::rel_var(theory.relations[rid].as_ref().unwrap()))
+                    .collect();
+                quote! {
+                    if false #(|| self.#trig_vars.last_modified() > since)* {
+                        #fn_tok(self, since #ctx_arg_pass);
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+fn combine_trigger_with_custom(
+    base_cond: Option<TokenStream>,
+    rule_tries_empty: bool,
+    custom_rules: &[crate::lir::CustomRule],
+    theory: &Theory,
+) -> Option<TokenStream> {
+    if custom_rules.is_empty() {
+        return base_cond;
+    }
+    if custom_rules.iter().any(|cr| cr.triggers.is_empty()) {
+        return None;
+    }
+    let mut trig_set: BTreeSet<crate::ids::RelationId> = BTreeSet::new();
+    for cr in custom_rules {
+        trig_set.extend(cr.triggers.iter().copied());
+    }
+    let trig_vars: Vec<syn::Ident> = trig_set
+        .iter()
+        .map(|&rid| ident::rel_var(theory.relations[rid].as_ref().unwrap()))
+        .collect();
+    let custom_cond = quote! { (false #(|| self.#trig_vars.last_modified() > since)*) };
+    if rule_tries_empty {
+        Some(custom_cond)
+    } else {
+        base_cond.map(|bc| quote! { (#bc) || #custom_cond })
+    }
+}
+
+fn codegen_subst_best_method(
+    theory: &Theory,
+    spec: &crate::lir::BestEnodeSpec,
+) -> (TokenStream, TokenStream, query::SubstBestCodegenInfo) {
+    use heck::{ToPascalCase as _, ToSnakeCase as _};
     let sort_ty_data = &theory.types[spec.sort];
     let sort_is_slotted = sort_ty_data.is_slotted();
     let sort_snake = sort_ty_data.name.to_snake_case();
+    let sort_pascal = sort_ty_data.name.to_pascal_case();
     let sort_ty = ident::type_ty(sort_ty_data);
     let sort_uf = ident::type_uf(sort_ty_data);
     let sort_enode_ty = ident::sort_enode_ty(sort_ty_data);
+    let theory_ty = ident::theory_ty(theory);
+    let theory_delta_ty = ident::theory_delta_ty(theory);
     let best_field = format_ident!("best_{sort_snake}");
     let subst_fn = format_ident!("subst_best_{sort_snake}");
+    let subst_fields_fn = format_ident!("subst_best_{sort_snake}_fields");
     let subst_rec_fn = format_ident!("subst_best_{sort_snake}_rec");
+    let subst_view_ty = format_ident!("BestSubstView{sort_pascal}");
 
+    let mut view_ctor_vars: Vec<syn::Ident> = Vec::new();
+    let mut view_ctor_fields: Vec<TokenStream> = Vec::new();
     let mut match_arms: Vec<TokenStream> = Vec::new();
     for rel in &theory.relations {
         let Some(rel) = rel.as_ref() else { continue };
@@ -1881,9 +1953,12 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
             continue;
         }
         let ctor_var = ident::rel_var(rel);
+        let ctor_rel_ty = ident::rel_ty(rel);
         let rel_enode_ty = ident::rel_enode_ty(rel);
         let entry_ident = ident::index(ident::Q::Entry, fd_info);
         let pat_vars: Vec<syn::Ident> = key_columns.iter().copied().map(ident::column).collect();
+        view_ctor_vars.push(ctor_var.clone());
+        view_ctor_fields.push(quote! { #ctor_var: &'a #ctor_rel_ty, });
 
         if sort_is_slotted {
             let mut transport_stmts: Vec<TokenStream> = Vec::new();
@@ -1896,7 +1971,7 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
                 if col_ty.name == "Slot" {
                     transport_stmts.push(quote! {
                         let #t_var = runtime::transport_slot(
-                            &mut self.uf.slots,
+                            &mut uf.slots,
                             __tmap,
                             &mut __extras,
                             #pat_v,
@@ -1905,7 +1980,7 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
                 } else if col_ty.is_slotted() {
                     transport_stmts.push(quote! {
                         let #t_var = runtime::transport_applied(
-                            &mut self.uf.slots,
+                            &mut uf.slots,
                             __tmap,
                             &mut __extras,
                             #pat_v,
@@ -1921,7 +1996,10 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
                     let n_var = format_ident!("__sb_n_{}", c.0);
                     let chg_var = format_ident!("__sb_c_{}", c.0);
                     recurse_stmts.push(quote! {
-                        let (#n_var, #chg_var) = self.#subst_rec_fn(
+                        let (#n_var, #chg_var) = Self::#subst_rec_fn(
+                            view,
+                            delta,
+                            uf,
                             #t_var,
                             subs,
                             all_closed,
@@ -1943,23 +2021,23 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
                         && __cur.map == runtime::SlotMapId::EMPTY
                     {
                         runtime::SlotMapId::EMPTY
-                    } else if self.uf.slots.is_identity(__best_val.map)
-                        && self.uf.slots.same_domain(__best_val.map, __cur.map)
+                    } else if uf.slots.is_identity(__best_val.map)
+                        && uf.slots.same_domain(__best_val.map, __cur.map)
                     {
                         __cur.map
                     } else {
-                        let __inv = self.uf.slots.invert(__best_val.map);
-                        self.uf.slots.compose(__inv, __cur.map)
+                        let __inv = uf.slots.invert(__best_val.map);
+                        uf.slots.compose(__inv, __cur.map)
                     };
                     let mut __extras = runtime::SlotExtras::new();
                     #(#transport_stmts)*
                     let mut __any_chg = false;
                     #(#recurse_stmts)*
                     if __any_chg {
-                        let (__out,) = self.#ctor_var.#entry_ident(
+                        let (__out,) = view.#ctor_var.#entry_ident(
                             (#(#rebuilt_args,)*),
-                            &mut self.delta,
-                            &mut self.uf,
+                            delta,
+                            uf,
                         );
                         (__out, true)
                     } else {
@@ -1976,7 +2054,10 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
                     let n_var = format_ident!("__sb_n_{}", c.0);
                     let chg_var = format_ident!("__sb_c_{}", c.0);
                     recurse_stmts.push(quote! {
-                        let (#n_var, #chg_var) = self.#subst_rec_fn(
+                        let (#n_var, #chg_var) = Self::#subst_rec_fn(
+                            view,
+                            delta,
+                            uf,
                             #pat_v,
                             subs,
                             memo,
@@ -1995,10 +2076,10 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
                     let mut __any_chg = false;
                     #(#recurse_stmts)*
                     if __any_chg {
-                        let (__out,) = self.#ctor_var.#entry_ident(
+                        let (__out,) = view.#ctor_var.#entry_ident(
                             (#(#rebuilt_args,)*),
-                            &mut self.delta,
-                            &mut self.uf,
+                            delta,
+                            uf,
                         );
                         (__out, true)
                     } else {
@@ -2009,7 +2090,15 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
         }
     }
 
-    if sort_is_slotted {
+    let view_struct_def = quote! {
+        #[allow(dead_code, unreachable_pub, unnameable_types)]
+        struct #subst_view_ty<'a> {
+            best: &'a [Option<(u64, TimeStamp, #sort_ty, #sort_enode_ty)>],
+            #(#view_ctor_fields)*
+        }
+    };
+
+    let methods = if sort_is_slotted {
         quote! {
             /// Substitute `subs` (`&[(from, to)]`) along the current `:best` DAG of `root`,
             /// alpha-renaming binders cleanly, preserving DAG sharing via memoization, and
@@ -2020,15 +2109,30 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
                 root: #sort_ty,
                 subs: &[(#sort_ty, #sort_ty)],
             ) -> #sort_ty {
-                let root = self.uf.#sort_uf.find_applied(&mut self.uf.slots, root);
+                let __sb_view = #subst_view_ty {
+                    best: &self.#best_field,
+                    #(#view_ctor_vars: &self.#view_ctor_vars,)*
+                };
+                Self::#subst_fields_fn(&__sb_view, &mut self.delta, &mut self.uf, root, subs)
+            }
+
+            #[allow(dead_code)]
+            fn #subst_fields_fn(
+                view: &#subst_view_ty<'_>,
+                delta: &mut #theory_delta_ty,
+                uf: &mut Unification,
+                root: #sort_ty,
+                subs: &[(#sort_ty, #sort_ty)],
+            ) -> #sort_ty {
+                let root = uf.#sort_uf.find_applied(&mut uf.slots, root);
                 if subs.is_empty() {
                     return root;
                 }
                 let mut canon_subs: Vec<(#sort_ty, #sort_ty)> = Vec::with_capacity(subs.len());
                 let mut all_closed = true;
                 for &(f, t) in subs {
-                    let cf = self.uf.#sort_uf.find_applied(&mut self.uf.slots, f);
-                    let ct = self.uf.#sort_uf.find_applied(&mut self.uf.slots, t);
+                    let cf = uf.#sort_uf.find_applied(&mut uf.slots, f);
+                    let ct = uf.#sort_uf.find_applied(&mut uf.slots, t);
                     if cf.map != runtime::SlotMapId::EMPTY {
                         all_closed = false;
                     }
@@ -2038,7 +2142,10 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
                     runtime::HashMap::default();
                 let mut unchanged: runtime::HashSet<u32> = runtime::HashSet::default();
                 let mut visiting: runtime::HashSet<u32> = runtime::HashSet::default();
-                self.#subst_rec_fn(
+                Self::#subst_rec_fn(
+                    view,
+                    delta,
+                    uf,
                     root,
                     &canon_subs,
                     all_closed,
@@ -2049,9 +2156,11 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
                 .0
             }
 
-            #[allow(dead_code, unused_variables, unreachable_patterns)]
+            #[allow(dead_code, unused_variables, unreachable_patterns, clippy::too_many_arguments)]
             fn #subst_rec_fn(
-                &mut self,
+                view: &#subst_view_ty<'_>,
+                delta: &mut #theory_delta_ty,
+                uf: &mut Unification,
                 cur: #sort_ty,
                 subs: &[(#sort_ty, #sort_ty)],
                 all_closed: bool,
@@ -2059,10 +2168,10 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
                 unchanged: &mut runtime::HashSet<u32>,
                 visiting: &mut runtime::HashSet<u32>,
             ) -> (#sort_ty, bool) {
-                let __cur = self.uf.#sort_uf.find_applied(&mut self.uf.slots, cur);
+                let __cur = uf.#sort_uf.find_applied(&mut uf.slots, cur);
                 for &(__from, __to) in subs {
                     if __cur.id == __from.id
-                        && self.uf.#sort_uf.are_equal_applied(&mut self.uf.slots, __cur, __from)
+                        && uf.#sort_uf.are_equal_applied(&mut uf.slots, __cur, __from)
                     {
                         return (__to, __to != __cur);
                     }
@@ -2074,7 +2183,7 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
                     return __hit;
                 }
                 let Some((_, _, __best_val, __best_node)) =
-                    self.#best_field.get(__cur.id.0 as usize).copied().flatten()
+                    view.best.get(__cur.id.0 as usize).copied().flatten()
                 else {
                     return (__cur, false);
                 };
@@ -2104,29 +2213,46 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
                 root: #sort_ty,
                 subs: &[(#sort_ty, #sort_ty)],
             ) -> #sort_ty {
-                let root = self.uf.#sort_uf.find(root);
+                let __sb_view = #subst_view_ty {
+                    best: &self.#best_field,
+                    #(#view_ctor_vars: &self.#view_ctor_vars,)*
+                };
+                Self::#subst_fields_fn(&__sb_view, &mut self.delta, &mut self.uf, root, subs)
+            }
+
+            #[allow(dead_code)]
+            fn #subst_fields_fn(
+                view: &#subst_view_ty<'_>,
+                delta: &mut #theory_delta_ty,
+                uf: &mut Unification,
+                root: #sort_ty,
+                subs: &[(#sort_ty, #sort_ty)],
+            ) -> #sort_ty {
+                let root = uf.#sort_uf.find(root);
                 if subs.is_empty() {
                     return root;
                 }
                 let canon_subs: Vec<(#sort_ty, #sort_ty)> = subs
                     .iter()
-                    .map(|&(f, t)| (self.uf.#sort_uf.find(f), self.uf.#sort_uf.find(t)))
+                    .map(|&(f, t)| (uf.#sort_uf.find(f), uf.#sort_uf.find(t)))
                     .collect();
                 let mut memo: runtime::HashMap<#sort_ty, (#sort_ty, bool)> =
                     runtime::HashMap::default();
                 let mut visiting: runtime::HashSet<u32> = runtime::HashSet::default();
-                self.#subst_rec_fn(root, &canon_subs, &mut memo, &mut visiting).0
+                Self::#subst_rec_fn(view, delta, uf, root, &canon_subs, &mut memo, &mut visiting).0
             }
 
-            #[allow(dead_code, unused_variables, unreachable_patterns)]
+            #[allow(dead_code, unused_variables, unreachable_patterns, clippy::too_many_arguments)]
             fn #subst_rec_fn(
-                &mut self,
+                view: &#subst_view_ty<'_>,
+                delta: &mut #theory_delta_ty,
+                uf: &mut Unification,
                 cur: #sort_ty,
                 subs: &[(#sort_ty, #sort_ty)],
                 memo: &mut runtime::HashMap<#sort_ty, (#sort_ty, bool)>,
                 visiting: &mut runtime::HashSet<u32>,
             ) -> (#sort_ty, bool) {
-                let __cur = self.uf.#sort_uf.find(cur);
+                let __cur = uf.#sort_uf.find(cur);
                 for &(__from, __to) in subs {
                     if __cur == __from {
                         return (__to, __to != __cur);
@@ -2136,7 +2262,7 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
                     return __hit;
                 }
                 let Some((_, _, _, __best_node)) =
-                    self.#best_field.get(__cur.0 as usize).copied().flatten()
+                    view.best.get(__cur.0 as usize).copied().flatten()
                 else {
                     return (__cur, false);
                 };
@@ -2152,7 +2278,16 @@ fn codegen_subst_best_method(theory: &Theory, spec: &crate::lir::BestEnodeSpec) 
                 __res
             }
         }
-    }
+    };
+
+    let info = query::SubstBestCodegenInfo {
+        theory_ty,
+        view_ty: subst_view_ty,
+        fields_fn: subst_fields_fn,
+        best_field,
+        ctor_vars: view_ctor_vars,
+    };
+    (view_struct_def, methods, info)
 }
 
 fn codegen_aggregate_propagate(
@@ -2511,6 +2646,15 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         .collect_vec();
 
     let best_direct = build_best_direct_map(theory);
+    let mut subst_best_views: Vec<TokenStream> = Vec::new();
+    let mut subst_best_methods_by_sort: BTreeMap<TypeId, TokenStream> = BTreeMap::new();
+    let mut subst_best_info: BTreeMap<TypeId, query::SubstBestCodegenInfo> = BTreeMap::new();
+    for spec in &theory.best_enodes {
+        let (view_def, methods_tok, info) = codegen_subst_best_method(theory, spec);
+        subst_best_views.push(view_def);
+        subst_best_methods_by_sort.insert(spec.sort, methods_tok);
+        subst_best_info.insert(spec.sort, info);
+    }
 
     let theory_ty = ident::theory_ty(theory);
     let default_split_tries = split_large_tries(&theory.rule_tries, MAX_BRANCH_TRIE_SIZE);
@@ -2527,12 +2671,19 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     let mut next_shard: usize = 0;
     let mut inline_theory_methods: Vec<TokenStream> = Vec::new();
 
-    let default_ruleset_early_skip_cond = trigger_condition(
-        &theory.rule_tries,
-        &theory.rule_variables,
+    let default_custom_calls =
+        codegen_custom_rule_calls(&theory.default_custom_rules, theory, &ctx_arg_pass);
+    let default_ruleset_early_skip_cond = combine_trigger_with_custom(
+        trigger_condition(
+            &theory.rule_tries,
+            &theory.rule_variables,
+            theory,
+            &global_variables_map,
+            &best_direct,
+        ),
+        theory.rule_tries.is_empty(),
+        &theory.default_custom_rules,
         theory,
-        &global_variables_map,
-        &best_direct,
     );
     let default_ruleset_early_skip = default_ruleset_early_skip_cond.as_ref().map_or_else(
         || quote! {},
@@ -2571,6 +2722,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 global_variable_types: &theory.global_variable_types,
                 global_idx: &global_variables_map,
                 best_direct: &best_direct,
+                subst_best: &subst_best_info,
                 budgeted: false,
                 check_cap: true,
             }
@@ -2647,6 +2799,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     global_variable_types: &theory.global_variable_types,
                     global_idx: &global_variables_map,
                     best_direct: &best_direct,
+                    subst_best: &subst_best_info,
                     budgeted: true,
                     check_cap: false,
                 }
@@ -2724,12 +2877,19 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             let sync_fn = ident::ruleset_sync(plan.name);
             let apply_fn = ident::ruleset_apply(plan.name);
             let ruleset_name = plan.name;
-            let ruleset_early_skip_cond = trigger_condition(
-                &plan.rule_tries,
-                &plan.rule_variables,
+            let custom_calls =
+                codegen_custom_rule_calls(&plan.custom_rules, theory, &ctx_arg_pass);
+            let ruleset_early_skip_cond = combine_trigger_with_custom(
+                trigger_condition(
+                    &plan.rule_tries,
+                    &plan.rule_variables,
+                    theory,
+                    &global_variables_map,
+                    &best_direct,
+                ),
+                plan.rule_tries.is_empty(),
+                &plan.custom_rules,
                 theory,
-                &global_variables_map,
-                &best_direct,
             );
             let ruleset_early_skip = ruleset_early_skip_cond.as_ref().map_or_else(
                 || quote! {},
@@ -2767,6 +2927,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         global_variable_types: &theory.global_variable_types,
                         global_idx: &global_variables_map,
                         best_direct: &best_direct,
+                        subst_best: &subst_best_info,
                         budgeted: false,
                         check_cap: true,
                     }
@@ -2845,6 +3006,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                             global_variable_types: &theory.global_variable_types,
                             global_idx: &global_variables_map,
                             best_direct: &best_direct,
+                            subst_best: &subst_best_info,
                             budgeted: true,
                             check_cap: false,
                         }
@@ -2972,6 +3134,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         #ctx_param_decl
                     ) {
                         #(#b_calls)*
+                        #(#custom_calls)*
                     }
                 }
             } else {
@@ -3028,6 +3191,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 #[inline(never)]
                 pub fn #apply_fn(&mut self, since: TimeStamp #ctx_param_decl) {
                     #(#branch_calls)*
+                    #(#custom_calls)*
                 }
                 #budgeted_methods_block
             };
@@ -3062,6 +3226,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         global_variable_types: &theory.global_variable_types,
                         global_idx: &global_variables_map,
                         best_direct: &best_direct,
+                        subst_best: &subst_best_info,
                         budgeted: false,
                         check_cap: false,
                     }
@@ -3350,7 +3515,9 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         let set_track_fn = format_ident!("set_track_best_{sort_snake}");
         let pause_fn = format_ident!("pause_best_{sort_snake}");
         let resume_fn = format_ident!("resume_best_{sort_snake}");
-        let subst_method = codegen_subst_best_method(theory, spec);
+        let subst_method = subst_best_methods_by_sort
+            .remove(&spec.sort)
+            .expect("subst_best method pre-generated");
         let serde_skip_local = serde_skip();
         let find_root = if sort_ty_data.is_slotted() {
             quote! { self.uf.#sort_uf.find_root_imm(raw) }
@@ -3939,16 +4106,23 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         let confluent_steps: Vec<TokenStream> = theory
             .named_rulesets
             .iter()
-            .filter(|plan| plan.confluent && !plan.rule_tries.is_empty())
+            .filter(|plan| {
+                plan.confluent && (!plan.rule_tries.is_empty() || !plan.custom_rules.is_empty())
+            })
             .map(|plan| {
                 let last_run_field = ident::ruleset_last_run(plan.name);
                 let apply_fn = ident::ruleset_apply(plan.name);
-                let cond = trigger_condition(
-                    &plan.rule_tries,
-                    &plan.rule_variables,
+                let cond = combine_trigger_with_custom(
+                    trigger_condition(
+                        &plan.rule_tries,
+                        &plan.rule_variables,
+                        theory,
+                        &global_variables_map,
+                        &best_direct,
+                    ),
+                    plan.rule_tries.is_empty(),
+                    &plan.custom_rules,
                     theory,
-                    &global_variables_map,
-                    &best_direct,
                 )
                 .unwrap_or_else(|| quote! { true });
                 quote! {
@@ -4121,6 +4295,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 }
                 RelationKind::Global { .. }
                 | RelationKind::ExternConst { .. }
+                | RelationKind::SubstBest { .. }
                 | RelationKind::Primitive { .. } => None,
             }
         })
@@ -4511,6 +4686,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 #ctx_param_decl
             ) {
                 #(#rule_budgeted_calls)*
+                #(#default_custom_calls)*
             }
         }
     } else {
@@ -4557,6 +4733,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         #delta
 
         #extract_impl
+
+        #(#subst_best_views)*
 
         #containers_struct_def
 
@@ -4818,6 +4996,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #[inline(never)]
             pub fn apply_rules(&mut self, since: TimeStamp #ctx_param_decl) {
                 #(#rule_helper_calls)*
+                #(#default_custom_calls)*
             }
             #(#inline_theory_methods)*
             #default_budget_methods
@@ -5441,7 +5620,7 @@ fn codegen_globals_and_initial(
                     .as_ref()
                     .expect("only LIR relations (the `Some` case) can be used in `Compute`");
                 match &relation_.kind {
-                    RelationKind::Global { .. } => panic!(),
+                    RelationKind::Global { .. } | RelationKind::SubstBest { .. } => panic!(),
                     RelationKind::ExternConst { .. } => {
                         let const_ident = ident::extern_const(relation_);
                         quote! { #const_ident }
@@ -5748,7 +5927,7 @@ fn codegen_globals_and_initial(
 
 fn codegen_relation(rel: &RelationData, theory: &Theory) -> TokenStream {
     match &rel.kind {
-        RelationKind::Global { .. } => quote! {},
+        RelationKind::Global { .. } | RelationKind::SubstBest { .. } => quote! {},
         RelationKind::ExternConst { expr } => {
             let const_ident = ident::extern_const(rel);
             let ty_tok = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);

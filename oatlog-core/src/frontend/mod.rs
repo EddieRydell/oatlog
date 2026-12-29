@@ -373,6 +373,8 @@ pub(crate) struct Parser {
     aggregates: Vec<lir::AggregateSpec>,
     /// Declared incremental best-enode representative trackers (`(best-enode ...)`).
     best_enodes: Vec<lir::BestEnodeSpec>,
+    /// Registered custom Rust rules (`(custom-rule ...)`).
+    custom_rules: Vec<hir::CustomRule>,
 
     /// Every type has a forall relation containing all its instances.
     type_to_forall: BTreeMap<TypeId, RelationId>,
@@ -429,6 +431,7 @@ impl Parser {
             confluents: Vec::new(),
             aggregates: Vec::new(),
             best_enodes: Vec::new(),
+            custom_rules: Vec::new(),
             interner: crate::runtime::StringIntern::new(),
             lang_relations: BTreeMap::new(),
         };
@@ -493,6 +496,7 @@ impl Parser {
             confluents: self.confluents.clone(),
             aggregates: self.aggregates.clone(),
             best_enodes: self.best_enodes.clone(),
+            custom_rules: self.custom_rules.clone(),
             global_types: self.global_variables.iter().map(|i| i.ty).collect(),
             global_to_relation: self
                 .global_variables
@@ -741,6 +745,13 @@ impl Parser {
                 cost_fn,
             } => {
                 self.add_best_enode(sort, analysis, cost_fn)?;
+            }
+            egglog_ast::Statement::CustomRule {
+                fn_path,
+                ruleset,
+                triggers,
+            } => {
+                self.add_custom_rule(fn_path, ruleset, triggers)?;
             }
             egglog_ast::Statement::AddRuleSet { name, confluent } => {
                 self.rulesets.insert_unique(name, confluent, "ruleset")?;
@@ -2764,6 +2775,62 @@ impl Parser {
             cost_fn: cost_fn.map(|s| *s),
             best_rels: Vec::new(),
         });
+        {
+            use heck::ToKebabCase as _;
+            let subst_name: &'static str =
+                format!("subst-best-{}", self.types[sort].name.to_kebab_case()).leak();
+            let subst_rel_id = self
+                .hir_relations
+                .push(hir::Relation::subst_best(subst_name, sort));
+            let subst_str = Spanned::new(subst_name, sort_name.span);
+            self.lang_relations.insert(
+                subst_rel_id,
+                LangFunction {
+                    name: subst_str,
+                    inputs: [sort, sort, sort].into_iter().collect(),
+                    insert_only: false,
+                    output: sort,
+                },
+            );
+            self.function_possible_ids
+                .entry(subst_str)
+                .or_default()
+                .push(subst_rel_id);
+        }
+        Ok(())
+    }
+
+    fn add_custom_rule(
+        &mut self,
+        fn_path: Str,
+        ruleset: Option<Str>,
+        triggers: Vec<Str>,
+    ) -> MResult<()> {
+        if let Some(rs) = ruleset {
+            self.rulesets.lookup(rs, "ruleset")?;
+        }
+        let mut trig_ids = Vec::with_capacity(triggers.len());
+        for tname in triggers {
+            let cands = self
+                .function_possible_ids
+                .lookup(tname, "trigger relation")?;
+            let found = cands
+                .iter()
+                .copied()
+                .find(|&id| matches!(self.hir_relations[id].kind, hir::RelationTy::Table));
+            let Some(rel_id) = found else {
+                return err_!(
+                    tname.span,
+                    "custom-rule trigger `{tname}` must be a declared table relation"
+                );
+            };
+            trig_ids.push(rel_id);
+        }
+        self.custom_rules.push(hir::CustomRule {
+            fn_path: *fn_path,
+            ruleset: ruleset.map(|s| *s),
+            triggers: trig_ids,
+        });
         Ok(())
     }
 
@@ -3177,13 +3244,12 @@ impl Parser {
                     let mut table_ids = cands.iter().copied().filter(|&id| {
                         matches!(self.hir_relations[id].kind, hir::RelationTy::Table)
                     });
-                    let Some(rel_id) = table_ids.next() else {
+                    let Some(_rel_id) = table_ids.next() else {
                         return err_!(name.span, "{name} is not a table relation");
                     };
                     if table_ids.next().is_some() {
                         return err_!(name.span, "ambiguous relation {name} in clear");
                     }
-                    let _ = rel_id;
                     rels.push(*name);
                 }
                 lir::Schedule::Clear(rels)

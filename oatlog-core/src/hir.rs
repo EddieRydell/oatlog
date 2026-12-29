@@ -21,6 +21,13 @@ use std::{
     mem,
 };
 
+#[derive(Clone, Debug)]
+pub(crate) struct CustomRule {
+    pub(crate) fn_path: &'static str,
+    pub(crate) ruleset: Option<&'static str>,
+    pub(crate) triggers: Vec<RelationId>,
+}
+
 /// Represents a theory (set of rules) with associated information
 #[derive(Clone)]
 pub(crate) struct Theory {
@@ -32,6 +39,7 @@ pub(crate) struct Theory {
     pub(crate) confluents: Vec<lir::ConfluentSpec>,
     pub(crate) aggregates: Vec<lir::AggregateSpec>,
     pub(crate) best_enodes: Vec<lir::BestEnodeSpec>,
+    pub(crate) custom_rules: Vec<CustomRule>,
 
     pub(crate) symbolic_rules: Vec<SymbolicRule>,
     pub(crate) rulesets: Vec<&'static str>,
@@ -414,6 +422,19 @@ impl Relation {
             bound_slots: BTreeSet::new(),
         }
     }
+    pub(crate) fn subst_best(name: &'static str, sort: TypeId) -> Self {
+        let columns = tvec![sort, sort, sort, sort];
+        Self {
+            name,
+            kind: RelationTy::SubstBest { sort },
+            implicit_rules: tvec![ImplicitRule::new_panic(ColumnId(3), 4)],
+            invariant_permutations: InvariantPermutationSubgroup::new_identity(),
+            columns,
+            extract_cost: None,
+            commutative: false,
+            bound_slots: BTreeSet::new(),
+        }
+    }
     /// Whether it is sound to turn entry on this into an insert.
     pub(crate) fn can_become_insert(&self, _im: ImplicitRuleId) -> bool {
         match &self.kind {
@@ -424,6 +445,7 @@ impl Relation {
             RelationTy::Alias { .. } | RelationTy::Forall { .. } => unreachable!(),
             RelationTy::Global { .. }
             | RelationTy::ExternConst { .. }
+            | RelationTy::SubstBest { .. }
             | RelationTy::Primitive { .. } => {
                 // for collections, inserts would be through entry.
                 false
@@ -439,13 +461,16 @@ impl Relation {
             RelationTy::Alias { .. } | RelationTy::Forall { .. } => unreachable!(),
             RelationTy::Global { .. }
             | RelationTy::ExternConst { .. }
+            | RelationTy::SubstBest { .. }
             | RelationTy::Primitive { .. } => false,
         }
     }
     pub(crate) fn has_new(&self) -> bool {
         match self.kind {
             RelationTy::Alias { .. } => unreachable!("new of alias?"),
-            RelationTy::Primitive { .. } | RelationTy::ExternConst { .. } => false,
+            RelationTy::Primitive { .. }
+            | RelationTy::ExternConst { .. }
+            | RelationTy::SubstBest { .. } => false,
             RelationTy::Table | RelationTy::Global { .. } | RelationTy::Forall { .. } => true,
         }
     }
@@ -470,6 +495,8 @@ pub(crate) enum RelationTy {
     Global { id: GlobalId },
     /// Compile-time inline Rust constant (`extern-const`).
     ExternConst { expr: &'static str },
+    /// Built-in action-only `:best` DAG substitution `(root, from, to) -> out` for a `best-enode` sort.
+    SubstBest { sort: TypeId },
     Primitive {
         /// Rust function as tokens.
         syn: proc_macro2::TokenStream,
@@ -1064,7 +1091,9 @@ impl SymbolicRule {
                 }
                 if matches!(
                     relations[atom.relation].kind,
-                    RelationTy::Primitive { .. } | RelationTy::ExternConst { .. }
+                    RelationTy::Primitive { .. }
+                        | RelationTy::ExternConst { .. }
+                        | RelationTy::SubstBest { .. }
                 ) {
                     atom.entry = Some(ImplicitRuleId(0));
                 }
@@ -1115,6 +1144,9 @@ impl SymbolicRule {
             match &rel.kind {
                 RelationTy::Global { .. } | RelationTy::ExternConst { .. } => {
                     fixed_action_vars.insert(atom.columns[ColumnId(0)]);
+                }
+                RelationTy::SubstBest { .. } => {
+                    fixed_action_vars.insert(atom.columns[ColumnId(3)]);
                 }
                 RelationTy::Primitive { return_kind, .. }
                     if !matches!(return_kind, PrimReturnKind::BoolPred)
@@ -1244,6 +1276,7 @@ impl SymbolicRule {
                         RelationTy::Global { .. } | RelationTy::ExternConst { .. } => {
                             Some(ColumnId(0))
                         }
+                        RelationTy::SubstBest { .. } => Some(ColumnId(3)),
                         RelationTy::Primitive { return_kind, .. }
                             if !matches!(return_kind, PrimReturnKind::BoolPred)
                                 && relations[relation].columns.len() > 0 =>
@@ -1741,6 +1774,11 @@ impl Theory {
                 relations_to_keep[best_rel] = true;
             }
         }
+        for cr in &self.custom_rules {
+            for &rid in &cr.triggers {
+                relations_to_keep[rid] = true;
+            }
+        }
         let mut fixpoint = false;
         while !fixpoint {
             fixpoint = true;
@@ -1911,11 +1949,26 @@ impl Theory {
                     .collect(),
             })
             .collect();
+        self.custom_rules = mem::take(&mut self.custom_rules)
+            .into_iter()
+            .map(|cr| CustomRule {
+                fn_path: cr.fn_path,
+                ruleset: cr.ruleset,
+                triggers: cr
+                    .triggers
+                    .into_iter()
+                    .map(|r| remap_relations[r].unwrap())
+                    .collect(),
+            })
+            .collect();
         self.relations = TVec::from_iter_ordered(self.relations.into_iter_enumerate().filter_map(
             |(relation_id, mut relation)| {
                 remap_relations[relation_id].map(|new_relation_id| {
                     for col_ty in &mut relation.columns {
                         *col_ty = remap_types[*col_ty].unwrap();
+                    }
+                    if let RelationTy::SubstBest { sort } = &mut relation.kind {
+                        *sort = remap_types[*sort].unwrap();
                     }
                     for im in &mut relation.implicit_rules {
                         for action in im.out.values_mut() {
@@ -1987,6 +2040,7 @@ mod debug_print {
                     confluents: _,
                     aggregates: _,
                     best_enodes: _,
+                    custom_rules: _,
                     symbolic_rules,
                     rulesets,
                     confluent_rulesets: _,
@@ -2121,6 +2175,7 @@ mod debug_print {
                 RelationTy::Alias {} => "Alias".to_string(),
                 RelationTy::Global { id } => format!("Global({id})"),
                 RelationTy::ExternConst { expr } => format!("ExternConst({expr})"),
+                RelationTy::SubstBest { sort } => format!("SubstBest({sort})"),
                 RelationTy::Primitive {
                     syn: _,
                     ident,
