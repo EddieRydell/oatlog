@@ -2269,5 +2269,413 @@ mod test {
                 assert_eq!(restored.hot_body_.len(), 1);
             }
         }
+
+        mod phase11_pareto_and_extended_aggregates {
+            use oatlog::runtime::{ParetoCost2D, Relation};
+
+            oatlog::compile_egraph_strict!(
+                (
+                    (datatype Expr :slotted
+                        (Leaf i64)
+                        (FastBig Expr)
+                        (SlowSmall Expr)
+                        (Pair Expr Expr)
+                    )
+                    (relation CandScore (Expr i64 i64 i64 i64))
+                    // Multi-column output ((slot i64) (val i64)) + composite score :by (exposure width)
+                    (aggregate HotSpec ((b Expr)) ((slot i64) (val i64))
+                        :from (CandScore b slot val exposure width)
+                        :top-k 1 :by (exposure width) :min-score 10)
+                    // :bottom-k picks smallest cost first
+                    (aggregate CheapSpec ((b Expr)) ((slot i64) (val i64))
+                        :from (CandScore b slot val exposure width)
+                        :bottom-k 1 :by (exposure width))
+                )
+            );
+
+            #[test]
+            fn test_pareto_extraction_and_extended_aggregates() {
+                let mut t = Theory::new();
+                let x = t.make_leaf(1);
+                let fast = t.make_fast_big(x);
+                let slow = t.make_slow_small(x);
+                t.union(fast, slow);
+                let pair = t.make_pair(fast, slow);
+
+                // Tie on exposure=20, broken by width (5 > 2); also a sub-threshold score=5.
+                t.insert_cand_score((pair, 0, 100, 20, 2));
+                t.insert_cand_score((pair, 1, 200, 20, 5));
+                t.insert_cand_score((pair, 2, 300, 5, 9));
+                t.canonicalize();
+
+                let pair_r = t.find(pair);
+                // Top-1 with min-score 10 -> (slot=1, val=200)
+                let hot: Vec<_> = t.hot_spec_.iter_all().collect();
+                assert_eq!(hot.len(), 1);
+                assert_eq!((hot[0].0.id, hot[0].1, hot[0].2), (pair_r.id, 1, 200));
+
+                // Bottom-1 (no min-score) -> (slot=2, val=300) with exposure=5
+                let cheap: Vec<_> = t.cheap_spec_.iter_all().collect();
+                assert_eq!(cheap.len(), 1);
+                assert_eq!((cheap[0].0.id, cheap[0].1, cheap[0].2), (pair_r.id, 2, 300));
+
+                // Dynamically raise limit to 2 and lower min-score to 0 -> both (1,200) and (0,100)
+                t.set_limit_hot_spec(2);
+                t.set_min_score_hot_spec(Some(0));
+                assert!(t.canonicalize());
+                let hot2: Vec<_> = t.hot_spec_.iter_all().collect();
+                assert_eq!(hot2.len(), 2);
+                assert!(
+                    hot2.iter()
+                        .any(|&(b, s, v)| b.id == pair_r.id && s == 1 && v == 200)
+                );
+                assert!(
+                    hot2.iter()
+                        .any(|&(b, s, v)| b.id == pair_r.id && s == 0 && v == 100)
+                );
+
+                // 2D Pareto extraction: FastBig=(2, 100), SlowSmall=(10, 10), Leaf=(1, 1), Pair=(1, 1)
+                let frontiers = t.extract_pareto_expr::<4>(|_val, node| match node {
+                    ExprEnode::Leaf(_) => ParetoCost2D::new(1, 1),
+                    ExprEnode::FastBig(_) => ParetoCost2D::new(2, 100),
+                    ExprEnode::SlowSmall(_) => ParetoCost2D::new(10, 10),
+                    ExprEnode::Pair(_, _) => ParetoCost2D::new(1, 1),
+                });
+                let fast_r = t.find(fast);
+                let f_elem = &frontiers[fast_r.id.0 as usize];
+                let elem_costs: Vec<_> = f_elem
+                    .entries()
+                    .iter()
+                    .map(|&(c, _)| (c.primary, c.secondary))
+                    .collect();
+                assert_eq!(elem_costs, vec![(3, 101), (11, 11)]);
+
+                // Pair(fast, slow) has 3 non-dominated combinations:
+                // (3+3+1, 101+101+1)=(7, 203), (3+11+1, 101+11+1)=(15, 113), (11+11+1, 11+11+1)=(23, 23)
+                let f_pair = &frontiers[pair_r.id.0 as usize];
+                let pair_costs: Vec<_> = f_pair
+                    .entries()
+                    .iter()
+                    .map(|&(c, _)| (c.primary, c.secondary))
+                    .collect();
+                assert_eq!(pair_costs, vec![(7, 203), (15, 113), (23, 23)]);
+            }
+        }
+
+        mod phase12_best_enode_and_best_premise {
+            use oatlog::runtime::{Applied, Relation};
+
+            mod symbolic_best {
+                use super::*;
+
+                oatlog::compile_egraph_strict!(
+                    (
+                        (datatype Expr
+                            (Num i64 :cost 1)
+                            (Add Expr Expr :cost 3)
+                            (Mul Expr Expr :cost 5)
+                            (Slow Expr :cost 50)
+                        )
+                        (best-enode Expr)
+                        (relation FiredMul (Expr))
+                        (relation KillMul (Expr Expr))
+                        (ruleset gated)
+                        (rule ((= e (Mul :best a b)))
+                              ((FiredMul e))
+                              :ruleset gated)
+                        (rule ((KillMul a b))
+                              ((subsume (Mul a b)))
+                              :ruleset gated)
+                    )
+                );
+
+                #[test]
+                fn test_symbolic_best_enode_gating_flip_and_subsume() {
+                    let mut t = Theory::new();
+                    let n2 = t.make_num(2);
+                    let n3 = t.make_num(3);
+                    let m = t.make_mul(n2, n3); // cost = 5 + 1 + 1 = 7
+                    let s = t.make_slow(n2); // cost = 50 + 1 = 51
+                    t.union(m, s);
+                    t.canonicalize();
+
+                    let r = t.find(m);
+                    assert_eq!(t.best_expr(r).map(|(c, _, _)| c), Some(7));
+
+                    // Mul IS best -> gated rule fires!
+                    t.step_gated();
+                    assert!(t.fired_mul_.contains((r,)));
+
+                    // Now union a cheaper Num(6) (cost 1) with r -> Mul is no longer best!
+                    let n6 = t.make_num(6);
+                    t.union(r, n6);
+                    t.canonicalize();
+                    let r2 = t.find(r);
+                    assert_eq!(t.best_expr(r2).map(|(c, _, _)| c), Some(1));
+
+                    // Another e-class where Slow is initially best, then a cheaper Mul joins later:
+                    let a = t.make_num(4);
+                    let b = t.make_num(5);
+                    let slow2 = t.make_slow(a); // cost 51
+                    t.canonicalize();
+                    let r_slow = t.find(slow2);
+                    t.step_gated();
+                    assert!(!t.fired_mul_.contains((r_slow,)));
+
+                    let mul2 = t.make_mul(a, b); // cost 7 < 51 -> becomes best!
+                    t.union(slow2, mul2);
+                    t.canonicalize();
+                    let r_both = t.find(slow2);
+                    assert_eq!(t.best_expr(r_both).map(|(c, _, _)| c), Some(7));
+                    t.step_gated();
+                    assert!(t.fired_mul_.contains((r_both,)));
+
+                    // Subsuming the best enode (Mul) falls back to Slow (cost 51)!
+                    let a_r = t.find(a);
+                    let b_r = t.find(b);
+                    t.subsume_mul((a_r, b_r));
+                    t.canonicalize();
+                    let r_after = t.find(r_both);
+                    assert_eq!(t.best_expr(r_after).map(|(c, _, _)| c), Some(51));
+                }
+            }
+
+            mod slotted_custom_cost {
+                use super::*;
+
+                fn se_best_cost(_val: Applied<Se>, node: SeEnode, meta: Option<i64>) -> u64 {
+                    match node {
+                        SeEnode::Var(_) => 1,
+                        SeEnode::Bonus(_) => 100,
+                        SeEnode::Slow(_) => 20,
+                        // Fast is expensive (40) unless analysis tag <= 1 (then 2)!
+                        SeEnode::Fast(_) => {
+                            if meta.is_some_and(|t| t <= 1) {
+                                2
+                            } else {
+                                40
+                            }
+                        }
+                    }
+                }
+
+                oatlog::compile_egraph_strict!(
+                    (
+                        (datatype SE :slotted
+                            (Var Slot)
+                            (Bonus i64)
+                            (Fast SE)
+                            (Slow SE)
+                        )
+                    )
+                    {
+                        #[prim_func(name = "merge-tag")]
+                        fn merge_tag(a: i64, b: i64) -> i64 {
+                            a.min(b)
+                        }
+                        #[prim_func(name = "tag-var")]
+                        fn tag_var(_s: oatlog::runtime::Slot) -> i64 {
+                            10
+                        }
+                        #[prim_func(name = "tag-fast")]
+                        fn tag_fast(a: i64) -> i64 {
+                            a
+                        }
+                        #[prim_func(name = "tag-slow")]
+                        fn tag_slow(a: i64) -> i64 {
+                            a
+                        }
+                        #[prim_func(name = "tag-bonus")]
+                        fn tag_bonus(_x: i64) -> i64 {
+                            1
+                        }
+                    }
+                    (
+                        (analysis se-tag (SE) i64
+                            :merge (merge-tag old new)
+                            :on-insert (
+                                (Var tag-var)
+                                (Bonus tag-bonus)
+                                (Fast tag-fast)
+                                (Slow tag-slow)
+                            )
+                        )
+                        (best-enode SE :analysis se-tag :cost "se_best_cost")
+                        (relation SawBestFast (SE))
+                        (ruleset watch)
+                        (rule ((= e (Fast :best x)))
+                              ((SawBestFast e))
+                              :ruleset watch)
+                    )
+                );
+
+                #[test]
+                fn test_slotted_best_enode_analysis_flip_and_serde() {
+                    let mut t = Theory::new();
+                    let s0 = t.fresh_slot();
+                    let v = t.make_var(s0);
+                    let f = t.make_fast(v);
+                    let sl = t.make_slow(v);
+                    t.union(f, sl);
+                    t.canonicalize();
+
+                    // Initially tag=10 -> Slow(v) costs 21, Fast(v) costs 41 -> Slow wins!
+                    let r = t.find(f);
+                    assert_eq!(t.best_se(r.id).map(|(c, _, _)| c), Some(21));
+                    t.step_watch();
+                    assert!(t.saw_best_fast_.iter_all().next().is_none());
+
+                    // Union v with Bonus(0) -> v shrinks to 0 live slots (so Var(s0) has a
+                    // dangling slot and is skipped in favor of Bonus(0) costing 100) and tag
+                    // tightens to 1! Now Fast(b) costs 2 + 100 = 102 < Slow(b) = 20 + 100 = 120!
+                    let b = t.make_bonus(0);
+                    t.union(v, b);
+                    t.canonicalize();
+
+                    let r2 = t.find(f);
+                    assert_eq!(t.best_se(r2.id).map(|(c, _, _)| c), Some(102));
+                    t.step_watch();
+                    assert!(t.saw_best_fast_.iter_all().any(|(x,)| x.id == r2.id));
+
+                    #[cfg(feature = "serde")]
+                    {
+                        let json = serde_json::to_string(&t).expect("serialize best-enode Theory");
+                        let restored: Theory =
+                            serde_json::from_str(&json).expect("deserialize best-enode Theory");
+                        assert_eq!(restored.best_se(r2.id).map(|(c, _, _)| c), Some(102));
+                    }
+                }
+            }
+        }
+
+        mod phase13_checkpoint_rollback_and_caps {
+            use oatlog::runtime::{EclassProvider, Relation};
+
+            oatlog::compile_egraph_strict!(
+                (
+                    (no-budget)
+                    (datatype Term :slotted
+                        (Var Slot :cost 1)
+                        (Num i64 :cost 1)
+                        (Add Term Term :cost 3)
+                        (Mul Term Term :cost 5)
+                    )
+                )
+                {
+                    #[prim_func(name = "meta-merge")]
+                    fn meta_merge(a: i64, b: i64) -> i64 {
+                        a.min(b)
+                    }
+                    #[prim_func(name = "meta-var")]
+                    fn meta_var(_s: oatlog::runtime::Slot) -> i64 {
+                        100
+                    }
+                    #[prim_func(name = "meta-num")]
+                    fn meta_num(v: i64) -> i64 {
+                        v
+                    }
+                    #[prim_func(name = "meta-bin")]
+                    fn meta_bin(a: i64, b: i64) -> i64 {
+                        a.saturating_add(b)
+                    }
+                }
+                (
+                    (analysis term-val (Term) i64
+                        :merge (meta-merge old new)
+                        :on-insert (
+                            (Var meta-var)
+                            (Num meta-num)
+                            (Add meta-bin)
+                            (Mul meta-bin)
+                        ))
+                    (best-enode Term)
+                    (relation Seen (Term))
+                    (relation Score (Term i64))
+                    (aggregate TopTerm () ((t Term))
+                        :from (Score t w)
+                        :top-k 1 :by w)
+                    (ruleset explore)
+                    (ruleset watch)
+                    (rewrite (Add a b) (Add b a) :ruleset explore)
+                    (rewrite (Add (Add a b) c) (Add a (Add b c)) :ruleset explore)
+                    (rule ((= e (Add :best a b)))
+                          ((Seen e))
+                          :ruleset watch)
+                )
+            );
+
+            #[test]
+            fn test_slotted_checkpoint_rollback_and_caps() {
+                let mut t = Theory::new();
+                let s0 = t.fresh_slot();
+                let s1 = t.fresh_slot();
+                let v0 = t.make_var(s0);
+                let v1 = t.make_var(s1);
+                let n1 = t.make_num(1);
+                let n2 = t.make_num(2);
+                let a01 = t.make_add(v0, v1);
+                let a_nest = t.make_add(a01, n1);
+                let m = t.make_mul(n1, n2);
+                t.insert_score((a_nest, 10));
+                t.insert_score((m, 5));
+                t.canonicalize();
+
+                // Snapshot state before checkpoint
+                let snap_ts = t.latest_timestamp();
+                let snap_uf = t.get_total_uf_count();
+                let snap_counts = t.get_relation_entry_count();
+                let snap_adds: Vec<_> = t.add_.iter_all().collect();
+                let snap_best_nest = t.best_term(a_nest.id);
+                let snap_meta_nest = t.get_term_val(a_nest);
+                let snap_top: Vec<_> = t.top_term_.iter_all().collect();
+
+                // Checkpoint -> run speculative unions, rewrites, subsumes, best-enode flips, aggregates
+                t.checkpoint();
+                let (_changed, hit_cap) = t.step_explore_capped(1);
+                assert!(hit_cap, "cap=1 should hit on multiple Add rewrites");
+                // Run uncapped too, plus union & aggregate mutations
+                for _ in 0..3 {
+                    t.step_explore();
+                    t.step_watch();
+                }
+                let n99 = t.make_num(99);
+                t.union(a_nest, n99);
+                t.insert_score((m, 500));
+                t.canonicalize();
+                assert_ne!(t.get_relation_entry_count(), snap_counts);
+                assert_ne!(t.get_total_uf_count(), snap_uf);
+
+                // Rollback must restore exact pre-checkpoint state!
+                assert!(t.rollback());
+                assert_eq!(t.latest_timestamp(), snap_ts);
+                assert_eq!(t.get_total_uf_count(), snap_uf);
+                assert_eq!(t.get_relation_entry_count(), snap_counts);
+                let after_adds: Vec<_> = t.add_.iter_all().collect();
+                assert_eq!(after_adds, snap_adds);
+                assert_eq!(t.best_term(a_nest.id), snap_best_nest);
+                assert_eq!(t.get_term_val(a_nest), snap_meta_nest);
+                let after_top: Vec<_> = t.top_term_.iter_all().collect();
+                assert_eq!(after_top, snap_top);
+                assert!(t.seen_.iter_all().next().is_none());
+
+                // Nested checkpoint + commit + outer rollback
+                t.checkpoint();
+                t.step_watch();
+                let seen_after_watch: Vec<_> = t.seen_.iter_all().collect();
+                assert!(!seen_after_watch.is_empty());
+                t.checkpoint();
+                t.step_explore();
+                t.commit_checkpoint(); // keep inner work inside outer checkpoint
+                assert!(t.rollback()); // outer rollback reverts BOTH!
+                assert_eq!(t.get_relation_entry_count(), snap_counts);
+                assert_eq!(t.get_total_uf_count(), snap_uf);
+                assert!(t.seen_.iter_all().next().is_none());
+
+                // Re-running after rollback must still work identically!
+                t.step_explore();
+                t.step_watch();
+                assert!(!t.seen_.iter_all().next().is_none());
+            }
+        }
     }
 }

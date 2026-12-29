@@ -6,6 +6,7 @@ pub mod explain;
 mod generic;
 mod global_vars;
 mod index;
+pub mod pareto;
 mod row;
 pub mod slotted;
 mod uf;
@@ -16,6 +17,10 @@ pub use crate::{
     generic::{EclassProvider, EclassRepr, RelationElement, ReprU32},
     global_vars::GlobalVars,
     index::dedup_suffix,
+    pareto::{
+        ParetoChoice, ParetoCost2D, ParetoFrontier, combine_pareto_children,
+        combine_pareto_children_with_scratch,
+    },
     row::{
         IndexRow, RadixRowKey, RadixSortable, SimdRow,
         mk_rowsort::{
@@ -239,6 +244,10 @@ pub struct IndexedSortedList<Key, Value> {
     entries: Vec<(Value, u32)>,
     #[cfg_attr(feature = "serde", serde(default))]
     dead: usize,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    checkpoints: Vec<(usize, usize)>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    undo_push: Vec<(Key, u32)>,
 }
 impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
     #[inline]
@@ -246,6 +255,8 @@ impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
         self.map.clear();
         self.entries.clear();
         self.dead = 0;
+        self.checkpoints.clear();
+        self.undo_push.clear();
     }
 
     /// Clear all entries and release backing heap allocations.
@@ -254,6 +265,40 @@ impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
         self.map = HashMap::default();
         self.entries = Vec::new();
         self.dead = 0;
+        self.checkpoints.clear();
+        self.undo_push.clear();
+    }
+
+    /// Push a lightweight `O(1)` checkpoint (for append-only lists where `remove` is not called).
+    #[inline]
+    pub fn checkpoint(&mut self) {
+        self.checkpoints
+            .push((self.entries.len(), self.undo_push.len()));
+    }
+
+    /// Discard the most recent checkpoint, keeping all pushed entries.
+    #[inline]
+    pub fn commit_checkpoint(&mut self) {
+        self.checkpoints.pop();
+        if self.checkpoints.is_empty() {
+            self.undo_push.clear();
+        }
+    }
+
+    /// Roll back all `push`es performed since the most recent checkpoint in `O(Δ)` time.
+    #[inline]
+    pub fn rollback(&mut self) {
+        let Some((saved_entries_len, saved_undo_pos)) = self.checkpoints.pop() else {
+            return;
+        };
+        for (key, prev) in self.undo_push.drain(saved_undo_pos..).rev() {
+            if prev == u32::MAX {
+                self.map.remove(&key);
+            } else {
+                self.map.insert(key, prev);
+            }
+        }
+        self.entries.truncate(saved_entries_len);
     }
 
     /// Append a single `(key, value)` entry in `O(1)` amortized time.
@@ -271,6 +316,9 @@ impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
                 u32::MAX
             }
         };
+        if !self.checkpoints.is_empty() {
+            self.undo_push.push((key, prev));
+        }
         self.entries.push((value, prev));
     }
 
@@ -507,6 +555,19 @@ impl StringIntern {
     pub fn clear(&mut self) {
         self.to_id.clear();
         self.to_string.clear();
+    }
+    #[inline]
+    #[must_use]
+    pub fn checkpoint(&self) -> usize {
+        self.to_string.len()
+    }
+    #[inline]
+    pub fn rollback(&mut self, saved_len: usize) {
+        while self.to_string.len() > saved_len {
+            if let Some(s) = self.to_string.pop() {
+                self.to_id.remove(&s);
+            }
+        }
     }
 }
 

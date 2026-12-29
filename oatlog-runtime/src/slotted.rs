@@ -156,6 +156,24 @@ impl SlotMapArena {
         self.next_slot = 0;
     }
 
+    /// Snapshot the append-only arena position `(entries_len, next_slot)`.
+    #[inline]
+    #[must_use]
+    pub fn checkpoint(&self) -> (usize, u32) {
+        (self.entries.len(), self.next_slot)
+    }
+
+    /// Roll back all slot-map entries and fresh slots allocated after `cp`.
+    #[inline]
+    pub fn rollback(&mut self, (saved_entries_len, saved_next_slot): (usize, u32)) {
+        while self.entries.len() > saved_entries_len {
+            if let Some(entry) = self.entries.pop() {
+                self.intern.remove(&entry);
+            }
+        }
+        self.next_slot = saved_next_slot;
+    }
+
     /// Allocate a fresh slot ID guaranteed distinct from all previously allocated
     /// and reserved slots.
     #[inline]
@@ -758,6 +776,18 @@ struct SlottedNode {
     live_slots: SlotMapId,
 }
 
+#[derive(Clone, Debug)]
+struct SlottedCheckpoint<T> {
+    nodes_len: usize,
+    new_saved: Vec<T>,
+    uprooted_len: usize,
+    uprooted_tick_start: usize,
+    min_uprooted: u32,
+    num_roots: usize,
+    undo_nodes_pos: usize,
+    undo_syms_pos: usize,
+}
+
 /// Per-sort union-find for `:slotted` e-classes, tracking slot permutations,
 /// redundant slot elimination, and slot-permutation symmetry groups.
 #[derive(Clone, Debug)]
@@ -774,6 +804,12 @@ pub struct SlottedUnionFind<T> {
     uprooted_tick_start: usize,
     min_uprooted: u32,
     num_roots: usize,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    checkpoints: Vec<SlottedCheckpoint<T>>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    undo_nodes: Vec<(u32, SlottedNode)>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    undo_syms: Vec<(u32, Option<Vec<SlotMapId>>)>,
 }
 
 impl<T> Default for SlottedUnionFind<T> {
@@ -786,6 +822,9 @@ impl<T> Default for SlottedUnionFind<T> {
             uprooted_tick_start: 0,
             min_uprooted: u32::MAX,
             num_roots: 0,
+            checkpoints: Vec::new(),
+            undo_nodes: Vec::new(),
+            undo_syms: Vec::new(),
         }
     }
 }
@@ -860,6 +899,85 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
         self.uprooted_tick_start = 0;
         self.min_uprooted = u32::MAX;
         self.num_roots = 0;
+        self.checkpoints.clear();
+        self.undo_nodes.clear();
+        self.undo_syms.clear();
+    }
+
+    /// Push a lightweight `O(1)` checkpoint for undo-log rollback.
+    #[inline]
+    pub fn checkpoint(&mut self) {
+        self.checkpoints.push(SlottedCheckpoint {
+            nodes_len: self.nodes.len(),
+            new_saved: self.new.clone(),
+            uprooted_len: self.uprooted_log.len(),
+            uprooted_tick_start: self.uprooted_tick_start,
+            min_uprooted: self.min_uprooted,
+            num_roots: self.num_roots,
+            undo_nodes_pos: self.undo_nodes.len(),
+            undo_syms_pos: self.undo_syms.len(),
+        });
+    }
+
+    /// Discard the most recent checkpoint, keeping all changes made since it.
+    #[inline]
+    pub fn commit_checkpoint(&mut self) {
+        self.checkpoints.pop();
+        if self.checkpoints.is_empty() {
+            self.undo_nodes.clear();
+            self.undo_syms.clear();
+        }
+    }
+
+    /// Roll back to the most recent checkpoint in `O(Δ)` time.
+    #[inline]
+    pub fn rollback(&mut self) {
+        let Some(cp) = self.checkpoints.pop() else {
+            return;
+        };
+        for (id, old_node) in self.undo_nodes.drain(cp.undo_nodes_pos..).rev() {
+            if (id as usize) < cp.nodes_len {
+                self.nodes[id as usize] = old_node;
+            }
+        }
+        self.nodes.truncate(cp.nodes_len);
+        if !self.symmetries.is_empty() {
+            let max_id = cp.nodes_len as u32;
+            self.symmetries.retain(|&k, _| k < max_id);
+        }
+        for (k, old_syms) in self.undo_syms.drain(cp.undo_syms_pos..).rev() {
+            if (k as usize) < cp.nodes_len {
+                match old_syms {
+                    Some(v) => {
+                        self.symmetries.insert(k, v);
+                    }
+                    None => {
+                        self.symmetries.remove(&k);
+                    }
+                }
+            }
+        }
+        self.new = cp.new_saved;
+        self.uprooted_log.truncate(cp.uprooted_len);
+        self.uprooted_tick_start = cp.uprooted_tick_start;
+        self.min_uprooted = cp.min_uprooted;
+        self.num_roots = cp.num_roots;
+    }
+
+    #[inline]
+    fn record_node_undo(&mut self, id: u32) {
+        if !self.checkpoints.is_empty() {
+            let old = self.nodes[id as usize];
+            self.undo_nodes.push((id, old));
+        }
+    }
+
+    #[inline]
+    fn record_sym_undo(&mut self, id: u32) {
+        if !self.checkpoints.is_empty() {
+            let old = self.symmetries.get(&id).cloned();
+            self.undo_syms.push((id, old));
+        }
     }
 
     /// Allocate a new slotted e-class with canonical public slots `Slot(0)..Slot(num_slots - 1)`.
@@ -1118,6 +1236,9 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
             }
         }
         let new_live = arena.identity_on(&keep);
+        if self.symmetries.contains_key(&r.inner()) {
+            self.record_sym_undo(r.inner());
+        }
         if let Some(old_syms) = self.symmetries.remove(&r.inner()) {
             let mut new_syms = Vec::new();
             for g in old_syms {
@@ -1130,6 +1251,7 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
                 self.symmetries.insert(r.inner(), new_syms);
             }
         }
+        self.record_node_undo(r.inner());
         let node = &mut self.nodes[r.inner() as usize];
         node.live_slots = new_live;
         node.from_parent = new_live;
@@ -1141,6 +1263,12 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
         if arena.is_identity(perm) {
             return;
         }
+        if let Some(existing) = self.symmetries.get(&r.inner())
+            && (existing.contains(&perm) || existing.len() >= MAX_SYMMETRY_GROUP)
+        {
+            return;
+        }
+        self.record_sym_undo(r.inner());
         let syms = self.symmetries.entry(r.inner()).or_default();
         if syms.contains(&perm) || syms.len() >= MAX_SYMMETRY_GROUP {
             return;
@@ -1200,10 +1328,14 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
             } else {
                 (rb.id, ra.id)
             };
+            self.record_node_undo(child_id.inner());
             let child_node = &mut self.nodes[child_id.inner() as usize];
             child_node.parent = root_id.inner();
             child_node.from_parent = SlotMapId::EMPTY;
             if !self.symmetries.is_empty() {
+                if self.symmetries.contains_key(&child_id.inner()) {
+                    self.record_sym_undo(child_id.inner());
+                }
                 self.symmetries.remove(&child_id.inner());
             }
             self.uprooted_log.push(child_id.inner());
@@ -1258,8 +1390,12 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
         let child_syms = if self.symmetries.is_empty() {
             None
         } else {
+            if self.symmetries.contains_key(&child_id.inner()) {
+                self.record_sym_undo(child_id.inner());
+            }
             self.symmetries.remove(&child_id.inner())
         };
+        self.record_node_undo(child_id.inner());
         let child_node = &mut self.nodes[child_id.inner() as usize];
         child_node.parent = root_id.inner();
         child_node.from_parent = from_root_to_child;

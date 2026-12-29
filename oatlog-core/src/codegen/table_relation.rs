@@ -117,6 +117,7 @@ pub(crate) fn codegen_table_relation(
     is_analysis_source: bool,
     is_aggregate_target: bool,
     is_aggregate_source: bool,
+    is_best_source: bool,
     commutative: bool,
 ) -> TokenStream {
     assert!(matches!(rel.kind, RelationKind::Table { .. }));
@@ -332,6 +333,87 @@ pub(crate) fn codegen_table_relation(
         })
         .collect();
 
+    let serde_skip = crate::codegen::serde_skip();
+    let (best_child_parents_field, best_child_parents_clone, best_child_parents_clear) =
+        if is_best_source {
+            match primary {
+                PrimaryKind::UnarySymbolicFd {
+                    val_is_symbolic: true,
+                    ..
+                } => {
+                    let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+                    (
+                        quote! {
+                            child_parents: runtime::IndexedSortedList<u32, (#k_ty,)>,
+                        },
+                        quote! { child_parents: self.child_parents.clone(), },
+                        quote! { self.child_parents.clear(); },
+                    )
+                }
+                PrimaryKind::HashMapFd {
+                    key_columns,
+                    value_columns,
+                    ..
+                } if value_columns.len() == 1
+                    && theory.types[rel.columns[*value_columns.keys().next().unwrap()]].kind
+                        == TypeKind::Symbolic =>
+                {
+                    let key_ty = key_columns
+                        .iter()
+                        .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]));
+                    (
+                        quote! {
+                            child_parents: runtime::IndexedSortedList<u32, (#(#key_ty,)*)>,
+                        },
+                        quote! { child_parents: self.child_parents.clone(), },
+                        quote! { self.child_parents.clear(); },
+                    )
+                }
+                _ => (quote! {}, quote! {}, quote! {}),
+            }
+        } else {
+            (quote! {}, quote! {}, quote! {})
+        };
+    let (best_dirty_field, best_dirty_clone, best_dirty_clear) = if is_best_source
+        && (can_subsume || can_delete)
+    {
+        match primary {
+            PrimaryKind::UnarySymbolicFd {
+                val_is_symbolic: true,
+                ..
+            } => {
+                let v_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(1)]]);
+                (
+                    quote! {
+                        #serde_skip
+                        pub(crate) best_dirty_roots: Vec<#v_ty>,
+                    },
+                    quote! { best_dirty_roots: self.best_dirty_roots.clone(), },
+                    quote! { self.best_dirty_roots.clear(); },
+                )
+            }
+            PrimaryKind::HashMapFd { value_columns, .. }
+                if value_columns.len() == 1
+                    && theory.types[rel.columns[*value_columns.keys().next().unwrap()]].kind
+                        == TypeKind::Symbolic =>
+            {
+                let out_col = *value_columns.keys().next().unwrap();
+                let out_ty = ident::type_ty(&theory.types[rel.columns[out_col]]);
+                (
+                    quote! {
+                        #serde_skip
+                        pub(crate) best_dirty_roots: Vec<#out_ty>,
+                    },
+                    quote! { best_dirty_roots: self.best_dirty_roots.clone(), },
+                    quote! { self.best_dirty_roots.clear(); },
+                )
+            }
+            _ => (quote! {}, quote! {}, quote! {}),
+        }
+    } else {
+        (quote! {}, quote! {}, quote! {})
+    };
+
     let (update_impl, subsume_field, subsume_method, delete_field, delete_method, relation_extras) =
         codegen_update_and_extras(
             rel,
@@ -344,6 +426,7 @@ pub(crate) fn codegen_table_relation(
             is_analysis_source,
             is_aggregate_target,
             is_aggregate_source,
+            is_best_source,
             commutative,
             &ctx_ty,
             &secondary_deferred_flags,
@@ -387,7 +470,6 @@ pub(crate) fn codegen_table_relation(
     };
 
     let serde_attr = crate::codegen::serde_derive();
-    let serde_skip = crate::codegen::serde_skip();
 
     let (analysis_target_field, clear_analysis_target, clone_analysis_target) =
         if is_analysis_target {
@@ -481,6 +563,7 @@ pub(crate) fn codegen_table_relation(
                         rows: Vec<(<Self as Relation>::Row)>,
                         latest_timestamp: TimeStamp,
                     ) -> bool {
+                        self.cp_touch();
                         let old_live = std::mem::take(&mut self.live_keys);
                         let mut old_map: runtime::HashMap<#k_ty, (#v_ty, TimeStamp)> =
                             runtime::HashMap::with_capacity_and_hasher(old_live.len(), Default::default());
@@ -571,6 +654,7 @@ pub(crate) fn codegen_table_relation(
                         rows: Vec<(<Self as Relation>::Row)>,
                         latest_timestamp: TimeStamp,
                     ) -> bool {
+                        self.cp_touch();
                         let mut old_map = std::mem::take(&mut self.#field_ident);
                         self.new.clear();
                         let mut __changed = false;
@@ -606,6 +690,8 @@ pub(crate) fn codegen_table_relation(
             }
             PrimaryKind::UnarySymbolicRel { .. } => {
                 let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+                let k_uf = ident::type_uf(&theory.types[rel.columns[ColumnId(0)]]);
+                let k_max_sym = format_ident!("max_sym_{}_plus1", k_uf);
                 quote! {
                     #[allow(dead_code)]
                     #[inline(never)]
@@ -614,6 +700,7 @@ pub(crate) fn codegen_table_relation(
                         rows: Vec<(<Self as Relation>::Row)>,
                         latest_timestamp: TimeStamp,
                     ) -> bool {
+                        self.cp_touch();
                         let old_live = std::mem::take(&mut self.live_keys);
                         let mut old_map: runtime::HashMap<#k_ty, TimeStamp> =
                             runtime::HashMap::with_capacity_and_hasher(old_live.len(), Default::default());
@@ -657,9 +744,133 @@ pub(crate) fn codegen_table_relation(
                         #set_agg_changed
                         __changed
                     }
+                    #[allow(dead_code, unused_variables)]
+                    #[inline(never)]
+                    pub(crate) fn apply_best_diff(
+                        &mut self,
+                        removed: &[<Self as Relation>::Row],
+                        added: &[<Self as Relation>::Row],
+                        uf: &mut Unification,
+                        latest_timestamp: TimeStamp,
+                    ) -> bool {
+                        if !removed.is_empty() || !added.is_empty() {
+                            self.cp_touch();
+                        }
+                        let has_uproots = uf.#k_uf.num_uprooted() > 0 && uf.#k_uf.min_uprooted() < self.#k_max_sym;
+                        if removed.is_empty() && added.is_empty() && !has_uproots {
+                            return false;
+                        }
+                        self.new.clear();
+                        let mut __any_removed = false;
+                        for &(x0,) in removed {
+                            let k = x0;
+                            if let Some(slot) = self.present.get_mut(k.0 as usize) && slot.0 != 0 {
+                                *slot = TimeStamp(0);
+                                __any_removed = true;
+                            } else {
+                                let kr = uf.#k_uf.find(x0);
+                                if let Some(slot) = self.present.get_mut(kr.0 as usize) && slot.0 != 0 {
+                                    *slot = TimeStamp(0);
+                                    __any_removed = true;
+                                }
+                            }
+                        }
+                        let mut __uprooted = Vec::new();
+                        if has_uproots {
+                            self.live_keys.retain(|&x0| {
+                                if self.present[x0.0 as usize].0 == 0 {
+                                    return false;
+                                }
+                                let mut x0_cur = x0;
+                                if uf.#k_uf.is_root_mut(&mut x0_cur) {
+                                    true
+                                } else {
+                                    self.present[x0.0 as usize] = TimeStamp(0);
+                                    __uprooted.push((x0_cur,));
+                                    __any_removed = true;
+                                    false
+                                }
+                            });
+                        } else if __any_removed {
+                            self.live_keys.retain(|&k| self.present[k.0 as usize].0 != 0);
+                        }
+                        for (x0,) in __uprooted.into_iter().chain(added.iter().copied()) {
+                            let k = uf.#k_uf.find(x0);
+                            let idx = k.0 as usize;
+                            if idx >= self.present.len() {
+                                self.present.resize(idx + 1, TimeStamp(0));
+                            }
+                            if self.present[idx].0 == 0 {
+                                self.present[idx] = latest_timestamp;
+                                self.live_keys.push(k);
+                                self.new.push((k,));
+                                self.#k_max_sym = self.#k_max_sym.max(k.0 + 1);
+                            }
+                        }
+                        let __changed = __any_removed || !self.new.is_empty();
+                        if !__changed {
+                            return false;
+                        }
+                        self.new.sort_unstable();
+                        self.new.dedup();
+                        if __any_removed {
+                            self.all.clear();
+                            for &k in &self.live_keys {
+                                let ts = self.present[k.0 as usize];
+                                self.all.push((k, ts,));
+                            }
+                            self.all.sort_unstable_by_key(|&(_, ts,)| ts.0);
+                            self.last_modified = self.all.last().map_or(TimeStamp(0), |&(_, ts,)| ts);
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        } else {
+                            self.all.extend(self.new.iter().copied().map(|(k,)| (k, latest_timestamp,)));
+                            self.last_modified = latest_timestamp;
+                        }
+                        #set_agg_changed
+                        true
+                    }
                 }
             }
-            PrimaryKind::HashMapRel { .. } => {
+            PrimaryKind::HashMapRel { has_symbolic, .. } => {
+                let cols_find_best: Vec<TokenStream> = rel
+                    .columns
+                    .enumerate()
+                    .map(|c| find_col_expr(rel, theory, c))
+                    .collect();
+                let out_ty_b = rel.columns.iter().last();
+                let (sym_ufs_b, sym_max_b): (Vec<_>, Vec<_>) = rel
+                    .columns
+                    .iter()
+                    .unique()
+                    .filter_map(|ty| {
+                        if Some(ty) == out_ty_b {
+                            return None;
+                        }
+                        let type_ = &theory.types[ty];
+                        (type_.kind == TypeKind::Symbolic).then(|| {
+                            let uf = ident::type_uf(type_);
+                            let max_sym = format_ident!("max_sym_{}_plus1", uf);
+                            (uf, max_sym)
+                        })
+                    })
+                    .unzip();
+                let bump_best_syms: TokenStream = rel
+                    .columns
+                    .enumerate()
+                    .filter_map(|c| {
+                        let type_ = &theory.types[rel.columns[c]];
+                        (type_.kind == TypeKind::Symbolic).then(|| {
+                            let id = ident::column(c);
+                            let max_sym = format_ident!("max_sym_{}_plus1", ident::type_uf(type_));
+                            quote! { self.#max_sym = self.#max_sym.max(#id.0 + 1); }
+                        })
+                    })
+                    .collect();
+                let has_uproots_best = if has_symbolic {
+                    quote! { (false #(|| (uf.#sym_ufs_b.num_uprooted() > 0 && uf.#sym_ufs_b.min_uprooted() < self.#sym_max_b))*) }
+                } else {
+                    quote! { false }
+                };
                 quote! {
                     #[allow(dead_code)]
                     #[inline(never)]
@@ -668,6 +879,7 @@ pub(crate) fn codegen_table_relation(
                         rows: Vec<(<Self as Relation>::Row)>,
                         latest_timestamp: TimeStamp,
                     ) -> bool {
+                        self.cp_touch();
                         let mut old_set = std::mem::take(&mut self.primary_set);
                         self.new.clear();
                         let mut __changed = false;
@@ -696,6 +908,75 @@ pub(crate) fn codegen_table_relation(
                         #set_agg_changed
                         __changed
                     }
+                    #[allow(dead_code, unused_variables)]
+                    #[inline(never)]
+                    pub(crate) fn apply_best_diff(
+                        &mut self,
+                        removed: &[<Self as Relation>::Row],
+                        added: &[<Self as Relation>::Row],
+                        uf: &mut Unification,
+                        latest_timestamp: TimeStamp,
+                    ) -> bool {
+                        let has_uproots = #has_uproots_best;
+                        if removed.is_empty() && added.is_empty() && !has_uproots {
+                            return false;
+                        }
+                        self.cp_touch();
+                        self.new.clear();
+                        let mut __any_removed = false;
+                        for &(#(#all_cols,)*) in removed {
+                            if self.primary_set.remove(&(#(#all_cols,)*)).is_some() {
+                                __any_removed = true;
+                            } else {
+                                let canon = (#(#cols_find_best,)*);
+                                if self.primary_set.remove(&canon).is_some() {
+                                    __any_removed = true;
+                                }
+                            }
+                        }
+                        let mut __uprooted = Vec::new();
+                        if has_uproots {
+                            self.primary_set.retain(|&(#(#all_cols,)*), _| {
+                                let canon = (#(#cols_find_best,)*);
+                                if canon == (#(#all_cols,)*) {
+                                    true
+                                } else {
+                                    __uprooted.push(canon);
+                                    __any_removed = true;
+                                    false
+                                }
+                            });
+                        }
+                        for (#(#all_cols,)*) in __uprooted.into_iter().chain(added.iter().copied()) {
+                            let canon = (#(#cols_find_best,)*);
+                            if let runtime::HashMapEntry::Vacant(entry) = self.primary_set.entry(canon) {
+                                entry.insert(latest_timestamp);
+                                self.new.push(canon);
+                                let (#(#all_cols,)*) = canon;
+                                #bump_best_syms
+                            }
+                        }
+                        let __changed = __any_removed || !self.new.is_empty();
+                        if !__changed {
+                            return false;
+                        }
+                        self.new.sort_unstable();
+                        self.new.dedup();
+                        if __any_removed {
+                            self.all.clear();
+                            for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
+                                self.all.push((#(#all_cols,)* ts,));
+                            }
+                            self.all.sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                            self.last_modified = self.all.last().map_or(TimeStamp(0), |&(#(#all_cols,)* ts,)| ts);
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        } else {
+                            self.all.extend(self.new.iter().copied().map(|(#(#all_cols,)*)| (#(#all_cols,)* latest_timestamp,)));
+                            self.last_modified = latest_timestamp;
+                        }
+                        #set_agg_changed
+                        true
+                    }
                 }
             }
         }
@@ -712,19 +993,55 @@ pub(crate) fn codegen_table_relation(
             all: Vec<(#(#col_ty,)* TimeStamp,)>,
             last_modified: TimeStamp,
             #primary_fields
+            #best_child_parents_field
             #(#secondary_fields)*
             #subsume_field
             #delete_field
             #analysis_target_field
             #analysis_source_field
+            #best_dirty_field
             #aggregate_source_field
             #(#uf_num_uprooted_at_latest_retain: usize,)*
             #(#max_sym_fields: u32,)*
             dirty: bool,
             all_needs_rebuild: bool,
+            #serde_skip
+            cp_snapshots: Vec<Option<Box<Self>>>,
         }
         #[allow(unreachable_pub)]
         impl #rel_ty {
+            #[allow(dead_code, unused_variables)]
+            #[inline]
+            pub(crate) fn checkpoint(&mut self, _cp_ts: TimeStamp) {
+                self.cp_snapshots.push(None);
+            }
+            #[allow(dead_code)]
+            #[inline]
+            pub(crate) fn commit_checkpoint(&mut self) {
+                self.cp_snapshots.pop();
+            }
+            #[allow(dead_code, unused_variables)]
+            #[inline(never)]
+            pub(crate) fn rollback(&mut self, _uf: &Unification) {
+                if let Some(slot) = self.cp_snapshots.pop() {
+                    if let Some(saved) = slot {
+                        let stack = std::mem::take(&mut self.cp_snapshots);
+                        *self = *saved;
+                        self.cp_snapshots = stack;
+                    }
+                }
+            }
+            #[allow(dead_code)]
+            #[inline]
+            fn cp_touch(&mut self) {
+                if matches!(self.cp_snapshots.last(), Some(None)) {
+                    let mut snap = self.clone();
+                    snap.cp_snapshots.clear();
+                    if let Some(slot) = self.cp_snapshots.last_mut() {
+                        *slot = Some(Box::new(snap));
+                    }
+                }
+            }
             #subsume_method
             #delete_method
             #relation_extras
@@ -744,17 +1061,20 @@ pub(crate) fn codegen_table_relation(
                     all: self.all.clone(),
                     last_modified: self.last_modified,
                     #primary_clone
+                    #best_child_parents_clone
                     #(#secondary_field_idents: self.#secondary_field_idents.clone(),)*
                     #(#secondary_deferred_flags: self.#secondary_deferred_flags,)*
                     #clone_pending_subsumes
                     #clone_pending_deletes
                     #clone_analysis_target
                     #clone_analysis_source
+                    #best_dirty_clone
                     #clone_aggregate_source
                     #(#uf_num_uprooted_at_latest_retain: self.#uf_num_uprooted_at_latest_retain,)*
                     #(#max_sym_fields: self.#max_sym_fields,)*
                     dirty: self.dirty,
                     all_needs_rebuild: self.all_needs_rebuild,
+                    cp_snapshots: Vec::new(),
                 }
             }
         }
@@ -776,17 +1096,20 @@ pub(crate) fn codegen_table_relation(
                 self.all.clear();
                 self.last_modified = TimeStamp(0);
                 #primary_clear
+                #best_child_parents_clear
                 #(self.#secondary_field_idents.clear();)*
                 #(self.#secondary_deferred_flags = 0;)*
                 #clear_pending_subsumes
                 #clear_pending_deletes
                 #clear_analysis_target
                 #clear_analysis_source
+                #best_dirty_clear
                 #clear_aggregate_source
                 #(self.#uf_num_uprooted_at_latest_retain = 0;)*
                 #(self.#max_sym_fields = 0;)*
                 self.dirty = false;
                 self.all_needs_rebuild = false;
+                self.cp_snapshots.clear();
             }
             #[inline(never)]
             fn release(&mut self) {
@@ -1228,6 +1551,7 @@ fn codegen_update_and_extras(
     is_analysis_source: bool,
     is_aggregate_target: bool,
     is_aggregate_source: bool,
+    is_best_source: bool,
     commutative: bool,
     ctx_ty: &TokenStream,
     secondary_deferred_flags: &[syn::Ident],
@@ -1396,6 +1720,33 @@ fn codegen_update_and_extras(
             let bump_v = bump_sym(ColumnId(1), quote!(v));
             let bump_y1 = bump_sym(ColumnId(1), quote!((*y1)));
 
+            let has_best_parents = is_best_source && val_is_symbolic;
+            let push_best_parent_vacant = if has_best_parents {
+                quote! { self.child_parents.push(v.0, (k,)); }
+            } else {
+                quote! {}
+            };
+            let push_best_parent_occ = if has_best_parents {
+                quote! { self.child_parents.push((*y1).0, (k,)); }
+            } else {
+                quote! {}
+            };
+            let push_best_parent_inplace = if has_best_parents {
+                quote! { self.child_parents.push(x1_cur.0, (x0,)); }
+            } else {
+                quote! {}
+            };
+            let push_best_dirty_sub = if has_best_parents && can_subsume {
+                quote! { self.best_dirty_roots.push(*__sub_val); }
+            } else {
+                quote! {}
+            };
+            let push_best_dirty_del = if has_best_parents && can_delete {
+                quote! { self.best_dirty_roots.push(__del_val); }
+            } else {
+                quote! {}
+            };
+
             let serde_skip = crate::codegen::serde_skip();
             let push_source_revived = if is_analysis_source {
                 quote! { self.analysis_new.push((k, __revived_val)); }
@@ -1423,6 +1774,7 @@ fn codegen_update_and_extras(
                             #merge_stmt
                             if changed {
                                 #bump_y1
+                                #push_best_parent_occ
                                 *timestamp = latest_timestamp;
                                 self.dirty = true;
                                 self.all_needs_rebuild = true;
@@ -1441,6 +1793,7 @@ fn codegen_update_and_extras(
                             #bump_v
                             self.fd_vec[k_idx] = Some((v, latest_timestamp, false,));
                             self.live_keys.push(k);
+                            #push_best_parent_vacant
                             if !self.all_needs_rebuild {
                                 self.new.push((k, v));
                             }
@@ -1481,6 +1834,7 @@ fn codegen_update_and_extras(
                             #merge_stmt
                             if changed {
                                 #bump_y1
+                                #push_best_parent_occ
                                 *timestamp = latest_timestamp;
                                 self.dirty = true;
                                 self.all_needs_rebuild = true;
@@ -1494,6 +1848,7 @@ fn codegen_update_and_extras(
                             #bump_v
                             self.fd_vec[k_idx] = Some(#vac_val);
                             self.live_keys.push(k);
+                            #push_best_parent_vacant
                             if !self.all_needs_rebuild {
                                 self.new.push((k, v));
                             }
@@ -1560,6 +1915,7 @@ fn codegen_update_and_extras(
                             if !(#v_is_root) {
                                 *x1_ref = x1_cur;
                                 #bump_x1_cur
+                                #push_best_parent_inplace
                                 __any_val_uprooted = true;
                                 if !*subsumed {
                                     #push_source_in_place
@@ -1614,6 +1970,7 @@ fn codegen_update_and_extras(
                                 }
                                 if changed || __revived {
                                     #bump_y1
+                                    #push_best_parent_occ
                                     *timestamp = latest_timestamp;
                                     self.dirty = true;
                                     self.all_needs_rebuild = true;
@@ -1630,6 +1987,7 @@ fn codegen_update_and_extras(
                                 #bump_v
                                 self.fd_vec[k_idx] = Some((v, latest_timestamp, was_subsumed,));
                                 self.live_keys.push(k);
+                                #push_best_parent_vacant
                                 if !was_subsumed {
                                     #push_source_vacant
                                 }
@@ -1741,12 +2099,16 @@ fn codegen_update_and_extras(
                         #[allow(unused_variables)]
                         #[inline(never)]
                         fn apply_subsumes_raw(&mut self, subsumes: &mut Vec<(#k_ty,)>) {
+                            if !subsumes.is_empty() {
+                                self.cp_touch();
+                            }
                             for (x0,) in subsumes.drain(..) {
-                                if let Some(Some((_, _timestamp, subsumed,))) =
+                                if let Some(Some((__sub_val, _timestamp, subsumed,))) =
                                     self.fd_vec.get_mut(x0.0 as usize)
                                 {
                                     if !*subsumed {
                                         *subsumed = true;
+                                        #push_best_dirty_sub
                                         self.dirty = true;
                                         self.all_needs_rebuild = true;
                                     }
@@ -1760,11 +2122,12 @@ fn codegen_update_and_extras(
                         fn apply_subsumes_deferred(&mut self, uf: &mut Unification) {
                             for (x0,) in self.deferred_subsumes.drain(..) {
                                 let k = uf.#k_uf.find(x0);
-                                if let Some(Some((_, _timestamp, subsumed,))) =
+                                if let Some(Some((__sub_val, _timestamp, subsumed,))) =
                                     self.fd_vec.get_mut(k.0 as usize)
                                 {
                                     if !*subsumed {
                                         *subsumed = true;
+                                        #push_best_dirty_sub
                                         self.dirty = true;
                                         self.all_needs_rebuild = true;
                                     }
@@ -1788,11 +2151,15 @@ fn codegen_update_and_extras(
                             deletes: &mut Vec<(#k_ty,)>,
                             uf: &mut Unification,
                         ) -> bool {
+                            if !deletes.is_empty() {
+                                self.cp_touch();
+                            }
                             let mut removed = false;
                             for (x0,) in deletes.drain(..) {
                                 let k = uf.#k_uf.find(x0);
                                 if let Some(slot) = self.fd_vec.get_mut(k.0 as usize) {
-                                    if slot.take().is_some() {
+                                    if let Some((__del_val, ..)) = slot.take() {
+                                        #push_best_dirty_del
                                         self.dirty = true;
                                         self.all_needs_rebuild = true;
                                         removed = true;
@@ -1833,6 +2200,7 @@ fn codegen_update_and_extras(
                         ctx: &mut #ctx_ty,
                         latest_timestamp: TimeStamp,
                     ) -> (bool, bool) {
+                        self.cp_touch();
                         let __canon_key = (k,);
                         let k_idx = k.0 as usize;
                         if k_idx >= self.fd_vec.len() {
@@ -1888,6 +2256,95 @@ fn codegen_update_and_extras(
                         }
                     });
                 }
+            }
+
+            if has_best_parents {
+                let v_type = &theory.types[rel.columns[ColumnId(1)]];
+                let v_ty = ident::type_ty(v_type);
+                let v_uf = ident::type_uf(v_type);
+                let sort_enode_ty = ident::sort_enode_ty(v_type);
+                let rel_enode_ty = ident::rel_enode_ty(rel);
+                let same_sort = rel.columns[ColumnId(0)] == rel.columns[ColumnId(1)];
+                let live_check = if can_subsume {
+                    quote! {
+                        self.fd_vec
+                            .get(x0.0 as usize)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|(_, _ts, subsumed,)| !subsumed)
+                    }
+                } else {
+                    quote! {
+                        self.fd_vec
+                            .get(x0.0 as usize)
+                            .copied()
+                            .flatten()
+                            .is_some()
+                    }
+                };
+                let enode_of_root = if can_subsume {
+                    quote! {
+                        for (x0,) in self.child_parents.iter(root.0) {
+                            if let Some((value, _ts, false,)) = self.fd_vec.get(x0.0 as usize).copied().flatten() {
+                                if uf.#v_uf.find_imm(value) == root {
+                                    f(value, #sort_enode_ty::#rel_enode_ty(x0));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    quote! {
+                        for (x0,) in self.child_parents.iter(root.0) {
+                            if let Some((value, _ts,)) = self.fd_vec.get(x0.0 as usize).copied().flatten() {
+                                if uf.#v_uf.find_imm(value) == root {
+                                    f(value, #sort_enode_ty::#rel_enode_ty(x0));
+                                }
+                            }
+                        }
+                    }
+                };
+                let parent_of_child = if same_sort {
+                    if can_subsume {
+                        quote! {
+                            if let Some((value, _ts, false,)) = self.fd_vec.get(child_raw as usize).copied().flatten() {
+                                f(uf.#v_uf.find_imm(value));
+                            }
+                        }
+                    } else {
+                        quote! {
+                            if let Some((value, _ts,)) = self.fd_vec.get(child_raw as usize).copied().flatten() {
+                                f(uf.#v_uf.find_imm(value));
+                            }
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
+                extras.extend(quote! {
+                    #[allow(dead_code)]
+                    #[inline]
+                    pub(crate) fn is_key_live(&self, &(x0,): &(#k_ty,)) -> bool {
+                        #live_check
+                    }
+                    #[allow(dead_code, unused_variables)]
+                    pub(crate) fn for_each_live_enode_of_root(
+                        &self,
+                        root: #v_ty,
+                        uf: &Unification,
+                        mut f: impl FnMut(#v_ty, #sort_enode_ty),
+                    ) {
+                        #enode_of_root
+                    }
+                    #[allow(dead_code, unused_variables)]
+                    pub(crate) fn for_each_parent_root_of(
+                        &self,
+                        child_raw: u32,
+                        uf: &Unification,
+                        mut f: impl FnMut(#v_ty),
+                    ) {
+                        #parent_of_child
+                    }
+                });
             }
 
             (
@@ -2013,6 +2470,79 @@ fn codegen_update_and_extras(
                 })
                 .collect();
 
+            let mut hm_same_sort_key_cols: Vec<ColumnId> = Vec::new();
+            let mut hm_best_out_col: Option<ColumnId> = None;
+            if is_best_source && value_columns.len() == 1 {
+                let out_col = *value_columns.keys().next().unwrap();
+                let out_ty_id = rel.columns[out_col];
+                if theory.types[out_ty_id].kind == TypeKind::Symbolic {
+                    for &c in key_columns {
+                        if rel.columns[c] == out_ty_id {
+                            hm_same_sort_key_cols.push(c);
+                        }
+                    }
+                    hm_best_out_col = Some(out_col);
+                }
+            }
+            let hm_push_child_parents_vacant: TokenStream = if let Some(out_col) = hm_best_out_col {
+                let mut raw_exprs: Vec<TokenStream> = hm_same_sort_key_cols
+                    .iter()
+                    .map(|&c| {
+                        let cid = ident::column(c);
+                        quote! { #cid.0 }
+                    })
+                    .collect();
+                let out_id = ident::column(out_col);
+                raw_exprs.push(quote! { #out_id.0 });
+                raw_exprs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, cur)| {
+                        let prevs = &raw_exprs[..i];
+                        if prevs.is_empty() {
+                            quote! { self.child_parents.push(#cur, __canon_key); }
+                        } else {
+                            quote! {
+                                if true #(&& #cur != #prevs)* {
+                                    self.child_parents.push(#cur, __canon_key);
+                                }
+                            }
+                        }
+                    })
+                    .collect()
+            } else {
+                quote! {}
+            };
+            let hm_push_child_parents_occ: TokenStream = if let Some(out_col) = hm_best_out_col {
+                let out_y = ident::column_alt(out_col);
+                quote! { self.child_parents.push((*#out_y).0, __canon_key); }
+            } else {
+                quote! {}
+            };
+            let hm_push_child_parents_inplace: TokenStream = if let Some(out_col) = hm_best_out_col
+            {
+                let out_y = ident::column_alt(out_col);
+                quote! { self.child_parents.push((*#out_y).0, (#(#key_ident,)*)); }
+            } else {
+                quote! {}
+            };
+            let hm_push_best_dirty_sub: TokenStream = if let Some(out_col) = hm_best_out_col
+                && can_subsume
+            {
+                let out_y = ident::column_alt(out_col);
+                quote! { self.best_dirty_roots.push(*#out_y); }
+            } else {
+                quote! {}
+            };
+            let hm_push_best_dirty_del: TokenStream = if let Some(out_col) = hm_best_out_col
+                && can_delete
+            {
+                let out_id = ident::column(out_col);
+                quote! { self.best_dirty_roots.push(#out_id); }
+            } else {
+                quote! {}
+            };
+
             let serde_skip = crate::codegen::serde_skip();
             let sym_key_ufs: Vec<_> = key_columns
                 .iter()
@@ -2047,6 +2577,7 @@ fn codegen_update_and_extras(
                                 #merge_stmts
                                 if changed {
                                     #bump_occupied_vals
+                                    #hm_push_child_parents_occ
                                     *timestamp = latest_timestamp;
                                     self.dirty = true;
                                     self.all_needs_rebuild = true;
@@ -2063,6 +2594,7 @@ fn codegen_update_and_extras(
                                 #register_vacant_explain
                                 entry.insert((#(#value_ident,)* latest_timestamp, false,));
                                 #bump_vacant_all
+                                #hm_push_child_parents_vacant
                                 if !self.all_needs_rebuild {
                                     self.new.push((#(#columns,)*));
                                 }
@@ -2103,6 +2635,7 @@ fn codegen_update_and_extras(
                                 #merge_stmts
                                 if changed {
                                     #bump_occupied_vals
+                                    #hm_push_child_parents_occ
                                     *timestamp = latest_timestamp;
                                     self.dirty = true;
                                     self.all_needs_rebuild = true;
@@ -2114,6 +2647,7 @@ fn codegen_update_and_extras(
                                 #register_vacant_explain
                                 entry.insert(#vacant_val);
                                 #bump_vacant_all
+                                #hm_push_child_parents_vacant
                                 if !self.all_needs_rebuild {
                                     self.new.push((#(#columns,)*));
                                 }
@@ -2207,6 +2741,7 @@ fn codegen_update_and_extras(
                                 if !(#vals_are_root_ref) {
                                     __any_val_uprooted = true;
                                     #bump_occupied_vals
+                                    #hm_push_child_parents_inplace
                                     if !*subsumed {
                                         let (#(#value_ident,)*) = (#(*#val_y,)*);
                                         #push_source_occupied
@@ -2233,6 +2768,7 @@ fn codegen_update_and_extras(
                                     if !(#vals_are_root_ref) {
                                         __any_val_uprooted = true;
                                         #bump_occupied_vals
+                                        #hm_push_child_parents_inplace
                                         if !*subsumed {
                                             let (#(#value_ident,)*) = (#(*#val_y,)*);
                                             #push_source_occupied
@@ -2270,6 +2806,7 @@ fn codegen_update_and_extras(
                                             }
                                             if changed || __revived {
                                                 #bump_occupied_vals
+                                                #hm_push_child_parents_occ
                                                 *timestamp = latest_timestamp;
                                                 self.dirty = true;
                                                 self.all_needs_rebuild = true;
@@ -2284,6 +2821,7 @@ fn codegen_update_and_extras(
                                             #register_vacant_explain
                                             entry.insert((#(#value_ident,)* latest_timestamp, was_subsumed,));
                                             #bump_vacant_all
+                                            #hm_push_child_parents_vacant
                                             if !was_subsumed {
                                                 #push_source_vacant
                                             }
@@ -2402,13 +2940,17 @@ fn codegen_update_and_extras(
                         #[allow(unused_variables)]
                         #[inline(never)]
                         fn apply_subsumes_raw(&mut self, subsumes: &mut Vec<(#(#key_ty,)*)>) {
+                            if !subsumes.is_empty() {
+                                self.cp_touch();
+                            }
                             for (#(#key_ident,)*) in subsumes.drain(..) {
                                 #canon_comm_keys
-                                if let Some((#(#val_ignore,)* _timestamp, subsumed,)) =
+                                if let Some((#(#val_y,)* _timestamp, subsumed,)) =
                                     self.#field_ident.get_mut(&(#(#key_ident,)*))
                                 {
                                     if !*subsumed {
                                         *subsumed = true;
+                                        #hm_push_best_dirty_sub
                                         self.dirty = true;
                                         self.all_needs_rebuild = true;
                                     }
@@ -2423,11 +2965,12 @@ fn codegen_update_and_extras(
                             for (#(#key_ident,)*) in self.deferred_subsumes.drain(..) {
                                 let (#(#key_ident,)*) = (#(#find_keys,)*);
                                 #canon_comm_keys
-                                if let Some((#(#val_ignore,)* _timestamp, subsumed,)) =
+                                if let Some((#(#val_y,)* _timestamp, subsumed,)) =
                                     self.#field_ident.get_mut(&(#(#key_ident,)*))
                                 {
                                     if !*subsumed {
                                         *subsumed = true;
+                                        #hm_push_best_dirty_sub
                                         self.dirty = true;
                                         self.all_needs_rebuild = true;
                                     }
@@ -2451,11 +2994,15 @@ fn codegen_update_and_extras(
                             deletes: &mut Vec<(#(#key_ty,)*)>,
                             uf: &mut Unification,
                         ) -> bool {
+                            if !deletes.is_empty() {
+                                self.cp_touch();
+                            }
                             let mut removed = false;
                             for (#(#key_ident,)*) in deletes.drain(..) {
                                 let (#(#key_ident,)*) = (#(#find_keys,)*);
                                 #canon_comm_keys
-                                if self.#field_ident.remove(&(#(#key_ident,)*)).is_some() {
+                                if let Some((#(#value_ident,)* ..)) = self.#field_ident.remove(&(#(#key_ident,)*)) {
+                                    #hm_push_best_dirty_del
                                     self.dirty = true;
                                     self.all_needs_rebuild = true;
                                     removed = true;
@@ -2469,7 +3016,7 @@ fn codegen_update_and_extras(
                 (quote!(), quote!())
             };
 
-            let extras = if is_analysis_source {
+            let mut extras = if is_analysis_source {
                 if can_subsume {
                     quote! {
                         #[allow(dead_code)]
@@ -2492,6 +3039,109 @@ fn codegen_update_and_extras(
             } else {
                 quote!()
             };
+
+            if let Some(out_col) = hm_best_out_col {
+                let out_type = &theory.types[rel.columns[out_col]];
+                let out_ty = ident::type_ty(out_type);
+                let out_uf = ident::type_uf(out_type);
+                let sort_enode_ty = ident::sort_enode_ty(out_type);
+                let rel_enode_ty = ident::rel_enode_ty(rel);
+                let key_touches_child = if hm_same_sort_key_cols.is_empty() {
+                    quote! { false }
+                } else {
+                    let checks: Vec<TokenStream> = hm_same_sort_key_cols
+                        .iter()
+                        .map(|&c| {
+                            let id = ident::column(c);
+                            quote! { #id.0 == child_raw }
+                        })
+                        .collect();
+                    quote! { (false #(|| #checks)*) }
+                };
+                if can_subsume {
+                    extras.extend(quote! {
+                        #[allow(dead_code)]
+                        #[inline]
+                        pub(crate) fn is_key_live(&self, key: &(#(#key_ty,)*)) -> bool {
+                            self.#field_ident
+                                .get(key)
+                                .is_some_and(|&(_, _ts, subsumed,)| !subsumed)
+                        }
+                        #[allow(dead_code)]
+                        pub(crate) fn for_each_live_enode_of_root(
+                            &self,
+                            root: #out_ty,
+                            uf: &Unification,
+                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                        ) {
+                            for __key in self.child_parents.iter(root.0) {
+                                if let Some(&(value, _ts, false,)) = self.#field_ident.get(&__key) {
+                                    if uf.#out_uf.find_imm(value) == root {
+                                        let (#(#key_ident,)*) = __key;
+                                        f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
+                                    }
+                                }
+                            }
+                        }
+                        #[allow(dead_code, unused_variables)]
+                        pub(crate) fn for_each_parent_root_of(
+                            &self,
+                            child_raw: u32,
+                            uf: &Unification,
+                            mut f: impl FnMut(#out_ty),
+                        ) {
+                            for __key in self.child_parents.iter(child_raw) {
+                                let (#(#key_ident,)*) = __key;
+                                if #key_touches_child {
+                                    if let Some(&(value, _ts, false,)) = self.#field_ident.get(&__key) {
+                                        f(uf.#out_uf.find_imm(value));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    extras.extend(quote! {
+                        #[allow(dead_code)]
+                        #[inline]
+                        pub(crate) fn is_key_live(&self, key: &(#(#key_ty,)*)) -> bool {
+                            self.#field_ident.contains_key(key)
+                        }
+                        #[allow(dead_code)]
+                        pub(crate) fn for_each_live_enode_of_root(
+                            &self,
+                            root: #out_ty,
+                            uf: &Unification,
+                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                        ) {
+                            for __key in self.child_parents.iter(root.0) {
+                                if let Some(&(value, _ts,)) = self.#field_ident.get(&__key) {
+                                    if uf.#out_uf.find_imm(value) == root {
+                                        let (#(#key_ident,)*) = __key;
+                                        f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
+                                    }
+                                }
+                            }
+                        }
+                        #[allow(dead_code, unused_variables)]
+                        pub(crate) fn for_each_parent_root_of(
+                            &self,
+                            child_raw: u32,
+                            uf: &Unification,
+                            mut f: impl FnMut(#out_ty),
+                        ) {
+                            for __key in self.child_parents.iter(child_raw) {
+                                let (#(#key_ident,)*) = __key;
+                                if #key_touches_child {
+                                    if let Some(&(value, _ts,)) = self.#field_ident.get(&__key) {
+                                        f(uf.#out_uf.find_imm(value));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
 
             (
                 update_begin,
@@ -2611,6 +3261,9 @@ fn codegen_update_and_extras(
                             deletes: &mut Vec<(#k_ty,)>,
                             uf: &mut Unification,
                         ) -> bool {
+                            if !deletes.is_empty() {
+                                self.cp_touch();
+                            }
                             let mut any = false;
                             for (x0,) in deletes.drain(..) {
                                 self.pending_deletes.push((uf.#k_uf.find(x0),));
@@ -2810,6 +3463,9 @@ fn codegen_update_and_extras(
                             deletes: &mut Vec<(#(#col_ty,)*)>,
                             uf: &mut Unification,
                         ) -> bool {
+                            if !deletes.is_empty() {
+                                self.cp_touch();
+                            }
                             let mut any = false;
                             for (#(#columns,)*) in deletes.drain(..) {
                                 self.pending_deletes.push((#(#cols_find,)*));
@@ -2896,16 +3552,25 @@ fn codegen_update_and_extras(
             #[allow(unreachable_code, unused_variables, clippy::panic, clippy::unwrap_used)]
             #[inline(never)]
             fn update_begin(&mut self, insertions: &[Self::Row], uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) {
+                if !insertions.is_empty() {
+                    self.cp_touch();
+                }
                 #update_begin_impl
             }
             #[allow(unused_variables, clippy::unwrap_used)]
             #[inline(never)]
             fn update(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) -> bool {
+                if !(#no_fresh_uprooted) {
+                    self.cp_touch();
+                }
                 #update_impl
             }
             #[allow(unused_variables, clippy::unwrap_used)]
             #[inline(never)]
             fn update_finalize(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) {
+                if self.dirty || !insertions.is_empty() || !(#no_fresh_uprooted) {
+                    self.cp_touch();
+                }
                 #agg_src_reset
                 #update_finalize_impl
                 #agg_src_mark

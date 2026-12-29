@@ -95,6 +95,7 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
     let mut table_is_analysis_source: TVec<RelationId, bool> = tvec![false; non_new_relations];
     let mut table_is_aggregate_target: TVec<RelationId, bool> = tvec![false; non_new_relations];
     let mut table_is_aggregate_source: TVec<RelationId, bool> = tvec![false; non_new_relations];
+    let mut table_is_best_source: TVec<RelationId, bool> = tvec![false; non_new_relations];
     for analysis in &theory.analyses {
         table_is_analysis_target[analysis.analysis_rel] = true;
         for hook in &analysis.hooks {
@@ -111,6 +112,26 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
     for agg in &theory.aggregates {
         table_is_aggregate_target[agg.target_rel] = true;
         table_is_aggregate_source[agg.source_rel] = true;
+    }
+    for best in &theory.best_enodes {
+        if let Some(a) = best.analysis_rel {
+            table_is_analysis_target[a] = true;
+        }
+        for &(_, best_rel) in &best.best_rels {
+            table_is_aggregate_target[best_rel] = true;
+        }
+        for (rel_id, rel) in theory.relations.iter_enumerate() {
+            if matches!(rel.kind, hir::RelationTy::Table)
+                && rel.extract_cost.is_some()
+                && rel.implicit_rules.len() == 1
+                && let Some(im) = rel.implicit_rules.iter().next()
+                && im.out.len() == 1
+                && let Some(&out_col) = im.out.keys().next()
+                && rel.columns[out_col] == best.sort
+            {
+                table_is_best_source[rel_id] = true;
+            }
+        }
     }
     for rule in &theory.symbolic_rules {
         for &(rel, _) in &rule.subsume {
@@ -208,6 +229,7 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                     table_is_analysis_source[relation_id],
                     table_is_aggregate_target[relation_id],
                     table_is_aggregate_source[relation_id],
+                    table_is_best_source[relation_id],
                     relation.commutative,
                     relation.bound_slots.clone(),
                 );
@@ -282,6 +304,7 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
         analyses: theory.analyses.clone(),
         confluents: theory.confluents.clone(),
         aggregates: theory.aggregates.clone(),
+        best_enodes: theory.best_enodes.clone(),
         relations: lir_relations,
         global_variable_types: theory.global_types.clone(),
         named_globals: theory.named_globals.clone(),

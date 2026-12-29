@@ -31,6 +31,7 @@ pub(crate) struct Theory {
     pub(crate) analyses: Vec<lir::AnalysisSpec>,
     pub(crate) confluents: Vec<lir::ConfluentSpec>,
     pub(crate) aggregates: Vec<lir::AggregateSpec>,
+    pub(crate) best_enodes: Vec<lir::BestEnodeSpec>,
 
     pub(crate) symbolic_rules: Vec<SymbolicRule>,
     pub(crate) rulesets: Vec<&'static str>,
@@ -1730,6 +1731,16 @@ impl Theory {
             relations_to_keep[agg.target_rel] = true;
             relations_to_keep[agg.source_rel] = true;
         }
+        for best in &self.best_enodes {
+            types_to_keep[best.sort] = true;
+            if let Some(a) = best.analysis_rel {
+                relations_to_keep[a] = true;
+            }
+            for &(ctor_rel, best_rel) in &best.best_rels {
+                relations_to_keep[ctor_rel] = true;
+                relations_to_keep[best_rel] = true;
+            }
+        }
         let mut fixpoint = false;
         while !fixpoint {
             fixpoint = true;
@@ -1887,6 +1898,19 @@ impl Theory {
                 op: a.op,
             })
             .collect();
+        self.best_enodes = mem::take(&mut self.best_enodes)
+            .into_iter()
+            .map(|b| lir::BestEnodeSpec {
+                sort: remap_types[b.sort].unwrap(),
+                analysis_rel: b.analysis_rel.map(|a| remap_relations[a].unwrap()),
+                cost_fn: b.cost_fn,
+                best_rels: b
+                    .best_rels
+                    .into_iter()
+                    .map(|(c, br)| (remap_relations[c].unwrap(), remap_relations[br].unwrap()))
+                    .collect(),
+            })
+            .collect();
         self.relations = TVec::from_iter_ordered(self.relations.into_iter_enumerate().filter_map(
             |(relation_id, mut relation)| {
                 remap_relations[relation_id].map(|new_relation_id| {
@@ -1962,6 +1986,7 @@ mod debug_print {
                     analyses: _,
                     confluents: _,
                     aggregates: _,
+                    best_enodes: _,
                     symbolic_rules,
                     rulesets,
                     confluent_rulesets: _,

@@ -311,6 +311,15 @@ fn codegen_analysis_propagate(
     if theory.analyses.is_empty() {
         return quote! {};
     }
+    let best_analysis_sorts: BTreeMap<crate::ids::RelationId, Vec<TypeId>> = {
+        let mut m: BTreeMap<crate::ids::RelationId, Vec<TypeId>> = BTreeMap::new();
+        for b in &theory.best_enodes {
+            if let Some(ar) = b.analysis_rel {
+                m.entry(ar).or_default().push(b.sort);
+            }
+        }
+        m
+    };
     let multi_analysis = theory.analyses.len() > 1;
     let mut blocks = TokenStream::new();
     let mut all_source_vars = Vec::new();
@@ -325,6 +334,18 @@ fn codegen_analysis_propagate(
         let sort_uf = ident::type_uf(sort_type);
         let record_tightened = confluent_analysis_rels.contains(&analysis.analysis_rel);
         let tightened_out_var = format_ident!("__confluent_tightened_{}", analysis.analysis_rel.0);
+        let best_dirty_fields: Vec<syn::Ident> = best_analysis_sorts
+            .get(&analysis.analysis_rel)
+            .into_iter()
+            .flatten()
+            .map(|&s| {
+                use heck::ToSnakeCase as _;
+                format_ident!(
+                    "best_analysis_dirty_{}",
+                    theory.types[s].name.to_snake_case()
+                )
+            })
+            .collect();
 
         let mut pending_inits = Vec::new();
         let mut pass1_hooks = Vec::new();
@@ -476,6 +497,7 @@ fn codegen_analysis_propagate(
                 );
                 if __changed {
                     __pass1_progress = true;
+                    #(self.#best_dirty_fields.push(#out_raw_expr);)*
                 }
                 if __tightened {
                     self.#analysis_var.tightened_keys.push(#out_raw_expr);
@@ -510,13 +532,16 @@ fn codegen_analysis_propagate(
 
             if !sort_key_exprs.is_empty() {
                 let pass2_apply = wrap_call(quote! {
-                    let (_, __tightened) = self.#analysis_var.set_analysis(
+                    let (__changed, __tightened) = self.#analysis_var.set_analysis(
                         #out_raw_expr,
                         __val,
                         &mut self.uf,
                         ctx,
                         self.latest_timestamp,
                     );
+                    if __changed {
+                        #(self.#best_dirty_fields.push(#out_raw_expr);)*
+                    }
                     if __tightened {
                         self.#analysis_var.tightened_keys.push(#out_raw_expr);
                     }
@@ -562,10 +587,23 @@ fn codegen_analysis_propagate(
             quote! { *__k = self.uf.#sort_uf.find(*__k); }
         };
         let pass2_block = if pass2_hooks.is_empty() {
-            if record_tightened {
+            let record_best = if !best_dirty_fields.is_empty() {
+                quote! {
+                    #(self.#best_dirty_fields.push(#canon_tightened_k);)*
+                }
+            } else {
+                quote! {}
+            };
+            if record_tightened || !best_dirty_fields.is_empty() {
+                let rec_conf = if record_tightened {
+                    quote! { #tightened_out_var.push(#canon_tightened_k); }
+                } else {
+                    quote! {}
+                };
                 quote! {
                     for __k in self.#analysis_var.tightened_keys.drain(..) {
-                        #tightened_out_var.push(#canon_tightened_k);
+                        #rec_conf
+                        #record_best
                     }
                 }
             } else {
@@ -576,6 +614,9 @@ fn codegen_analysis_propagate(
                 quote! { #tightened_out_var.extend_from_slice(&__tightened); }
             } else {
                 quote! {}
+            };
+            let record_best_stmt = quote! {
+                #(self.#best_dirty_fields.extend_from_slice(&__tightened);)*
             };
             quote! {
                 let __tightened_contains = |keys: &[#sort_raw_ty], target: #sort_raw_ty| -> bool {
@@ -596,6 +637,7 @@ fn codegen_analysis_propagate(
                     __tightened.sort_unstable();
                     __tightened.dedup();
                     #record_stmt
+                    #record_best_stmt
                     #(#pass2_hooks)*
                 }
                 self.#analysis_var.tightened_keys.clear();
@@ -987,6 +1029,466 @@ fn codegen_confluent_propagate(theory: &Theory) -> (TokenStream, TokenStream) {
     (snapshot_stmts, body)
 }
 
+fn codegen_best_enode_propagate(theory: &Theory) -> TokenStream {
+    if theory.best_enodes.is_empty() {
+        return quote! {};
+    }
+    use heck::ToSnakeCase as _;
+    let has_ctx = theory.context_ty.is_some();
+    let mut blocks = TokenStream::new();
+
+    for spec in &theory.best_enodes {
+        let sort_ty_data = &theory.types[spec.sort];
+        let sort_is_slotted = sort_ty_data.is_slotted();
+        let sort_snake = sort_ty_data.name.to_snake_case();
+        let sort_ty = ident::type_ty(sort_ty_data);
+        let sort_raw_ty = ident::type_raw_ty(sort_ty_data);
+        let sort_uf = ident::type_uf(sort_ty_data);
+        let sort_enode_ty = ident::sort_enode_ty(sort_ty_data);
+        let for_each_since_fn = format_ident!("{}_since", ident::sort_for_each_enode(sort_ty_data));
+
+        let best_field = format_ident!("best_{sort_snake}");
+        let skip_best_field = format_ident!("skip_best_{sort_snake}");
+        let prev_ts_field = format_ident!("best_{sort_snake}_prev_ts");
+        let uproot_cursor_field = format_ident!("best_{sort_snake}_uproot_cursor");
+        let analysis_dirty_field = format_ident!("best_analysis_dirty_{sort_snake}");
+        let best_undo_field = format_ident!("best_{sort_snake}_undo");
+
+        // Collect all extractable single-output constructors producing `spec.sort`.
+        let mut ctor_vars: Vec<syn::Ident> = Vec::new();
+        let mut dirty_ctor_vars: Vec<syn::Ident> = Vec::new();
+        let mut live_match_arms: Vec<TokenStream> = Vec::new();
+        let mut default_cost_arms: Vec<TokenStream> = Vec::new();
+        for rel in &theory.relations {
+            let Some(rel) = rel.as_ref() else { continue };
+            let RelationKind::Table {
+                index_to_info,
+                extract_cost: Some(ec),
+                can_subsume,
+                can_delete,
+                ..
+            } = &rel.kind
+            else {
+                continue;
+            };
+            let Some((key_columns, out_col)) = index_to_info.iter().find_map(|info| match info {
+                IndexInfo::Fd {
+                    key_columns,
+                    value_columns,
+                    ..
+                } if value_columns.len() == 1 => {
+                    Some((key_columns, *value_columns.keys().next().unwrap()))
+                }
+                _ => None,
+            }) else {
+                continue;
+            };
+            if rel.columns[out_col] != spec.sort {
+                continue;
+            }
+            let ctor_var = ident::rel_var(rel);
+            let rel_enode_ty = ident::rel_enode_ty(rel);
+            let pat_vars: Vec<syn::Ident> =
+                key_columns.iter().copied().map(ident::column).collect();
+            ctor_vars.push(ctor_var.clone());
+            if *can_subsume || *can_delete {
+                dirty_ctor_vars.push(ctor_var.clone());
+            }
+            live_match_arms.push(quote! {
+                #sort_enode_ty::#rel_enode_ty(#(#pat_vars,)*) => {
+                    self.#ctor_var.is_key_live(&(#(#pat_vars,)*))
+                }
+            });
+            default_cost_arms.push(quote! {
+                #sort_enode_ty::#rel_enode_ty(..) => #ec,
+            });
+        }
+
+        let find_root_raw = |raw_expr: TokenStream| {
+            if sort_is_slotted {
+                quote! { self.uf.#sort_uf.find_root_imm(#sort_raw_ty(#raw_expr)).0 }
+            } else {
+                quote! { self.uf.#sort_uf.find_imm(#sort_raw_ty(#raw_expr)).0 }
+            }
+        };
+        let find_raw_root = |raw_id_expr: TokenStream| {
+            if sort_is_slotted {
+                quote! { self.uf.#sort_uf.find_root_imm(#raw_id_expr).0 }
+            } else {
+                quote! { self.uf.#sort_uf.find_imm(#raw_id_expr).0 }
+            }
+        };
+        let find_val_root = |val_expr: TokenStream| {
+            if sort_is_slotted {
+                quote! { self.uf.#sort_uf.find_root_imm(#val_expr.id).0 }
+            } else {
+                quote! { self.uf.#sort_uf.find_imm(#val_expr).0 }
+            }
+        };
+
+        let find_root_u = find_root_raw(quote!(__u));
+        let find_root_r = find_root_raw(quote!(__r));
+        let find_val_r = find_val_root(quote!(__val));
+        let find_dr_r = find_raw_root(quote!(__dr));
+        let find_ar_r = find_raw_root(quote!(__ar));
+        let find_c_r = find_raw_root(quote!(__c));
+
+        let slot_map_valid_check = if sort_is_slotted {
+            quote! {
+                && __old_val.map == self.uf.#sort_uf.live_slots(#sort_raw_ty(__r))
+                && !__old_node.has_dangling_slot(&self.uf.slots, __old_val.map)
+            }
+        } else {
+            quote! {}
+        };
+        let cand_dangling_skip = if sort_is_slotted {
+            quote! {
+                if __node.has_dangling_slot(&self.uf.slots, __val.map) {
+                    return;
+                }
+            }
+        } else {
+            quote! {}
+        };
+
+        let node_cost_code = |val_expr: TokenStream,
+                              node_expr: TokenStream,
+                              root_u32: TokenStream| {
+            if let Some(cost_fn_str) = spec.cost_fn {
+                let cost_fn_tok: TokenStream =
+                    cost_fn_str.parse().expect("valid best-enode cost fn path");
+                match (spec.analysis_rel, has_ctx) {
+                    (Some(arel), true) => {
+                        let a_var = ident::rel_var(theory.relations[arel].as_ref().unwrap());
+                        quote! {
+                            #cost_fn_tok(#val_expr, #node_expr, self.#a_var.get_analysis(#sort_raw_ty(#root_u32)), &*ctx)
+                        }
+                    }
+                    (Some(arel), false) => {
+                        let a_var = ident::rel_var(theory.relations[arel].as_ref().unwrap());
+                        quote! {
+                            #cost_fn_tok(#val_expr, #node_expr, self.#a_var.get_analysis(#sort_raw_ty(#root_u32)))
+                        }
+                    }
+                    (None, true) => quote! {
+                        #cost_fn_tok(#val_expr, #node_expr, &*ctx)
+                    },
+                    (None, false) => quote! {
+                        #cost_fn_tok(#val_expr, #node_expr)
+                    },
+                }
+            } else {
+                quote! {
+                    match #node_expr {
+                        #(#default_cost_arms)*
+                    }
+                }
+            }
+        };
+        let old_node_cost = node_cost_code(quote!(__old_val), quote!(__old_node), quote!(__r));
+        let cand_node_cost = node_cost_code(quote!(__val), quote!(__node), quote!(__r));
+
+        // Companion `:best` relation diff buffers and match arms
+        let mut buf_inits: Vec<TokenStream> = Vec::new();
+        let mut rem_arms: Vec<TokenStream> = Vec::new();
+        let mut add_arms: Vec<TokenStream> = Vec::new();
+        let mut apply_calls: Vec<TokenStream> = Vec::new();
+
+        for (idx, &(ctor_id, best_id)) in spec.best_rels.iter().enumerate() {
+            let ctor_rel = theory.relations[ctor_id].as_ref().unwrap();
+            let best_rel = theory.relations[best_id].as_ref().unwrap();
+            let best_rel_var = ident::rel_var(best_rel);
+            let best_rel_ty = ident::rel_ty(best_rel);
+            let rel_enode_ty = ident::rel_enode_ty(ctor_rel);
+            let rem_buf = format_ident!("__best_rem_{sort_snake}_{idx}");
+            let add_buf = format_ident!("__best_add_{sort_snake}_{idx}");
+
+            let RelationKind::Table { index_to_info, .. } = &ctor_rel.kind else {
+                panic!("best ctor must be a table");
+            };
+            let key_columns = index_to_info
+                .iter()
+                .find_map(|info| match info {
+                    IndexInfo::Fd {
+                        key_columns,
+                        value_columns,
+                        ..
+                    } if value_columns.len() == 1 => Some(key_columns),
+                    _ => None,
+                })
+                .expect("best ctor must have single-output FD");
+            let pat_vars: Vec<syn::Ident> =
+                key_columns.iter().copied().map(ident::column).collect();
+
+            buf_inits.push(quote! {
+                let mut #rem_buf: Vec<<#best_rel_ty as Relation>::Row> = Vec::new();
+                let mut #add_buf: Vec<<#best_rel_ty as Relation>::Row> = Vec::new();
+            });
+            rem_arms.push(quote! {
+                #sort_enode_ty::#rel_enode_ty(#(#pat_vars,)*) => {
+                    #rem_buf.push((#(#pat_vars,)* __ov,));
+                }
+            });
+            add_arms.push(quote! {
+                #sort_enode_ty::#rel_enode_ty(#(#pat_vars,)*) => {
+                    #add_buf.push((#(#pat_vars,)* __nv,));
+                }
+            });
+            apply_calls.push(quote! {
+                __best_any_changed |= self.#best_rel_var.apply_best_diff(
+                    &#rem_buf,
+                    &#add_buf,
+                    &mut self.uf,
+                    self.latest_timestamp,
+                );
+            });
+        }
+
+        let diff_flush = if spec.best_rels.is_empty() {
+            quote! {}
+        } else {
+            quote! {
+                #(#buf_inits)*
+                for (__r, __old_opt) in __touched_old {
+                    let __new_opt = self.#best_field[__r as usize].map(|(_, v, n)| (v, n));
+                    if __old_opt == __new_opt {
+                        continue;
+                    }
+                    if let Some((__ov, __on)) = __old_opt {
+                        match __on {
+                            #(#rem_arms)*
+                            #[allow(unreachable_patterns)]
+                            _ => {}
+                        }
+                    }
+                    if let Some((__nv, __nn)) = __new_opt {
+                        match __nn {
+                            #(#add_arms)*
+                            #[allow(unreachable_patterns)]
+                            _ => {}
+                        }
+                    }
+                }
+                #(#apply_calls)*
+            }
+        };
+
+        blocks.extend(quote! {
+            if self.#skip_best_field {
+                #(
+                    self.#dirty_ctor_vars.best_dirty_roots.clear();
+                )*
+                self.#analysis_dirty_field.clear();
+            } else {
+                let __uf_len = self.uf.#sort_uf.len();
+                if self.#best_field.len() < __uf_len {
+                    self.#best_field.resize(__uf_len, None);
+                }
+                let __prev_ts = self.#prev_ts_field;
+                let __uproot_cursor = self.#uproot_cursor_field;
+                let __uprooted_end = self.uf.#sort_uf.total_uprooted();
+                let mut __dirty_roots: Vec<u32> = Vec::new();
+                let mut __touched_old: runtime::HashMap<u32, Option<(#sort_ty, #sort_enode_ty)>> =
+                    runtime::HashMap::default();
+
+                if __uprooted_end > __uproot_cursor {
+                    let __uprooted_ids: Vec<u32> = self.uf.#sort_uf.uprooted_since(__uproot_cursor).to_vec();
+                    for __u in __uprooted_ids {
+                        let __r = #find_root_u;
+                        if __r != __u {
+                            if let Some(__old) = self.#best_field[__u as usize].take() {
+                                if !self.cp_stack.is_empty() {
+                                    self.#best_undo_field.push((__u, Some(__old)));
+                                }
+                                __touched_old.entry(__u).or_insert(Some((__old.1, __old.2)));
+                            }
+                        }
+                        __dirty_roots.push(__r);
+                        #(
+                            self.#ctor_vars.for_each_parent_root_of(__r, &self.uf, |__pr| {
+                                __dirty_roots.push(__pr.0);
+                            });
+                        )*
+                    }
+                }
+
+                self.#for_each_since_fn(__prev_ts, |__val, _| {
+                    __dirty_roots.push(#find_val_r);
+                });
+
+                #(
+                    for __dr in self.#dirty_ctor_vars.best_dirty_roots.drain(..) {
+                        __dirty_roots.push(#find_dr_r);
+                    }
+                )*
+
+                for __ar in self.#analysis_dirty_field.drain(..) {
+                    __dirty_roots.push(#find_ar_r);
+                }
+
+                if !__dirty_roots.is_empty() {
+                    __dirty_roots.sort_unstable();
+                    __dirty_roots.dedup();
+
+                    let mut __invalidated: Vec<u32> = Vec::new();
+                    let mut __child_buf: Vec<#sort_raw_ty> = Vec::with_capacity(8);
+
+                    for &__r in &__dirty_roots {
+                        if let Some((__old_cost, __old_val, __old_node)) = self.#best_field[__r as usize] {
+                            let __still_live = (match __old_node {
+                                #(#live_match_arms)*
+                            }) #slot_map_valid_check;
+                            let __needs_inval = if !__still_live {
+                                true
+                            } else {
+                                let __base = #old_node_cost;
+                                if __base == u64::MAX {
+                                    true
+                                } else {
+                                    __old_node.same_sort_children(&mut __child_buf);
+                                    let mut __sum = __base;
+                                    let mut __ok = true;
+                                    for &__c in &__child_buf {
+                                        let __cr = #find_c_r;
+                                        if __cr == __r || __cr != __c.0 {
+                                            __ok = false;
+                                            break;
+                                        }
+                                        if let Some((__cc, _, _)) = self.#best_field[__cr as usize] {
+                                            __sum = __sum.saturating_add(__cc);
+                                        } else {
+                                            __ok = false;
+                                            break;
+                                        }
+                                    }
+                                    !__ok || __sum > __old_cost
+                                }
+                            };
+                            if __needs_inval {
+                                if !self.cp_stack.is_empty() {
+                                    self.#best_undo_field.push((__r, self.#best_field[__r as usize]));
+                                }
+                                __touched_old.entry(__r).or_insert(Some((__old_val, __old_node)));
+                                self.#best_field[__r as usize] = None;
+                                __invalidated.push(__r);
+                            }
+                        }
+                    }
+
+                    let mut __inv_idx = 0usize;
+                    while __inv_idx < __invalidated.len() {
+                        let __dead = __invalidated[__inv_idx];
+                        __inv_idx += 1;
+                        #(
+                            self.#ctor_vars.for_each_parent_root_of(__dead, &self.uf, |__pr| {
+                                let __p = __pr.0;
+                                if let Some((_, __pval, __pnode)) = self.#best_field[__p as usize] {
+                                    __pnode.same_sort_children(&mut __child_buf);
+                                    if __child_buf.iter().any(|&__c| #find_c_r == __dead) {
+                                        if !self.cp_stack.is_empty() {
+                                            self.#best_undo_field.push((__p, self.#best_field[__p as usize]));
+                                        }
+                                        __touched_old.entry(__p).or_insert(Some((__pval, __pnode)));
+                                        self.#best_field[__p as usize] = None;
+                                        __invalidated.push(__p);
+                                        __dirty_roots.push(__p);
+                                    }
+                                }
+                            });
+                        )*
+                    }
+
+                    let mut __in_worklist: Vec<bool> = vec![false; __uf_len];
+                    let mut __worklist: std::collections::VecDeque<u32> =
+                        std::collections::VecDeque::new();
+                    for __r in __dirty_roots {
+                        if !__in_worklist[__r as usize] {
+                            __in_worklist[__r as usize] = true;
+                            __worklist.push_back(__r);
+                        }
+                    }
+
+                    while let Some(__r) = __worklist.pop_front() {
+                        __in_worklist[__r as usize] = false;
+                        if #find_root_r != __r {
+                            continue;
+                        }
+                        let __prev = self.#best_field[__r as usize];
+                        let mut __cand: Option<(u64, #sort_ty, #sort_enode_ty)> = __prev;
+                        let __root_id = #sort_raw_ty(__r);
+                        #(
+                            self.#ctor_vars.for_each_live_enode_of_root(__root_id, &self.uf, |__val, __node| {
+                                #cand_dangling_skip
+                                let __base = #cand_node_cost;
+                                if __base == u64::MAX {
+                                    return;
+                                }
+                                __node.same_sort_children(&mut __child_buf);
+                                let mut __sum = __base;
+                                for &__c in &__child_buf {
+                                    let __cr = #find_c_r;
+                                    if __cr == __r {
+                                        return;
+                                    }
+                                    let Some((__cc, _, _)) = self.#best_field[__cr as usize] else {
+                                        return;
+                                    };
+                                    __sum = __sum.saturating_add(__cc);
+                                }
+                                let __better = match __cand {
+                                    None => true,
+                                    Some((__old_c, _, __old_n)) => {
+                                        __sum < __old_c || (__sum == __old_c && __node < __old_n)
+                                    }
+                                };
+                                if __better {
+                                    __cand = Some((__sum, __val, __node));
+                                }
+                            });
+                        )*
+                        if __cand != __prev {
+                            if !self.cp_stack.is_empty() {
+                                self.#best_undo_field.push((__r, __prev));
+                            }
+                            __touched_old
+                                .entry(__r)
+                                .or_insert_with(|| __prev.map(|(_, v, n)| (v, n)));
+                            self.#best_field[__r as usize] = __cand;
+                            let __improved = match (__prev, __cand) {
+                                (None, Some(_)) => true,
+                                (Some((__oc, _, _)), Some((__nc, _, _))) => __nc < __oc,
+                                _ => false,
+                            };
+                            if __improved {
+                                #(
+                                    self.#ctor_vars.for_each_parent_root_of(__r, &self.uf, |__pr| {
+                                        let __p = __pr.0;
+                                        if !__in_worklist[__p as usize] {
+                                            __in_worklist[__p as usize] = true;
+                                            __worklist.push_back(__p);
+                                        }
+                                    });
+                                )*
+                            }
+                        }
+                    }
+                }
+
+                self.#prev_ts_field = self.latest_timestamp;
+                self.#uproot_cursor_field = __uprooted_end;
+
+                #diff_flush
+            }
+        });
+    }
+
+    quote! {
+        let mut __best_any_changed = false;
+        #blocks
+        changed |= __best_any_changed;
+    }
+}
+
 fn codegen_aggregate_propagate(theory: &Theory) -> TokenStream {
     if theory.aggregates.is_empty() {
         return quote! {};
@@ -1124,58 +1626,109 @@ fn codegen_aggregate_propagate(theory: &Theory) -> TokenStream {
                 }
             }
             crate::lir::AggregateOp::TopK {
-                item_col,
-                score_col,
+                item_cols,
+                score_cols,
                 k,
                 min_score,
+                ascending,
             } => {
-                let item_ty_data = &theory.types[src_rel.columns[*item_col]];
-                let item_id = ident::column(*item_col);
-                let score_ty = ident::type_ty(&theory.types[src_rel.columns[*score_col]]);
-                let score_id = ident::column(*score_col);
-                let item_group_ty = if item_ty_data.is_slotted() {
-                    ident::type_raw_ty(item_ty_data)
+                use heck::ToSnakeCase as _;
+                let agg_snake = dst_rel.name.to_snake_case();
+                let limit_field = format_ident!("agg_limit_{agg_snake}");
+                let min_score_field = format_ident!("agg_min_score_{agg_snake}");
+                let item_group_tys: Vec<TokenStream> = item_cols
+                    .iter()
+                    .map(|&c| {
+                        let ty = &theory.types[src_rel.columns[c]];
+                        if ty.is_slotted() {
+                            ident::type_raw_ty(ty)
+                        } else {
+                            ident::type_ty(ty)
+                        }
+                    })
+                    .collect();
+                let item_extracts: Vec<TokenStream> = item_cols
+                    .iter()
+                    .map(|&c| {
+                        let id = ident::column(c);
+                        let ty = &theory.types[src_rel.columns[c]];
+                        if ty.is_slotted() {
+                            quote! { #id.id }
+                        } else {
+                            quote! { #id }
+                        }
+                    })
+                    .collect();
+                let item_unpacked: Vec<syn::Ident> = (0..item_cols.len())
+                    .map(|i| format_ident!("__ai_{i}"))
+                    .collect();
+                let item_reconstructs: Vec<TokenStream> = item_cols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| {
+                        let iv = &item_unpacked[i];
+                        let ty = &theory.types[src_rel.columns[c]];
+                        if ty.is_slotted() {
+                            let uf = ident::type_uf(ty);
+                            quote! { runtime::Applied::new(#iv, self.uf.#uf.live_slots(#iv)) }
+                        } else {
+                            quote! { #iv }
+                        }
+                    })
+                    .collect();
+                let score_tys: Vec<TokenStream> = score_cols
+                    .iter()
+                    .map(|&c| ident::type_ty(&theory.types[src_rel.columns[c]]))
+                    .collect();
+                let score_ids: Vec<syn::Ident> =
+                    score_cols.iter().copied().map(ident::column).collect();
+                let first_score_id = &score_ids[0];
+                let first_score_is_i64 = theory.types[src_rel.columns[score_cols[0]]].name == "i64";
+                let min_filter = if first_score_is_i64 {
+                    let default_min = match min_score {
+                        Some(m) => quote! { Some(#m) },
+                        None => quote! { None },
+                    };
+                    quote! {
+                        if let Some(__min_s) = self.#min_score_field.unwrap_or(#default_min) {
+                            if #first_score_id < __min_s {
+                                continue;
+                            }
+                        }
+                    }
                 } else {
-                    ident::type_ty(item_ty_data)
+                    quote! {}
                 };
-                let item_extract = if item_ty_data.is_slotted() {
-                    quote! { #item_id.id }
+                let cmp_expr = if *ascending {
+                    quote! { a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)) }
                 } else {
-                    quote! { #item_id }
-                };
-                let item_reconstruct = if item_ty_data.is_slotted() {
-                    let uf = ident::type_uf(item_ty_data);
-                    quote! { runtime::Applied::new(__item, self.uf.#uf.live_slots(__item)) }
-                } else {
-                    quote! { __item }
-                };
-                let min_filter = match min_score {
-                    Some(m) => quote! { if #score_id < #m { continue; } },
-                    None => quote! {},
+                    quote! { b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)) }
                 };
                 quote! {
+                    let __k_limit = self.#limit_field.unwrap_or(#k);
                     let mut __groups: std::collections::BTreeMap<
                         (#(#key_group_tys,)*),
-                        Vec<(#score_ty, #item_group_ty)>
+                        Vec<((#(#score_tys,)*), (#(#item_group_tys,)*))>
                     > = std::collections::BTreeMap::new();
                     for (#(#src_cols,)*) in self.#src_var.iter_all() {
                         #min_filter
                         __groups
                             .entry((#(#key_group_exprs,)*))
                             .or_default()
-                            .push((#score_id, #item_extract));
+                            .push(((#(#score_ids,)*), (#(#item_extracts,)*)));
                     }
                     let mut __agg_rows = Vec::new();
                     for ((#(#key_unpacked,)*), mut __cands) in __groups {
-                        __cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                        let mut __taken: Vec<#item_group_ty> = Vec::with_capacity(#k);
+                        __cands.sort_unstable_by(|a, b| #cmp_expr);
+                        let mut __taken: Vec<(#(#item_group_tys,)*)> = Vec::with_capacity(__k_limit);
                         for (_, __item) in __cands {
-                            if __taken.len() >= #k {
+                            if __taken.len() >= __k_limit {
                                 break;
                             }
                             if !__taken.contains(&__item) {
                                 __taken.push(__item);
-                                __agg_rows.push((#(#key_reconstructed,)* #item_reconstruct,));
+                                let (#(#item_unpacked,)*) = __item;
+                                __agg_rows.push((#(#key_reconstructed,)* #(#item_reconstructs,)*));
                             }
                         }
                     }
@@ -1183,12 +1736,27 @@ fn codegen_aggregate_propagate(theory: &Theory) -> TokenStream {
             }
         };
 
-        blocks.extend(quote! {
-            if self.#src_var.changed_last_tick() {
-                #build_rows
-                __agg_any_changed |= self.#dst_var.sync_aggregate_rows(__agg_rows, self.latest_timestamp);
+        let force_check = if matches!(agg.op, crate::lir::AggregateOp::TopK { .. }) {
+            use heck::ToSnakeCase as _;
+            let agg_snake = dst_rel.name.to_snake_case();
+            let force_field = format_ident!("agg_force_sync_{agg_snake}");
+            quote! {
+                let __forced = std::mem::take(&mut self.#force_field);
+                if self.#src_var.changed_last_tick() || __forced {
+                    #build_rows
+                    __agg_any_changed |= self.#dst_var.sync_aggregate_rows(__agg_rows, self.latest_timestamp);
+                }
             }
-        });
+        } else {
+            quote! {
+                if self.#src_var.changed_last_tick() {
+                    #build_rows
+                    __agg_any_changed |= self.#dst_var.sync_aggregate_rows(__agg_rows, self.latest_timestamp);
+                }
+            }
+        };
+
+        blocks.extend(force_check);
     }
 
     quote! {
@@ -1277,19 +1845,30 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     let mut next_shard: usize = 0;
     let mut inline_theory_methods: Vec<TokenStream> = Vec::new();
 
-    let default_ruleset_early_skip = trigger_condition(
+    let default_ruleset_early_skip_cond = trigger_condition(
         &theory.rule_tries,
         &theory.rule_variables,
         theory,
         &global_variables_map,
-    )
-    .map_or_else(
+    );
+    let default_ruleset_early_skip = default_ruleset_early_skip_cond.as_ref().map_or_else(
         || quote! {},
         |cond| {
             quote! {
                 if !(#cond) {
                     self.last_run = self.latest_timestamp;
                     return self.canonicalize(#ctx_arg_sole);
+                }
+            }
+        },
+    );
+    let default_ruleset_capped_early_skip = default_ruleset_early_skip_cond.as_ref().map_or_else(
+        || quote! {},
+        |cond| {
+            quote! {
+                if !(#cond) {
+                    self.last_run = self.latest_timestamp;
+                    return (self.canonicalize(#ctx_arg_sole), false);
                 }
             }
         },
@@ -1309,6 +1888,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 global_variable_types: &theory.global_variable_types,
                 global_idx: &global_variables_map,
                 budgeted: false,
+                check_cap: true,
             }
             .codegen(trie);
             let helper = format_ident!("apply_rules_branch_{idx}");
@@ -1337,6 +1917,11 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 });
                 quote! { self.#helper(since #ctx_arg_pass); }
             };
+            let cap_guard = quote! {
+                if self.match_cap != 0 && self.match_count > self.match_cap {
+                    return;
+                }
+            };
             match trigger_condition(
                 std::slice::from_ref(trie),
                 &theory.rule_variables,
@@ -1344,12 +1929,14 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 &global_variables_map,
             ) {
                 Some(cond) => quote! {
+                    #cap_guard
                     if #cond {
                         #(#branch_deferred)*
                         #invoke
                     }
                 },
                 None => quote! {
+                    #cap_guard
                     #(#branch_deferred)*
                     #invoke
                 },
@@ -1372,6 +1959,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     global_variable_types: &theory.global_variable_types,
                     global_idx: &global_variables_map,
                     budgeted: true,
+                    check_cap: false,
                 }
                 .codegen(trie);
                 let helper = format_ident!("apply_rules_budgeted_branch_{idx}");
@@ -1443,22 +2031,34 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         .map(|(plan, split_tries)| {
             let last_run_field = ident::ruleset_last_run(plan.name);
             let step_fn = ident::ruleset_step(plan.name);
+            let step_capped_fn = format_ident!("{step_fn}_capped");
             let sync_fn = ident::ruleset_sync(plan.name);
             let apply_fn = ident::ruleset_apply(plan.name);
             let ruleset_name = plan.name;
-            let ruleset_early_skip = trigger_condition(
+            let ruleset_early_skip_cond = trigger_condition(
                 &plan.rule_tries,
                 &plan.rule_variables,
                 theory,
                 &global_variables_map,
-            )
-            .map_or_else(
+            );
+            let ruleset_early_skip = ruleset_early_skip_cond.as_ref().map_or_else(
                 || quote! {},
                 |cond| {
                     quote! {
                         if !(#cond) {
                             self.#last_run_field = self.latest_timestamp;
                             return self.canonicalize(#ctx_arg_sole);
+                        }
+                    }
+                },
+            );
+            let ruleset_capped_early_skip = ruleset_early_skip_cond.as_ref().map_or_else(
+                || quote! {},
+                |cond| {
+                    quote! {
+                        if !(#cond) {
+                            self.#last_run_field = self.latest_timestamp;
+                            return (self.canonicalize(#ctx_arg_sole), false);
                         }
                     }
                 },
@@ -1477,6 +2077,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         global_variable_types: &theory.global_variable_types,
                         global_idx: &global_variables_map,
                         budgeted: false,
+                        check_cap: true,
                     }
                     .codegen(trie);
                     let helper = format_ident!("{apply_fn}_branch_{idx}");
@@ -1505,6 +2106,11 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         });
                         quote! { self.#helper(since #ctx_arg_pass); }
                     };
+                    let cap_guard = quote! {
+                        if self.match_cap != 0 && self.match_count > self.match_cap {
+                            return;
+                        }
+                    };
                     match trigger_condition(
                         std::slice::from_ref(trie),
                         &plan.rule_variables,
@@ -1512,12 +2118,14 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         &global_variables_map,
                     ) {
                         Some(cond) => quote! {
+                            #cap_guard
                             if #cond {
                                 #(#branch_deferred)*
                                 #invoke
                             }
                         },
                         None => quote! {
+                            #cap_guard
                             #(#branch_deferred)*
                             #invoke
                         },
@@ -1542,6 +2150,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                             global_variable_types: &theory.global_variable_types,
                             global_idx: &global_variables_map,
                             budgeted: true,
+                            check_cap: false,
                         }
                         .codegen(trie);
                         let helper = format_ident!("{apply_budgeted_fn}_branch_{idx}");
@@ -1689,6 +2298,23 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     self.#apply_fn(since #ctx_arg_pass);
                     self.canonicalize(#ctx_arg_sole)
                 }
+                #[allow(unreachable_pub)]
+                pub fn #step_capped_fn(&mut self, max_matches: usize #ctx_param_decl) -> (bool, bool) {
+                    if runtime::STATS_ENABLED {
+                        *self.stats.ruleset_steps.entry(#ruleset_name).or_insert(0) += 1;
+                    }
+                    let since = self.#last_run_field;
+                    #ruleset_capped_early_skip
+                    self.#last_run_field = self.latest_timestamp;
+                    self.match_cap = max_matches;
+                    self.match_count = 0;
+                    self.#apply_fn(since #ctx_arg_pass);
+                    let hit_cap = max_matches != 0 && self.match_count > max_matches;
+                    self.match_cap = 0;
+                    self.match_count = 0;
+                    let changed = self.canonicalize(#ctx_arg_sole);
+                    (changed, hit_cap)
+                }
                 #[allow(unreachable_pub, unused_variables, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
                 #[inline(never)]
                 pub fn #apply_fn(&mut self, since: TimeStamp #ctx_param_decl) {
@@ -1727,6 +2353,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                         global_variable_types: &theory.global_variable_types,
                         global_idx: &global_variables_map,
                         budgeted: false,
+                        check_cap: false,
                     }
                     .codegen(trie)
                 })
@@ -1859,6 +2486,187 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
 
     let init_strings: Vec<&str> = theory.interner.iter_strings().collect();
 
+    let mut agg_limit_fields: Vec<TokenStream> = Vec::new();
+    let mut agg_force_sync_idents: Vec<syn::Ident> = Vec::new();
+    let mut agg_limit_resets: Vec<TokenStream> = Vec::new();
+    let mut agg_limit_methods: Vec<TokenStream> = Vec::new();
+    let mut agg_cp_field_decls: Vec<TokenStream> = Vec::new();
+    let mut agg_cp_captures: Vec<TokenStream> = Vec::new();
+    let mut agg_cp_restores: Vec<TokenStream> = Vec::new();
+    for agg in &theory.aggregates {
+        if let crate::lir::AggregateOp::TopK { score_cols, .. } = &agg.op {
+            use heck::ToSnakeCase as _;
+            let dst_rel = theory.relations[agg.target_rel].as_ref().unwrap();
+            let src_rel = theory.relations[agg.source_rel].as_ref().unwrap();
+            let agg_snake = dst_rel.name.to_snake_case();
+            let limit_field = format_ident!("agg_limit_{agg_snake}");
+            let min_score_field = format_ident!("agg_min_score_{agg_snake}");
+            let force_field = format_ident!("agg_force_sync_{agg_snake}");
+            let set_limit_fn = format_ident!("set_limit_{agg_snake}");
+            let set_min_score_fn = format_ident!("set_min_score_{agg_snake}");
+            let first_score_is_i64 = theory.types[src_rel.columns[score_cols[0]]].name == "i64";
+            let serde_skip_local = serde_skip();
+            let serde_default_attr = if cfg!(feature = "serde") {
+                quote! { #[serde(default)] }
+            } else {
+                quote! {}
+            };
+            agg_limit_fields.push(quote! {
+                #serde_default_attr
+                #limit_field: Option<usize>,
+                #serde_skip_local
+                #force_field: bool,
+            });
+            agg_cp_field_decls.push(quote! {
+                #limit_field: Option<usize>,
+                #force_field: bool,
+            });
+            agg_cp_captures.push(quote! {
+                #limit_field: self.#limit_field,
+                #force_field: self.#force_field,
+            });
+            agg_cp_restores.push(quote! {
+                self.#limit_field = cp.#limit_field;
+                self.#force_field = cp.#force_field;
+            });
+            agg_limit_resets.push(quote! {
+                self.#limit_field = None;
+                self.#force_field = false;
+            });
+            agg_limit_methods.push(quote! {
+                #[allow(dead_code, unreachable_pub)]
+                pub fn #set_limit_fn(&mut self, k: usize) {
+                    if self.#limit_field != Some(k) {
+                        self.#limit_field = Some(k);
+                        self.#force_field = true;
+                    }
+                }
+            });
+            if first_score_is_i64 {
+                agg_limit_fields.push(quote! {
+                    #serde_default_attr
+                    #min_score_field: Option<Option<i64>>,
+                });
+                agg_cp_field_decls.push(quote! {
+                    #min_score_field: Option<Option<i64>>,
+                });
+                agg_cp_captures.push(quote! {
+                    #min_score_field: self.#min_score_field,
+                });
+                agg_cp_restores.push(quote! {
+                    self.#min_score_field = cp.#min_score_field;
+                });
+                agg_limit_resets.push(quote! {
+                    self.#min_score_field = None;
+                });
+                agg_limit_methods.push(quote! {
+                    #[allow(dead_code, unreachable_pub)]
+                    pub fn #set_min_score_fn(&mut self, min_score: Option<i64>) {
+                        if self.#min_score_field != Some(min_score) {
+                            self.#min_score_field = Some(min_score);
+                            self.#force_field = true;
+                        }
+                    }
+                });
+            }
+            agg_force_sync_idents.push(force_field);
+        }
+    }
+
+    let mut best_enode_fields: Vec<TokenStream> = Vec::new();
+    let mut best_enode_resets: Vec<TokenStream> = Vec::new();
+    let mut best_enode_methods: Vec<TokenStream> = Vec::new();
+    let mut best_cp_field_decls: Vec<TokenStream> = Vec::new();
+    let mut best_cp_captures: Vec<TokenStream> = Vec::new();
+    let mut best_cp_commits: Vec<TokenStream> = Vec::new();
+    let mut best_cp_restores: Vec<TokenStream> = Vec::new();
+    for spec in &theory.best_enodes {
+        use heck::ToSnakeCase as _;
+        let sort_ty_data = &theory.types[spec.sort];
+        let sort_snake = sort_ty_data.name.to_snake_case();
+        let sort_ty = ident::type_ty(sort_ty_data);
+        let sort_raw_ty = ident::type_raw_ty(sort_ty_data);
+        let sort_uf = ident::type_uf(sort_ty_data);
+        let sort_enode_ty = ident::sort_enode_ty(sort_ty_data);
+        let best_field = format_ident!("best_{sort_snake}");
+        let skip_best_field = format_ident!("skip_best_{sort_snake}");
+        let prev_ts_field = format_ident!("best_{sort_snake}_prev_ts");
+        let uproot_cursor_field = format_ident!("best_{sort_snake}_uproot_cursor");
+        let analysis_dirty_field = format_ident!("best_analysis_dirty_{sort_snake}");
+        let best_undo_field = format_ident!("best_{sort_snake}_undo");
+        let cp_len_field = format_ident!("best_{sort_snake}_len");
+        let cp_undo_pos_field = format_ident!("best_{sort_snake}_undo_pos");
+        let accessor_fn = format_ident!("best_{sort_snake}");
+        let set_track_fn = format_ident!("set_track_best_{sort_snake}");
+        let serde_skip_local = serde_skip();
+        let find_root = if sort_ty_data.is_slotted() {
+            quote! { self.uf.#sort_uf.find_root_imm(raw) }
+        } else {
+            quote! { self.uf.#sort_uf.find_imm(raw) }
+        };
+        best_enode_fields.push(quote! {
+            #best_field: Vec<Option<(u64, #sort_ty, #sort_enode_ty)>>,
+            #skip_best_field: bool,
+            #prev_ts_field: TimeStamp,
+            #uproot_cursor_field: usize,
+            #serde_skip_local
+            #analysis_dirty_field: Vec<#sort_raw_ty>,
+            #serde_skip_local
+            #best_undo_field: Vec<(u32, Option<(u64, #sort_ty, #sort_enode_ty)>)>,
+        });
+        best_enode_resets.push(quote! {
+            self.#best_field.clear();
+            self.#prev_ts_field = TimeStamp(0);
+            self.#uproot_cursor_field = 0;
+            self.#analysis_dirty_field.clear();
+            self.#best_undo_field.clear();
+        });
+        best_cp_field_decls.push(quote! {
+            #cp_len_field: usize,
+            #prev_ts_field: TimeStamp,
+            #uproot_cursor_field: usize,
+            #cp_undo_pos_field: usize,
+        });
+        best_cp_captures.push(quote! {
+            #cp_len_field: self.#best_field.len(),
+            #prev_ts_field: self.#prev_ts_field,
+            #uproot_cursor_field: self.#uproot_cursor_field,
+            #cp_undo_pos_field: self.#best_undo_field.len(),
+        });
+        best_cp_commits.push(quote! {
+            self.#best_undo_field.clear();
+        });
+        best_cp_restores.push(quote! {
+            for (__r, __old) in self.#best_undo_field.drain(cp.#cp_undo_pos_field..).rev() {
+                if (__r as usize) < cp.#cp_len_field {
+                    self.#best_field[__r as usize] = __old;
+                }
+            }
+            self.#best_field.truncate(cp.#cp_len_field);
+            self.#prev_ts_field = cp.#prev_ts_field;
+            self.#uproot_cursor_field = cp.#uproot_cursor_field;
+            self.#analysis_dirty_field.clear();
+        });
+        best_enode_methods.push(quote! {
+            #[allow(dead_code, unreachable_pub)]
+            #[inline]
+            pub fn #accessor_fn(&self, raw: #sort_raw_ty) -> Option<(u64, #sort_ty, #sort_enode_ty)> {
+                let r = #find_root;
+                self.#best_field.get(r.0 as usize).copied().flatten()
+            }
+            #[allow(dead_code, unreachable_pub)]
+            #[inline]
+            pub fn #set_track_fn(&mut self, enabled: bool) {
+                if self.#skip_best_field && enabled {
+                    self.#prev_ts_field = TimeStamp(0);
+                    self.#uproot_cursor_field = 0;
+                    self.#best_field.clear();
+                }
+                self.#skip_best_field = !enabled;
+            }
+        });
+    }
+
     let canonicalize = {
         let (relation_ident, delta_row) = theory
             .relations
@@ -1953,6 +2761,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             theory.confluents.iter().map(|c| c.analysis_rel).collect();
         let analysis_propagate = codegen_analysis_propagate(theory, &confluent_analysis_rels);
         let (confluent_snapshots, confluent_propagate) = codegen_confluent_propagate(theory);
+        let best_enode_propagate = codegen_best_enode_propagate(theory);
         let aggregate_propagate = codegen_aggregate_propagate(theory);
         let inner_settle_body = if theory.confluents.is_empty() {
             let call_analyses = if theory.analyses.is_empty() {
@@ -2166,7 +2975,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     self.stats.canonicalize_calls += 1;
                 }
                 let has_pending_globals = false #(|| self.#global_type.has_pending())*;
-                if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals {
+                let has_pending_agg = false #(|| self.#agg_force_sync_idents)*;
+                if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals && !has_pending_agg {
                     return false;
                 }
                 self.latest_timestamp.0 += 1;
@@ -2179,6 +2989,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
 
                 #(#global_type_update_stmts)*
                 let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
+                #best_enode_propagate
                 #aggregate_propagate
                 #( changed |= self.#global_type.update_finalize(self.latest_timestamp); )*
                 #( changed |= self.#relation_ident.has_new(); )*
@@ -2212,6 +3023,11 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 #(let _ = self.strings.intern_str(#init_strings);)*
                 #(self.#global_type.clear();)*
                 #(self.#relation_ident.clear();)*
+                #(#agg_limit_resets)*
+                #(#best_enode_resets)*
+                self.match_cap = 0;
+                self.match_count = 0;
+                self.cp_stack.clear();
                 self.snapshots.clear();
                 self.init(#ctx_arg_sole);
                 if runtime::STATS_ENABLED {
@@ -2352,6 +3168,61 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     } else {
         quote! {}
     };
+    let cp_slots_field = if has_slotted {
+        quote! { slots_cp: (usize, u32), }
+    } else {
+        quote! {}
+    };
+    let cp_slots_capture = if has_slotted {
+        quote! { slots_cp: self.uf.slots.checkpoint(), }
+    } else {
+        quote! {}
+    };
+    let cp_slots_restore = if has_slotted {
+        quote! { self.uf.slots.rollback(cp.slots_cp); }
+    } else {
+        quote! {}
+    };
+    let cp_global_fields: Vec<syn::Ident> = theory
+        .global_variable_types
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|ty| &theory.types[ty])
+        .filter(|ty| !ty.is_zero_sized())
+        .map(ident::type_global)
+        .collect();
+    let cp_global_decls: Vec<TokenStream> = theory
+        .global_variable_types
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|ty| &theory.types[ty])
+        .filter(|ty| !ty.is_zero_sized())
+        .map(|ty| {
+            let field = ident::type_global(ty);
+            let ty_tok = ident::type_ty(ty);
+            quote! { #field: GlobalVars<#ty_tok>, }
+        })
+        .collect();
+    let cp_containers_decl = if theory.containers.is_empty() {
+        quote! {}
+    } else {
+        quote! { containers: Containers, }
+    };
+    let cp_containers_capture = if theory.containers.is_empty() {
+        quote! {}
+    } else {
+        quote! { containers: self.uf.containers.clone(), }
+    };
+    let cp_containers_restore = if theory.containers.is_empty() {
+        quote! {}
+    } else {
+        quote! { self.uf.containers = cp.containers; }
+    };
+    let theory_cp_ty = format_ident!("{theory_ty}Checkpoint");
     let uf_union_methods: Vec<TokenStream> = uf_ident
         .iter()
         .zip(&uf_col_ty)
@@ -2615,6 +3486,15 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     ex.clear();
                 }
             }
+            fn checkpoint(&mut self) {
+                #(self.#uf_ident.checkpoint();)*
+            }
+            fn commit_checkpoint(&mut self) {
+                #(self.#uf_ident.commit_checkpoint();)*
+            }
+            fn rollback(&mut self) {
+                #(self.#uf_ident.rollback();)*
+            }
             fn num_uprooted(&mut self) -> usize {
                 let mut ret = 0;
                 #(ret += self.#uf_ident.num_uprooted();)*
@@ -2633,6 +3513,20 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #(#uf_union_methods)*
         }
 
+        #[allow(dead_code, unreachable_pub, unnameable_types)]
+        #[derive(Clone, Debug)]
+        struct #theory_cp_ty {
+            latest_timestamp: TimeStamp,
+            last_run: TimeStamp,
+            #(#named_ruleset_last_run_fields: TimeStamp,)*
+            strings_len: usize,
+            #cp_slots_field
+            #cp_containers_decl
+            #(#cp_global_decls)*
+            #(#agg_cp_field_decls)*
+            #(#best_cp_field_decls)*
+        }
+
         #[allow(unreachable_pub, unnameable_types)]
         #[derive(Clone, Debug, Default)]
         #serde_attr
@@ -2647,6 +3541,14 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             pub strings: StringIntern,
             #(#global_variable_fields)*
             #(pub #stored_relations: #stored_relation_types,)*
+            #(#agg_limit_fields)*
+            #(#best_enode_fields)*
+            #serde_skip_attr
+            match_cap: usize,
+            #serde_skip_attr
+            match_count: usize,
+            #serde_skip_attr
+            cp_stack: Vec<#theory_cp_ty>,
             #serde_skip_attr
             snapshots: Vec<Self>,
         }
@@ -2717,12 +3619,71 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             pub fn snapshot(&self) -> Self {
                 let mut snap = self.clone();
                 snap.snapshots.clear();
+                snap.cp_stack.clear();
                 snap
             }
             #[inline(never)]
             pub fn restore(&mut self, mut snapshot: Self) {
                 snapshot.snapshots = std::mem::take(&mut self.snapshots);
+                snapshot.cp_stack.clear();
                 *self = snapshot;
+            }
+            /// Push an `O(1)` undo-log checkpoint. Subsequent speculative mutations can be
+            /// reverted in `O(Δ)` time with [`Self::rollback`] or kept with [`Self::commit_checkpoint`].
+            #[allow(dead_code, unreachable_pub)]
+            #[inline(never)]
+            pub fn checkpoint(&mut self) {
+                let cp_ts = self.latest_timestamp;
+                self.cp_stack.push(#theory_cp_ty {
+                    latest_timestamp: self.latest_timestamp,
+                    last_run: self.last_run,
+                    #(#named_ruleset_last_run_fields: self.#named_ruleset_last_run_fields,)*
+                    strings_len: self.strings.checkpoint(),
+                    #cp_slots_capture
+                    #cp_containers_capture
+                    #(#cp_global_fields: self.#cp_global_fields.clone(),)*
+                    #(#agg_cp_captures)*
+                    #(#best_cp_captures)*
+                });
+                self.uf.checkpoint();
+                #(self.#stored_relations.checkpoint(cp_ts);)*
+            }
+            /// Discard the most recent checkpoint, keeping all changes made since it.
+            #[allow(dead_code, unreachable_pub)]
+            #[inline(never)]
+            pub fn commit_checkpoint(&mut self) {
+                if self.cp_stack.pop().is_none() {
+                    return;
+                }
+                if self.cp_stack.is_empty() {
+                    #(#best_cp_commits)*
+                }
+                self.uf.commit_checkpoint();
+                #(self.#stored_relations.commit_checkpoint();)*
+            }
+            /// Roll back all mutations performed since the most recent [`Self::checkpoint`]
+            /// in `O(Δ)` time. Returns `false` if no checkpoint is active.
+            #[allow(dead_code, unreachable_pub)]
+            #[inline(never)]
+            pub fn rollback(&mut self) -> bool {
+                let Some(cp) = self.cp_stack.pop() else {
+                    return false;
+                };
+                self.delta.clear();
+                self.uf.rollback();
+                #cp_slots_restore
+                #cp_containers_restore
+                #(self.#stored_relations.rollback(&self.uf);)*
+                self.strings.rollback(cp.strings_len);
+                #(self.#cp_global_fields = cp.#cp_global_fields;)*
+                self.latest_timestamp = cp.latest_timestamp;
+                self.last_run = cp.last_run;
+                #(self.#named_ruleset_last_run_fields = cp.#named_ruleset_last_run_fields;)*
+                #(#agg_cp_restores)*
+                #(#best_cp_restores)*
+                self.match_cap = 0;
+                self.match_count = 0;
+                true
             }
             pub fn step(&mut self #ctx_param_decl) -> bool {
                 if runtime::STATS_ENABLED {
@@ -2734,6 +3695,23 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 self.apply_rules(since #ctx_arg_pass);
                 self.canonicalize(#ctx_arg_sole)
             }
+            #[allow(dead_code, unreachable_pub)]
+            pub fn step_capped(&mut self, max_matches: usize #ctx_param_decl) -> (bool, bool) {
+                if runtime::STATS_ENABLED {
+                    *self.stats.ruleset_steps.entry("").or_insert(0) += 1;
+                }
+                let since = self.last_run;
+                #default_ruleset_capped_early_skip
+                self.last_run = self.latest_timestamp;
+                self.match_cap = max_matches;
+                self.match_count = 0;
+                self.apply_rules(since #ctx_arg_pass);
+                let hit_cap = max_matches != 0 && self.match_count > max_matches;
+                self.match_cap = 0;
+                self.match_count = 0;
+                let changed = self.canonicalize(#ctx_arg_sole);
+                (changed, hit_cap)
+            }
             #[allow(unused_variables, irrefutable_let_patterns)]
             #[inline(never)]
             pub fn apply_rules(&mut self, since: TimeStamp #ctx_param_decl) {
@@ -2744,6 +3722,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #(#named_ruleset_methods)*
             #(#named_schedule_methods)*
             #(#rel_release_methods)*
+            #(#agg_limit_methods)*
+            #(#best_enode_methods)*
             #(#check_methods)*
             #(#named_global_accessors)*
             #per_sort_enode_methods
@@ -2883,8 +3863,11 @@ fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
     let mut enode_default_cost = TokenStream::new();
     let mut map_extract = TokenStream::new();
 
-    // Per-symbolic-sort typed enodes: TypeId -> (variants, relation var idents)
-    let mut sort_variants: BTreeMap<TypeId, (TokenStream, Vec<syn::Ident>)> = BTreeMap::new();
+    // Per-symbolic-sort typed enodes: TypeId -> (variants, same_sort_child_arms, dangling_arms, relation var idents)
+    let mut sort_variants: BTreeMap<
+        TypeId,
+        (TokenStream, TokenStream, TokenStream, Vec<syn::Ident>),
+    > = BTreeMap::new();
 
     for rel in &theory.relations {
         let Some(rel) = rel.as_ref() else {
@@ -2894,6 +3877,7 @@ fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
         let RelationKind::Table {
             index_to_info,
             extract_cost,
+            bound_slots,
             ..
         } = &rel.kind
         else {
@@ -2928,9 +3912,70 @@ fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
                         .map(|x| ident::type_ty(&theory.types[rel.columns[x]]))
                         .reduce(|a, b| quote!(#a, #b))
                         .unwrap_or(quote!());
+                    let pat_vars: Vec<syn::Ident> =
+                        key_columns.iter().copied().map(ident::column).collect();
+                    let push_children: Vec<TokenStream> = key_columns
+                        .iter()
+                        .copied()
+                        .filter(|&x| rel.columns[x] == out_type_id)
+                        .map(|x| {
+                            let v = ident::column(x);
+                            if theory.types[out_type_id].is_slotted() {
+                                quote! { out.push(#v.id); }
+                            } else {
+                                quote! { out.push(#v); }
+                            }
+                        })
+                        .collect();
+                    let child_arm = quote! {
+                        Self::#rel_ty(#(#pat_vars,)*) => {
+                            #(#push_children)*
+                        }
+                    };
+                    let dangling_arm = if theory.types[out_type_id].is_slotted() {
+                        let bound_vars: Vec<syn::Ident> = key_columns
+                            .iter()
+                            .copied()
+                            .filter(|c| bound_slots.contains(c))
+                            .map(ident::column)
+                            .collect();
+                        let mut checks: Vec<TokenStream> = Vec::new();
+                        for &c in key_columns {
+                            if bound_slots.contains(&c) {
+                                continue;
+                            }
+                            let v = ident::column(c);
+                            let cty = &theory.types[rel.columns[c]];
+                            if cty.is_slotted() {
+                                checks.push(quote! {
+                                    (#v.map != runtime::SlotMapId::EMPTY
+                                        && !slots.get(#v.map).iter().all(|&(_, s)| {
+                                            (false #(|| s == #bound_vars)*)
+                                                || slots.contains_value(val_map, s)
+                                        }))
+                                });
+                            } else if cty.name == "Slot" {
+                                checks.push(quote! {
+                                    !((false #(|| #v == #bound_vars)*)
+                                        || slots.contains_value(val_map, #v))
+                                });
+                            }
+                        }
+                        if checks.is_empty() {
+                            quote! { Self::#rel_ty(..) => false, }
+                        } else {
+                            quote! {
+                                Self::#rel_ty(#(#pat_vars,)*) => false #(|| #checks)*,
+                            }
+                        }
+                    } else {
+                        quote! {}
+                    };
                     let entry = sort_variants.entry(out_type_id).or_default();
                     entry.0.extend(quote!(#rel_ty(#typed_inner),));
-                    entry.1.push(ident::rel_var(rel));
+                    entry.1.extend(child_arm);
+                    entry.2.extend(dangling_arm);
+                    entry.3.push(ident::rel_var(rel));
                 }
             }
 
@@ -3062,13 +4107,50 @@ fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
     let serde_attr = serde_derive();
     let mut per_sort_enode_enums = TokenStream::new();
     let mut per_sort_enode_methods = TokenStream::new();
-    for (type_id, (variants, rel_vars)) in sort_variants {
+    for (type_id, (variants, child_arms, dangling_arms, rel_vars)) in sort_variants {
         let ty_data = &theory.types[type_id];
         let sort_ty = ident::type_ty(ty_data);
+        let sort_raw_ty = ident::type_raw_ty(ty_data);
+        let sort_uf = ident::type_uf(ty_data);
         let sort_enode_ty = ident::sort_enode_ty(ty_data);
         let for_each_fn = ident::sort_for_each_enode(ty_data);
         let for_each_since_fn = format_ident!("{for_each_fn}_since");
         let count_fn = ident::sort_enode_count(ty_data);
+        let extract_pareto_fn = {
+            use heck::ToSnakeCase as _;
+            let snake = ty_data.name.to_snake_case();
+            format_ident!("extract_pareto_{snake}")
+        };
+        let find_root_expr = if ty_data.is_slotted() {
+            quote! { self.uf.#sort_uf.find_root_imm(val.id).0 as usize }
+        } else {
+            quote! { self.uf.#sort_uf.find_imm(val).0 as usize }
+        };
+        let find_child_root_expr = if ty_data.is_slotted() {
+            quote! { self.uf.#sort_uf.find_root_imm(c).0 as usize }
+        } else {
+            quote! { self.uf.#sort_uf.find_imm(c).0 as usize }
+        };
+        let dangling_method = if ty_data.is_slotted() {
+            quote! {
+                pub fn has_dangling_slot(&self, slots: &runtime::SlotMapArena, val_map: runtime::SlotMapId) -> bool {
+                    match *self {
+                        #dangling_arms
+                    }
+                }
+            }
+        } else {
+            quote! {}
+        };
+        let pareto_dangling_skip = if ty_data.is_slotted() {
+            quote! {
+                if node.has_dangling_slot(&self.uf.slots, val.map) {
+                    return;
+                }
+            }
+        } else {
+            quote! {}
+        };
 
         per_sort_enode_enums.extend(quote! {
             #[allow(unreachable_pub, unnameable_types, clippy::empty_enum_variants_with_brackets)]
@@ -3076,6 +4158,16 @@ fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
             #serde_attr
             pub enum #sort_enode_ty {
                 #variants
+            }
+            #[allow(dead_code, unreachable_pub, unused_variables)]
+            impl #sort_enode_ty {
+                pub fn same_sort_children(&self, out: &mut Vec<#sort_raw_ty>) {
+                    out.clear();
+                    match *self {
+                        #child_arms
+                    }
+                }
+                #dangling_method
             }
         });
         per_sort_enode_methods.extend(quote! {
@@ -3091,6 +4183,65 @@ fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
             ) {
                 let latest = self.latest_timestamp;
                 #(self.#rel_vars.for_each_enode_since(since, latest, &mut f);)*
+            }
+            #[allow(dead_code, unreachable_pub)]
+            pub fn #extract_pareto_fn<const K: usize>(
+                &self,
+                mut cost_fn: impl FnMut(#sort_ty, #sort_enode_ty) -> runtime::ParetoCost2D,
+            ) -> Vec<runtime::ParetoFrontier<(#sort_ty, #sort_enode_ty, runtime::ParetoChoice), K>> {
+                let n = self.uf.#sort_uf.len();
+                let mut frontiers: Vec<
+                    runtime::ParetoFrontier<(#sort_ty, #sort_enode_ty, runtime::ParetoChoice), K>,
+                > = (0..n).map(|_| runtime::ParetoFrontier::new()).collect();
+                let mut enodes: Vec<(usize, #sort_ty, #sort_enode_ty, runtime::ParetoCost2D)> =
+                    Vec::new();
+                self.#for_each_fn(|val, node| {
+                    #pareto_dangling_skip
+                    let root = #find_root_expr;
+                    let base = cost_fn(val, node);
+                    if base != runtime::ParetoCost2D::MAX {
+                        enodes.push((root, val, node, base));
+                    }
+                });
+                let mut child_ids: Vec<#sort_raw_ty> = Vec::with_capacity(8);
+                let mut child_cost_vecs: Vec<Vec<runtime::ParetoCost2D>> = Vec::with_capacity(8);
+                let mut combined: runtime::ParetoFrontier<runtime::ParetoChoice, K> =
+                    runtime::ParetoFrontier::new();
+                let max_iters = n.saturating_mul(2).max(16);
+                for _ in 0..max_iters {
+                    let mut changed = false;
+                    for &(root, val, node, base) in &enodes {
+                        node.same_sort_children(&mut child_ids);
+                        if child_ids.is_empty() {
+                            changed |= frontiers[root].insert(base, (val, node, runtime::ParetoChoice::EMPTY));
+                            continue;
+                        }
+                        let mut all_ready = true;
+                        child_cost_vecs.clear();
+                        for &c in &child_ids {
+                            let cr = #find_child_root_expr;
+                            let f = &frontiers[cr];
+                            if f.is_empty() {
+                                all_ready = false;
+                                break;
+                            }
+                            child_cost_vecs.push(f.entries().iter().map(|&(cost, _)| cost).collect());
+                        }
+                        if !all_ready {
+                            continue;
+                        }
+                        let slices: Vec<&[runtime::ParetoCost2D]> =
+                            child_cost_vecs.iter().map(Vec::as_slice).collect();
+                        runtime::combine_pareto_children(base, &slices, &mut combined);
+                        for &(total_cost, choice) in combined.entries() {
+                            changed |= frontiers[root].insert(total_cost, (val, node, choice));
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                frontiers
             }
             #[allow(dead_code, unreachable_pub)]
             pub fn #count_fn(&self) -> usize {
@@ -3599,6 +4750,7 @@ fn codegen_relation(rel: &RelationData, theory: &Theory) -> TokenStream {
             is_analysis_source,
             is_aggregate_target,
             is_aggregate_source,
+            is_best_source,
             commutative,
             bound_slots,
         } => {
@@ -3614,6 +4766,7 @@ fn codegen_relation(rel: &RelationData, theory: &Theory) -> TokenStream {
                     *is_analysis_source,
                     *is_aggregate_target,
                     *is_aggregate_source,
+                    *is_best_source,
                     *commutative,
                     bound_slots,
                 )
@@ -3629,6 +4782,7 @@ fn codegen_relation(rel: &RelationData, theory: &Theory) -> TokenStream {
                     *is_analysis_source,
                     *is_aggregate_target,
                     *is_aggregate_source,
+                    *is_best_source,
                     *commutative,
                 )
             }

@@ -371,6 +371,8 @@ pub(crate) struct Parser {
     confluents: Vec<lir::ConfluentSpec>,
     /// Declared incremental grouped aggregates (`(aggregate ...)`).
     aggregates: Vec<lir::AggregateSpec>,
+    /// Declared incremental best-enode representative trackers (`(best-enode ...)`).
+    best_enodes: Vec<lir::BestEnodeSpec>,
 
     /// Every type has a forall relation containing all its instances.
     type_to_forall: BTreeMap<TypeId, RelationId>,
@@ -426,6 +428,7 @@ impl Parser {
             analyses: Vec::new(),
             confluents: Vec::new(),
             aggregates: Vec::new(),
+            best_enodes: Vec::new(),
             interner: crate::runtime::StringIntern::new(),
             lang_relations: BTreeMap::new(),
         };
@@ -489,6 +492,7 @@ impl Parser {
             analyses: self.analyses.clone(),
             confluents: self.confluents.clone(),
             aggregates: self.aggregates.clone(),
+            best_enodes: self.best_enodes.clone(),
             global_types: self.global_variables.iter().map(|i| i.ty).collect(),
             global_to_relation: self
                 .global_variables
@@ -723,13 +727,20 @@ impl Parser {
             egglog_ast::Statement::Aggregate {
                 name,
                 keys,
-                out_item,
+                out_items,
                 out_sort,
                 from_rel,
                 from_vars,
                 op,
             } => {
-                self.add_aggregate(name, keys, out_item, out_sort, from_rel, from_vars, op)?;
+                self.add_aggregate(name, keys, out_items, out_sort, from_rel, from_vars, op)?;
+            }
+            egglog_ast::Statement::BestEnode {
+                sort,
+                analysis,
+                cost_fn,
+            } => {
+                self.add_best_enode(sort, analysis, cost_fn)?;
             }
             egglog_ast::Statement::AddRuleSet { name, confluent } => {
                 self.rulesets.insert_unique(name, confluent, "ruleset")?;
@@ -2023,7 +2034,9 @@ impl Parser {
                             insert_only = true;
                             register_span!(expr.span);
                             match &*expr {
-                                Expr::Literal(..) => return err!("invalid lattice"),
+                                Expr::Literal(..) | Expr::BestCall(..) => {
+                                    return err!("invalid lattice");
+                                }
                                 Expr::Var(..) => return err!("invalid lattice"),
                                 Expr::Call(name, args) => {
                                     let [a, b] = args.as_slice() else {
@@ -2035,7 +2048,7 @@ impl Parser {
                                     let mut has_old = false;
                                     let mut has_new = false;
                                     match **a {
-                                        Expr::Literal(..) | Expr::Call(..) => {
+                                        Expr::Literal(..) | Expr::Call(..) | Expr::BestCall(..) => {
                                             return err!("invalid lattice argument");
                                         }
                                         Expr::Var(name) => match *name {
@@ -2049,7 +2062,7 @@ impl Parser {
                                         },
                                     }
                                     match **b {
-                                        Expr::Literal(..) | Expr::Call(..) => {
+                                        Expr::Literal(..) | Expr::Call(..) | Expr::BestCall(..) => {
                                             return err!("invalid lattice argument");
                                         }
                                         Expr::Var(name) => match *name {
@@ -2513,16 +2526,23 @@ impl Parser {
         &mut self,
         name: Str,
         keys: Vec<(Str, Str)>,
-        out_item: Option<Str>,
-        out_sort: Str,
+        out_items: Vec<(Str, Str)>,
+        out_sort: Option<Str>,
         from_rel_name: Str,
         from_vars: Vec<Str>,
         op: egglog_ast::AggregateOp,
     ) -> MResult<()> {
-        let out_ty = self.type_ids.lookup(out_sort)?;
         let mut key_tys = Vec::with_capacity(keys.len());
         for &(_, ksort) in &keys {
             key_tys.push(self.type_ids.lookup(ksort)?);
+        }
+        let out_ty_opt = match out_sort {
+            Some(s) => Some((s, self.type_ids.lookup(s)?)),
+            None => None,
+        };
+        let mut out_item_tys = Vec::with_capacity(out_items.len());
+        for &(ivar, isort) in &out_items {
+            out_item_tys.push((ivar, self.type_ids.lookup(isort)?));
         }
 
         let src_candidates = self
@@ -2595,6 +2615,7 @@ impl Parser {
 
         let lir_op = match op {
             egglog_ast::AggregateOp::Count => {
+                let (out_sort, out_ty) = out_ty_opt.expect("scalar aggregate requires out_sort");
                 if *self.types[out_ty].name != "i64" {
                     return err_!(
                         out_sort.span,
@@ -2604,6 +2625,7 @@ impl Parser {
                 lir::AggregateOp::Count
             }
             egglog_ast::AggregateOp::Sum(v) => {
+                let (out_sort, out_ty) = out_ty_opt.expect("scalar aggregate requires out_sort");
                 let col = find_col(v, Some(out_ty))?;
                 let ty_name = *self.types[out_ty].name;
                 if ty_name != "i64" && ty_name != "f64" {
@@ -2615,33 +2637,50 @@ impl Parser {
                 lir::AggregateOp::Sum(col)
             }
             egglog_ast::AggregateOp::Min(v) => {
+                let (_, out_ty) = out_ty_opt.expect("scalar aggregate requires out_sort");
                 let col = find_col(v, Some(out_ty))?;
                 lir::AggregateOp::Min(col)
             }
             egglog_ast::AggregateOp::Max(v) => {
+                let (_, out_ty) = out_ty_opt.expect("scalar aggregate requires out_sort");
                 let col = find_col(v, Some(out_ty))?;
                 lir::AggregateOp::Max(col)
             }
-            egglog_ast::AggregateOp::TopK { k, by, min_score } => {
-                let item_var = out_item.expect("top-k requires output item var");
-                let item_col = find_col(item_var, Some(out_ty))?;
-                let score_col = find_col(by, None)?;
-                let score_ty_name =
-                    *self.types[self.hir_relations[source_rel].columns[score_col]].name;
-                if min_score.is_some() && score_ty_name != "i64" {
-                    return err_!(
-                        by.span,
-                        "`:min-score` requires `:by` column `{by}` to have sort `i64`, got `{score_ty_name}`"
-                    );
+            egglog_ast::AggregateOp::TopK {
+                k,
+                by,
+                min_score,
+                ascending,
+            } => {
+                let mut item_cols = Vec::with_capacity(out_item_tys.len());
+                for &(ivar, ity) in &out_item_tys {
+                    item_cols.push(find_col(ivar, Some(ity))?);
+                }
+                let mut score_cols = Vec::with_capacity(by.len());
+                for &bvar in &by {
+                    score_cols.push(find_col(bvar, None)?);
+                }
+                if min_score.is_some() {
+                    let first_score = score_cols[0];
+                    let score_ty_name =
+                        *self.types[self.hir_relations[source_rel].columns[first_score]].name;
+                    if score_ty_name != "i64" {
+                        let first_by = by[0];
+                        return err_!(
+                            first_by.span,
+                            "`:min-score` requires primary `:by` column `{first_by}` to have sort `i64`, got `{score_ty_name}`"
+                        );
+                    }
                 }
                 let Ok(k_usize) = usize::try_from(k) else {
-                    return err_!(name.span, "`:top-k` count out of usize range");
+                    return err_!(name.span, "`:top-k`/`:bottom-k` count out of usize range");
                 };
                 lir::AggregateOp::TopK {
-                    item_col,
-                    score_col,
+                    item_cols,
+                    score_cols,
                     k: k_usize,
                     min_score,
+                    ascending,
                 }
             }
         };
@@ -2649,7 +2688,9 @@ impl Parser {
         let target_rel = match &lir_op {
             lir::AggregateOp::TopK { .. } => {
                 let mut rel_inputs = key_tys;
-                rel_inputs.push(out_ty);
+                for &(_, ity) in &out_item_tys {
+                    rel_inputs.push(ity);
+                }
                 self.add_function(FunctionKind::Egg {
                     name,
                     inputs: rel_inputs,
@@ -2658,6 +2699,7 @@ impl Parser {
                 *self.function_possible_ids[&name].last().unwrap()
             }
             _ => {
+                let (_, out_ty) = out_ty_opt.expect("scalar aggregate requires out_sort");
                 self.add_function(FunctionKind::Egg {
                     name,
                     inputs: key_tys,
@@ -2677,6 +2719,111 @@ impl Parser {
             op: lir_op,
         });
         Ok(())
+    }
+
+    fn add_best_enode(
+        &mut self,
+        sort_name: Str,
+        analysis_name: Option<Str>,
+        cost_fn: Option<Str>,
+    ) -> MResult<()> {
+        let sort = self.type_ids.lookup(sort_name)?;
+        if self.types[sort].primitive.is_some() {
+            return err_!(
+                sort_name.span,
+                "`(best-enode ...)` requires a symbolic or :slotted sort"
+            );
+        }
+        if self.best_enodes.iter().any(|b| b.sort == sort) {
+            return err_!(
+                sort_name.span,
+                "duplicate `(best-enode ...)` declaration for sort `{sort_name}`"
+            );
+        }
+        let analysis_rel = match analysis_name {
+            Some(aname) => {
+                let cands = self.function_possible_ids.lookup(aname, "analysis")?;
+                let found = cands.iter().copied().find(|&id| {
+                    self.analyses
+                        .iter()
+                        .any(|a| a.analysis_rel == id && a.sort == sort)
+                });
+                let Some(rel_id) = found else {
+                    return err_!(
+                        aname.span,
+                        "unknown analysis `{aname}` for sort `{sort_name}`"
+                    );
+                };
+                Some(rel_id)
+            }
+            None => None,
+        };
+        self.best_enodes.push(lir::BestEnodeSpec {
+            sort,
+            analysis_rel,
+            cost_fn: cost_fn.map(|s| *s),
+            best_rels: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn ensure_best_rel(
+        &mut self,
+        ctor_rel: RelationId,
+        span: Option<QSpan>,
+    ) -> MResult<RelationId> {
+        let rel = &self.hir_relations[ctor_rel];
+        let ctor_name = rel.name;
+        if !matches!(rel.kind, hir::RelationTy::Table)
+            || rel.implicit_rules.len() != 1
+            || rel.extract_cost.is_none()
+        {
+            return err_!(
+                span,
+                "`:best` is only supported on extractable constructors, not `{ctor_name}`"
+            );
+        }
+        let im = rel.implicit_rules.iter().next().unwrap();
+        if im.out.len() != 1 {
+            return err_!(
+                span,
+                "`:best` requires a single-output constructor `{ctor_name}`"
+            );
+        }
+        let out_col = *im.out.keys().next().unwrap();
+        let out_sort = rel.columns[out_col];
+        let cols: Vec<TypeId> = rel.columns.iter().copied().collect();
+        let bound_slots = rel.bound_slots.clone();
+        let commutative = rel.commutative;
+
+        let Some(spec_idx) = self.best_enodes.iter().position(|b| b.sort == out_sort) else {
+            let sname = self.types[out_sort].name;
+            return err_!(
+                span,
+                "`:best` on `{ctor_name}` requires `(best-enode {sname} ...)` to be declared"
+            );
+        };
+        if let Some(&(_, best_rel)) = self.best_enodes[spec_idx]
+            .best_rels
+            .iter()
+            .find(|&&(c, _)| c == ctor_rel)
+        {
+            return Ok(best_rel);
+        }
+        let best_name_str: &'static str = Box::leak(format!("__best_{ctor_name}").into_boxed_str());
+        let best_name = Spanned::new(best_name_str, span);
+        self.add_function(FunctionKind::Egg {
+            name: best_name,
+            inputs: cols,
+            kind: EggFunctionKind::Relation,
+        })?;
+        let best_rel = *self.function_possible_ids[&best_name].last().unwrap();
+        self.hir_relations[best_rel].bound_slots = bound_slots;
+        self.hir_relations[best_rel].commutative = commutative;
+        self.best_enodes[spec_idx]
+            .best_rels
+            .push((ctor_rel, best_rel));
+        Ok(best_rel)
     }
 
     #[allow(unused)]
@@ -2706,6 +2853,9 @@ impl Parser {
                     );
                 }
             },
+            Expr::BestCall(name, _) => {
+                return err_!(name.span, "`:best` is not allowed in merge expressions");
+            }
             Expr::Call(name, args) => {
                 let args =
                     args.mapf(|expr| self.parse_lattice_expr(old, new, &expr, variables, ops))?;
@@ -2878,6 +3028,9 @@ impl Parser {
                     let id = self.global_variable_names.lookup(x, "global variable")?;
                     (id, self.global_variables[id].ty)
                 }
+            }
+            Expr::BestCall(name, _) => {
+                return err_!(name.span, "`:best` is only valid in rule premises");
             }
             Expr::Call(name, args) => {
                 let possible_ids = self.function_possible_ids.lookup(name, "function")?;
@@ -3200,6 +3353,7 @@ mod compile_rule {
         spans: TVec<VariableId, Option<QSpan>>,
         labels: TVec<VariableId, &'static str>,
         symbols: BTreeMap<Str, VariableId>,
+        best_calls: BTreeSet<VariableId>,
         type_uf: Types,
     }
     impl Flatten<'_> {
@@ -3268,6 +3422,16 @@ mod compile_rule {
                     let _: VariableId = self.spans.push(span);
                     let _: VariableId = self.labels.push("");
                     self.flattened.push(FlatExpr::Call(*name, args))
+                }
+                Expr::BestCall(name, args) => {
+                    let args: Vec<VariableId> =
+                        args.iter().map(|expr| self.flatten(expr)).collect();
+                    let _: VariableId = self.type_uf.0.push(None);
+                    let _: VariableId = self.spans.push(span);
+                    let _: VariableId = self.labels.push("");
+                    let id = self.flattened.push(FlatExpr::Call(*name, args));
+                    self.best_calls.insert(id);
+                    id
                 }
             }
         }
@@ -3352,6 +3516,7 @@ mod compile_rule {
             spans: TVec::new(),
             labels: TVec::new(),
             symbols: BTreeMap::new(),
+            best_calls: BTreeSet::new(),
             parser,
             type_uf: Types(UFData::new()),
         };
@@ -3435,6 +3600,7 @@ mod compile_rule {
             spans,
             labels,
             symbols: _,
+            best_calls,
             parser: _,
             mut type_uf,
         } = flat;
@@ -3493,15 +3659,27 @@ mod compile_rule {
             }
         }
 
-        let mut conjunctive_query = Vec::new();
+        let mut raw_conjunctive = Vec::new();
         foreach_resolved(parser, &flattened, &type_uf, 0..n_fact, |i, f, args| {
-            conjunctive_query.push((f, args.clone(), i));
+            raw_conjunctive.push((f, args.clone(), i));
         })?;
+        let mut conjunctive_query = Vec::with_capacity(raw_conjunctive.len());
+        for (f, args, i) in raw_conjunctive {
+            let rel = if best_calls.contains(&i) {
+                parser.ensure_best_rel(f, spans[i])?
+            } else {
+                f
+            };
+            conjunctive_query.push((rel, args, i));
+        }
         let mut action_inserts = Vec::new();
         let mut action_subsumes = Vec::new();
         let mut action_deletes = Vec::new();
+        let mut bad_best_span: Option<Option<QSpan>> = None;
         foreach_resolved(parser, &flattened, &type_uf, n_fact..n, |i, f, args| {
-            if subsume_actions.contains(&i) {
+            if best_calls.contains(&i) {
+                bad_best_span = Some(spans[i]);
+            } else if subsume_actions.contains(&i) {
                 action_subsumes.push((f, args.clone(), spans[i]));
             } else if delete_actions.contains(&i) {
                 action_deletes.push((f, args.clone(), spans[i]));
@@ -3509,6 +3687,9 @@ mod compile_rule {
                 action_inserts.push((f, args.clone(), i));
             }
         })?;
+        if let Some(sp) = bad_best_span {
+            return Err(bare_!(sp, "`:best` is only valid in rule premises"));
+        }
         for &(relation, _, span) in &action_subsumes {
             let rel = &parser.hir_relations[relation];
             if !matches!(rel.kind, hir::RelationTy::Table) || rel.implicit_rules.len() == 0 {

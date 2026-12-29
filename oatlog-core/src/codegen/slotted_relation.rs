@@ -608,6 +608,7 @@ pub(crate) fn codegen_slotted_table_relation(
     is_analysis_source: bool,
     is_aggregate_target: bool,
     is_aggregate_source: bool,
+    is_best_source: bool,
     commutative: bool,
     bound_slots: &BTreeSet<ColumnId>,
 ) -> TokenStream {
@@ -706,6 +707,7 @@ pub(crate) fn codegen_slotted_table_relation(
                 .then(|| format_ident!("max_sym_{}_plus1", ident::type_uf(type_)))
         })
         .collect_vec();
+    let max_sym_u32: Vec<TokenStream> = max_sym_fields.iter().map(|_| quote!(u32)).collect();
 
     let bump_sym = |c: ColumnId, expr: TokenStream| -> TokenStream {
         let type_ = &theory.types[rel.columns[c]];
@@ -906,38 +908,85 @@ pub(crate) fn codegen_slotted_table_relation(
                 quote! {}
             };
 
+            let fd_entry_ty = if can_subsume {
+                quote! { (#v_ty, TimeStamp, bool,) }
+            } else {
+                quote! { (#v_ty, TimeStamp,) }
+            };
             let primary_fields = if can_subsume {
                 quote! {
-                    fd_vec: Vec<Option<(#v_ty, TimeStamp, bool,)>>,
+                    fd_vec: Vec<Option<#fd_entry_ty>>,
                     live_keys: Vec<#k_raw_ty>,
                     dead_keys: usize,
                     #serde_skip
                     deferred_subsumes: Vec<(#k_col_ty,)>,
                     #serde_skip
                     uprooted_buf: Vec<(#k_raw_ty, #v_ty, bool,)>,
+                    #serde_skip
+                    cp_frames: Vec<(TimeStamp, usize, usize, usize, usize, TimeStamp, usize, usize, bool, (#(#max_sym_u32,)*))>,
+                    #serde_skip
+                    cp_undo_vec: Vec<(u32, Option<#fd_entry_ty>)>,
+                    #serde_skip
+                    cp_undo_all: Vec<(#k_col_ty, #v_ty, TimeStamp,)>,
+                    #serde_skip
+                    cp_saved_live_keys: Option<Vec<#k_raw_ty>>,
+                    #serde_skip
+                    cp_all_rebuilt: bool,
                 }
             } else {
                 quote! {
-                    fd_vec: Vec<Option<(#v_ty, TimeStamp,)>>,
+                    fd_vec: Vec<Option<#fd_entry_ty>>,
                     live_keys: Vec<#k_raw_ty>,
                     dead_keys: usize,
+                    #serde_skip
+                    cp_frames: Vec<(TimeStamp, usize, usize, usize, usize, TimeStamp, usize, usize, bool, (#(#max_sym_u32,)*))>,
+                    #serde_skip
+                    cp_undo_vec: Vec<(u32, Option<#fd_entry_ty>)>,
+                    #serde_skip
+                    cp_undo_all: Vec<(#k_col_ty, #v_ty, TimeStamp,)>,
+                    #serde_skip
+                    cp_saved_live_keys: Option<Vec<#k_raw_ty>>,
+                    #serde_skip
+                    cp_all_rebuilt: bool,
                 }
             };
             let clear_subsume = if can_subsume {
                 quote! {
                     self.deferred_subsumes.clear();
                     self.uprooted_buf.clear();
+                    self.cp_frames.clear();
+                    self.cp_undo_vec.clear();
+                    self.cp_undo_all.clear();
+                    self.cp_saved_live_keys = None;
+                    self.cp_all_rebuilt = false;
                 }
             } else {
-                quote! {}
+                quote! {
+                    self.cp_frames.clear();
+                    self.cp_undo_vec.clear();
+                    self.cp_undo_all.clear();
+                    self.cp_saved_live_keys = None;
+                    self.cp_all_rebuilt = false;
+                }
             };
             let clone_subsume = if can_subsume {
                 quote! {
                     deferred_subsumes: self.deferred_subsumes.clone(),
                     uprooted_buf: self.uprooted_buf.clone(),
+                    cp_frames: Vec::new(),
+                    cp_undo_vec: Vec::new(),
+                    cp_undo_all: Vec::new(),
+                    cp_saved_live_keys: None,
+                    cp_all_rebuilt: false,
                 }
             } else {
-                quote! {}
+                quote! {
+                    cp_frames: Vec::new(),
+                    cp_undo_vec: Vec::new(),
+                    cp_undo_all: Vec::new(),
+                    cp_saved_live_keys: None,
+                    cp_all_rebuilt: false,
+                }
             };
 
             let occ_pat = if can_subsume {
@@ -968,10 +1017,14 @@ pub(crate) fn codegen_slotted_table_relation(
                     if k_idx >= self.fd_vec.len() {
                         self.fd_vec.resize(k_idx + 1, None);
                     }
+                    let __cp_old = self.fd_vec[k_idx];
                     if let Some(#occ_pat) = &mut self.fd_vec[k_idx] {
                         let changed = false;
                         #merge_stmt
                         if changed {
+                            if !self.cp_frames.is_empty() {
+                                self.cp_undo_vec.push((k.0, __cp_old));
+                            }
                             #bump_y1
                             let __old_ts = *timestamp;
                             if self.dirty_since_ts.0 == 0 || __old_ts.0 < self.dirty_since_ts.0 {
@@ -985,6 +1038,9 @@ pub(crate) fn codegen_slotted_table_relation(
                         }
                     } else {
                         let v = #find_v;
+                        if !self.cp_frames.is_empty() {
+                            self.cp_undo_vec.push((k.0, None));
+                        }
                         #bump_k
                         #bump_v
                         self.fd_vec[k_idx] = Some(#vac_val);
@@ -1001,11 +1057,18 @@ pub(crate) fn codegen_slotted_table_relation(
                         return false;
                     }
                     #(#update_num_uprooted)*
+                    if !self.cp_frames.is_empty() && self.cp_saved_live_keys.is_none() {
+                        self.cp_saved_live_keys = Some(self.live_keys.clone());
+                    }
                     self.live_keys.retain(|&x0| {
                         if uf.#k_uf.is_root(x0) {
                             true
                         } else {
-                            let (mut x1_cur, _ts, subsumed,) = self.fd_vec[x0.0 as usize].take().unwrap();
+                            let __old_slot = self.fd_vec[x0.0 as usize].take();
+                            if !self.cp_frames.is_empty() {
+                                self.cp_undo_vec.push((x0.0, __old_slot));
+                            }
+                            let (mut x1_cur, _ts, subsumed,) = __old_slot.unwrap();
                             let _ = #v_is_root;
                             let k_new = uf.#k_uf.find_root_imm(x0);
                             self.uprooted_buf.push((k_new, x1_cur, subsumed,));
@@ -1022,6 +1085,7 @@ pub(crate) fn codegen_slotted_table_relation(
                             if k_idx >= self.fd_vec.len() {
                                 self.fd_vec.resize(k_idx + 1, None);
                             }
+                            let __cp_old = self.fd_vec[k_idx];
                             if let Some((y1, timestamp, subsumed,)) = &mut self.fd_vec[k_idx] {
                                 let changed = false;
                                 #merge_stmt
@@ -1030,6 +1094,9 @@ pub(crate) fn codegen_slotted_table_relation(
                                     *subsumed = false;
                                 }
                                 if changed || __revived {
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_vec.push((k.0, __cp_old));
+                                    }
                                     #bump_y1
                                     *timestamp = latest_timestamp;
                                     self.dirty = true;
@@ -1038,6 +1105,9 @@ pub(crate) fn codegen_slotted_table_relation(
                                 }
                             } else {
                                 let v = #find_v;
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_vec.push((k.0, None));
+                                }
                                 #bump_k
                                 #bump_v
                                 self.fd_vec[k_idx] = Some((v, latest_timestamp, was_subsumed,));
@@ -1071,6 +1141,9 @@ pub(crate) fn codegen_slotted_table_relation(
                                 let k = #k_raw_ty(raw_id);
                                 if uf.#k_uf.is_root(k) {
                                     if let Some(&(x1_cur, __old_ts,)) = self.fd_vec.get(raw_id as usize).and_then(|s| s.as_ref()) {
+                                        if !self.cp_frames.is_empty() {
+                                            self.cp_undo_vec.push((raw_id, Some((x1_cur, __old_ts,))));
+                                        }
                                         if self.dirty_since_ts.0 == 0 || __old_ts.0 < self.dirty_since_ts.0 {
                                             self.dirty_since_ts = __old_ts;
                                         }
@@ -1082,6 +1155,9 @@ pub(crate) fn codegen_slotted_table_relation(
                                 } else if let Some(slot) = self.fd_vec.get_mut(raw_id as usize)
                                     && let Some((x1_cur, __old_ts,)) = slot.take()
                                 {
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_vec.push((raw_id, Some((x1_cur, __old_ts,))));
+                                    }
                                     if self.dirty_since_ts.0 == 0 || __old_ts.0 < self.dirty_since_ts.0 {
                                         self.dirty_since_ts = __old_ts;
                                     }
@@ -1091,11 +1167,17 @@ pub(crate) fn codegen_slotted_table_relation(
                                 }
                             }
                             if self.dead_keys.saturating_mul(4) >= self.live_keys.len() {
+                                if !self.cp_frames.is_empty() && self.cp_saved_live_keys.is_none() {
+                                    self.cp_saved_live_keys = Some(self.live_keys.clone());
+                                }
                                 self.live_keys.retain(|&x0| self.fd_vec[x0.0 as usize].is_some());
                                 self.dead_keys = 0;
                             }
                         } else {
                             let mut __min_dirty_ts = self.dirty_since_ts;
+                            if !self.cp_frames.is_empty() && self.cp_saved_live_keys.is_none() {
+                                self.cp_saved_live_keys = Some(self.live_keys.clone());
+                            }
                             self.live_keys.retain(|&x0| {
                                 let Some((mut x1_cur, __old_ts,)) = self.fd_vec[x0.0 as usize] else {
                                     return false;
@@ -1103,6 +1185,9 @@ pub(crate) fn codegen_slotted_table_relation(
                                 if uf.#k_uf.is_root(x0) & #v_is_root {
                                     true
                                 } else {
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_vec.push((x0.0, self.fd_vec[x0.0 as usize]));
+                                    }
                                     if __min_dirty_ts.0 == 0 || __old_ts.0 < __min_dirty_ts.0 {
                                         __min_dirty_ts = __old_ts;
                                     }
@@ -1119,6 +1204,9 @@ pub(crate) fn codegen_slotted_table_relation(
                 } else {
                     quote! {
                         let mut __min_dirty_ts = self.dirty_since_ts;
+                        if !self.cp_frames.is_empty() && self.cp_saved_live_keys.is_none() {
+                            self.cp_saved_live_keys = Some(self.live_keys.clone());
+                        }
                         self.live_keys.retain(|&x0| {
                             let Some((mut x1_cur, __old_ts,)) = self.fd_vec[x0.0 as usize] else {
                                 return false;
@@ -1126,6 +1214,9 @@ pub(crate) fn codegen_slotted_table_relation(
                             if uf.#k_uf.is_root(x0) & #v_is_root {
                                 true
                             } else {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_vec.push((x0.0, self.fd_vec[x0.0 as usize]));
+                                }
                                 if __min_dirty_ts.0 == 0 || __old_ts.0 < __min_dirty_ts.0 {
                                     __min_dirty_ts = __old_ts;
                                 }
@@ -1200,8 +1291,14 @@ pub(crate) fn codegen_slotted_table_relation(
                     #[inline(never)]
                     fn apply_subsumes_raw(&mut self, subsumes: &mut Vec<(#k_col_ty,)>) {
                         for (x0,) in subsumes.drain(..) {
-                            if let Some(Some((_, _ts, subsumed,))) = self.fd_vec.get_mut(x0.id.0 as usize) {
+                            if let Some(__slot) = self.fd_vec.get_mut(x0.id.0 as usize)
+                                && let Some((_, _ts, subsumed,)) = __slot
+                            {
                                 if !*subsumed {
+                                    if !self.cp_frames.is_empty() {
+                                        let __old = *__slot;
+                                        self.cp_undo_vec.push((x0.id.0, __old));
+                                    }
                                     *subsumed = true;
                                     self.dirty = true;
                                     self.all_needs_rebuild = true;
@@ -1216,8 +1313,14 @@ pub(crate) fn codegen_slotted_table_relation(
                     fn apply_subsumes_deferred(&mut self, uf: &mut Unification) {
                         for (x0,) in self.deferred_subsumes.drain(..) {
                             let k = uf.#k_uf.find_root_imm(x0.id);
-                            if let Some(Some((_, _ts, subsumed,))) = self.fd_vec.get_mut(k.0 as usize) {
+                            if let Some(__slot) = self.fd_vec.get_mut(k.0 as usize)
+                                && let Some((_, _ts, subsumed,)) = __slot
+                            {
                                 if !*subsumed {
+                                    if !self.cp_frames.is_empty() {
+                                        let __old = *__slot;
+                                        self.cp_undo_vec.push((k.0, __old));
+                                    }
                                     *subsumed = true;
                                     self.dirty = true;
                                     self.all_needs_rebuild = true;
@@ -1239,7 +1342,11 @@ pub(crate) fn codegen_slotted_table_relation(
                         for (x0,) in deletes.drain(..) {
                             let k = uf.#k_uf.find_root_imm(x0.id);
                             if let Some(slot) = self.fd_vec.get_mut(k.0 as usize) {
-                                if let Some((_, __old_ts, ..)) = slot.take() {
+                                if let Some(__old) = slot.take() {
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_vec.push((k.0, Some(__old)));
+                                    }
+                                    let __old_ts = __old.1;
                                     if self.dirty_since_ts.0 == 0 || __old_ts.0 < self.dirty_since_ts.0 {
                                         self.dirty_since_ts = __old_ts;
                                     }
@@ -1250,6 +1357,9 @@ pub(crate) fn codegen_slotted_table_relation(
                             }
                         }
                         if removed {
+                            if !self.cp_frames.is_empty() && self.cp_saved_live_keys.is_none() {
+                                self.cp_saved_live_keys = Some(self.live_keys.clone());
+                            }
                             self.live_keys.retain(|&k| self.fd_vec[k.0 as usize].is_some());
                         }
                         removed
@@ -1280,10 +1390,14 @@ pub(crate) fn codegen_slotted_table_relation(
                         if k_idx >= self.fd_vec.len() {
                             self.fd_vec.resize(k_idx + 1, None);
                         }
+                        let __cp_old = self.fd_vec[k_idx];
                         if let Some(#occ_pat) = &mut self.fd_vec[k_idx] {
                             let changed = false;
                             #merge_stmt
                             if changed {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_vec.push((k.0, __cp_old));
+                                }
                                 #bump_y1
                                 let __old_ts = *timestamp;
                                 if self.dirty_since_ts.0 == 0 || __old_ts.0 < self.dirty_since_ts.0 {
@@ -1299,6 +1413,9 @@ pub(crate) fn codegen_slotted_table_relation(
                             }
                         } else {
                             let v = #find_v;
+                            if !self.cp_frames.is_empty() {
+                                self.cp_undo_vec.push((k.0, None));
+                            }
                             #bump_k
                             #bump_v
                             self.fd_vec[k_idx] = Some(#vac_val);
@@ -1351,10 +1468,17 @@ pub(crate) fn codegen_slotted_table_relation(
                         latest_timestamp: TimeStamp,
                     ) -> bool {
                         let old_live = std::mem::take(&mut self.live_keys);
+                        if !self.cp_frames.is_empty() && self.cp_saved_live_keys.is_none() {
+                            self.cp_saved_live_keys = Some(old_live.clone());
+                        }
                         let mut old_map: runtime::HashMap<#k_raw_ty, (#v_ty, TimeStamp)> =
                             runtime::HashMap::with_capacity_and_hasher(old_live.len(), Default::default());
                         for k in old_live {
+                            let __raw_old = self.fd_vec[k.0 as usize];
                             if let Some((v, ts)) = #read_old {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_vec.push((k.0, __raw_old));
+                                }
                                 old_map.insert(k, (v, ts));
                             }
                         }
@@ -1375,6 +1499,9 @@ pub(crate) fn codegen_slotted_table_relation(
                                 self.fd_vec[idx] = #old_entry;
                                 old_ts
                             } else {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_vec.push((k.0, None));
+                                }
                                 __changed = true;
                                 self.fd_vec[idx] = #new_entry;
                                 self.new.push((app_k, v));
@@ -1387,6 +1514,9 @@ pub(crate) fn codegen_slotted_table_relation(
                             __changed = true;
                         }
                         if __changed {
+                            if !self.cp_frames.is_empty() {
+                                self.cp_all_rebuilt = true;
+                            }
                             self.all = __rebuilt;
                             self.new.sort_unstable();
                             self.all.sort_unstable_by_key(|&(_, _, ts,)| ts.0);
@@ -1428,6 +1558,133 @@ pub(crate) fn codegen_slotted_table_relation(
                     #analysis_extras
                     #aggregate_source_method
                     #agg_target_method
+                    #[allow(dead_code, unused_variables)]
+                    #[inline]
+                    pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
+                        self.cp_frames.push((
+                            cp_ts,
+                            self.fd_vec.len(),
+                            self.live_keys.len(),
+                            self.dead_keys,
+                            self.all.len(),
+                            self.last_modified,
+                            self.cp_undo_vec.len(),
+                            self.cp_undo_all.len(),
+                            self.cp_all_rebuilt,
+                            (#(self.#max_sym_fields,)*),
+                        ));
+                    }
+                    #[allow(dead_code)]
+                    #[inline]
+                    pub(crate) fn commit_checkpoint(&mut self) {
+                        self.cp_frames.pop();
+                        if self.cp_frames.is_empty() {
+                            self.cp_undo_vec.clear();
+                            self.cp_undo_all.clear();
+                            self.cp_saved_live_keys = None;
+                            self.cp_all_rebuilt = false;
+                        }
+                    }
+                    #[allow(dead_code, unused_variables)]
+                    #[inline(never)]
+                    pub(crate) fn rollback(&mut self, uf: &Unification) {
+                        let Some((
+                            cp_ts,
+                            saved_fd_len,
+                            saved_live_len,
+                            saved_dead,
+                            saved_all_len,
+                            saved_last_mod,
+                            undo_vec_pos,
+                            undo_all_pos,
+                            prev_all_rebuilt,
+                            (#(#max_sym_fields,)*),
+                        )) = self.cp_frames.pop()
+                        else {
+                            return;
+                        };
+                        let touched = self.cp_undo_vec.len() > undo_vec_pos
+                            || self.cp_undo_all.len() > undo_all_pos
+                            || self.all.len() != saved_all_len
+                            || self.cp_all_rebuilt;
+                        for (idx, old) in self.cp_undo_vec.drain(undo_vec_pos..).rev() {
+                            if (idx as usize) < saved_fd_len {
+                                self.fd_vec[idx as usize] = old;
+                            }
+                        }
+                        self.fd_vec.truncate(saved_fd_len);
+                        if self.cp_frames.is_empty() {
+                            if let Some(saved_live) = self.cp_saved_live_keys.take() {
+                                self.live_keys = saved_live;
+                            } else if self.live_keys.len() > saved_live_len {
+                                self.live_keys.truncate(saved_live_len);
+                            }
+                        } else if self.live_keys.len() > saved_live_len {
+                            self.live_keys.truncate(saved_live_len);
+                        }
+                        self.dead_keys = saved_dead;
+                        if self.cp_all_rebuilt {
+                            self.all.clear();
+                            if #can_subsume {
+                                for &x0 in &self.live_keys {
+                                    if let Some((x1, ts, ..)) = self.fd_vec[x0.0 as usize] {
+                                        let __skip = {
+                                            // keep non-subsumed only
+                                            false
+                                        };
+                                        let _ = __skip;
+                                        let app_k = runtime::Applied::new(x0, uf.#k_uf.live_slots(x0));
+                                        self.all.push((app_k, x1, ts,));
+                                    }
+                                }
+                            } else {
+                                for &x0 in &self.live_keys {
+                                    if let Some((x1, ts, ..)) = self.fd_vec[x0.0 as usize] {
+                                        let app_k = runtime::Applied::new(x0, uf.#k_uf.live_slots(x0));
+                                        self.all.push((app_k, x1, ts,));
+                                    }
+                                }
+                            }
+                            self.all.sort_unstable_by_key(|&(_, _, ts,)| ts.0);
+                            self.cp_undo_all.truncate(undo_all_pos);
+                        } else if self.cp_undo_all.len() > undo_all_pos {
+                            let cut = self.all.partition_point(|&(_, _, ts,)| ts <= cp_ts);
+                            self.all.truncate(cut);
+                            let mut min_ts = TimeStamp(u32::MAX);
+                            for row in self.cp_undo_all.drain(undo_all_pos..) {
+                                let (_, _, ts,) = row;
+                                if ts <= cp_ts {
+                                    if ts.0 < min_ts.0 {
+                                        min_ts = ts;
+                                    }
+                                    self.all.push(row);
+                                }
+                            }
+                            if min_ts.0 != u32::MAX {
+                                let sort_start = self.all.partition_point(|&(_, _, ts,)| ts < min_ts);
+                                self.all[sort_start..].sort_unstable_by_key(|&(_, _, ts,)| ts.0);
+                            }
+                        } else if self.all.len() > saved_all_len {
+                            self.all.truncate(saved_all_len);
+                        }
+                        self.cp_all_rebuilt = prev_all_rebuilt;
+                        self.new.clear();
+                        self.last_modified = saved_last_mod;
+                        if cp_ts.0 > 0 && saved_last_mod == cp_ts {
+                            let start = self.all.partition_point(|&(_, _, ts,)| ts < cp_ts);
+                            self.new.extend(self.all[start..].iter().copied().map(|(x0, x1, _ts,)| (x0, x1)));
+                        }
+                        #(self.#max_sym_fields = #max_sym_fields;)*
+                        #(#reset_num_uprooted)*
+                        self.dirty = false;
+                        self.all_needs_rebuild = false;
+                        self.dirty_since_ts = TimeStamp(0);
+                        #clear_analysis_target
+                        #clear_analysis_source
+                        if touched {
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                    }
                     #[allow(dead_code)]
                     #[inline]
                     pub fn get(&self, (x0,): (#k_col_ty,)) -> Option<#v_ty> {
@@ -1590,8 +1847,15 @@ pub(crate) fn codegen_slotted_table_relation(
                                     if __keep {
                                         self.all[__write] = __row;
                                         __write += 1;
-                                    } else if __any_live_sec {
-                                        __removed.push(__row);
+                                    } else {
+                                        if let Some(&(cp_ts, ..)) = self.cp_frames.last()
+                                            && ts <= cp_ts
+                                        {
+                                            self.cp_undo_all.push(__row);
+                                        }
+                                        if __any_live_sec {
+                                            __removed.push(__row);
+                                        }
                                     }
                                 }
                                 self.all.truncate(__write);
@@ -1615,6 +1879,9 @@ pub(crate) fn codegen_slotted_table_relation(
                                 self.last_modified = self.all.last().map_or(TimeStamp(0), |&(_, _, ts,)| ts);
                                 #(self.#secondary_apply_diff_fns(&__removed, &[], latest_timestamp, __old_all_len, __new_all_len);)*
                             } else {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_all_rebuilt = true;
+                                }
                                 self.new.clear();
                                 self.all.clear();
                                 #rebuild_body
@@ -1869,7 +2136,7 @@ pub(crate) fn codegen_slotted_table_relation(
             let mut same_sort_key_cols: Vec<(ColumnId, bool)> = Vec::new();
             let mut parent_index_out_col: Option<(ColumnId, bool)> = None;
             let mut parent_index_out_raw_ty: Option<TokenStream> = None;
-            if is_analysis_source && value_columns.len() == 1 {
+            if (is_analysis_source || is_best_source) && value_columns.len() == 1 {
                 let out_col = *value_columns.keys().next().unwrap();
                 let out_ty_id = rel.columns[out_col];
                 if theory.types[out_ty_id].is_eclass() {
@@ -1992,7 +2259,9 @@ pub(crate) fn codegen_slotted_table_relation(
                     }
                 };
                 quote! {
-                    if self.child_parents.entries_len() > self.#field_ident.len().saturating_mul(4).max(256) {
+                    if self.cp_frames.is_empty()
+                        && self.child_parents.entries_len() > self.#field_ident.len().saturating_mul(4).max(256)
+                    {
                         self.child_parents.clear();
                         #rebuild_cp
                     }
@@ -2001,38 +2270,95 @@ pub(crate) fn codegen_slotted_table_relation(
                 quote! {}
             };
 
+            let hm_entry_ty = if can_subsume {
+                quote! { (#(#val_ty,)* TimeStamp, bool,) }
+            } else {
+                quote! { (#(#val_ty,)* TimeStamp,) }
+            };
+            let (cp_child_parents_chk, cp_child_parents_commit, cp_child_parents_rb) =
+                if has_child_parents {
+                    (
+                        quote! { self.child_parents.checkpoint(); },
+                        quote! { self.child_parents.commit_checkpoint(); },
+                        quote! { self.child_parents.rollback(); },
+                    )
+                } else {
+                    (quote! {}, quote! {}, quote! {})
+                };
             let primary_fields = if can_subsume {
                 quote! {
                     #serde_map
-                    #field_ident: runtime::HashMap<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp, bool,)>,
+                    #field_ident: runtime::HashMap<(#(#key_ty,)*), #hm_entry_ty>,
                     #child_parents_field
                     #serde_skip
                     deferred_subsumes: Vec<(#(#key_ty,)*)>,
                     #serde_skip
                     uprooted_buf: Vec<(<Self as Relation>::Row, bool,)>,
+                    #serde_skip
+                    cp_frames: Vec<(TimeStamp, usize, TimeStamp, usize, usize, usize, bool, (#(#max_sym_u32,)*))>,
+                    #serde_skip
+                    cp_undo_map: Vec<((#(#key_ty,)*), Option<#hm_entry_ty>)>,
+                    #serde_skip
+                    cp_undo_all: Vec<(#(#col_ty,)* TimeStamp,)>,
+                    #serde_skip
+                    cp_undo_replaced: Vec<((#(#col_ty,)* TimeStamp,), (#(#col_ty,)* TimeStamp,))>,
+                    #serde_skip
+                    cp_all_rebuilt: bool,
                 }
             } else {
                 quote! {
                     #serde_map
-                    #field_ident: runtime::HashMap<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp,)>,
+                    #field_ident: runtime::HashMap<(#(#key_ty,)*), #hm_entry_ty>,
                     #child_parents_field
+                    #serde_skip
+                    cp_frames: Vec<(TimeStamp, usize, TimeStamp, usize, usize, usize, bool, (#(#max_sym_u32,)*))>,
+                    #serde_skip
+                    cp_undo_map: Vec<((#(#key_ty,)*), Option<#hm_entry_ty>)>,
+                    #serde_skip
+                    cp_undo_all: Vec<(#(#col_ty,)* TimeStamp,)>,
+                    #serde_skip
+                    cp_undo_replaced: Vec<((#(#col_ty,)* TimeStamp,), (#(#col_ty,)* TimeStamp,))>,
+                    #serde_skip
+                    cp_all_rebuilt: bool,
                 }
             };
             let clear_subsume = if can_subsume {
                 quote! {
                     self.deferred_subsumes.clear();
                     self.uprooted_buf.clear();
+                    self.cp_frames.clear();
+                    self.cp_undo_map.clear();
+                    self.cp_undo_all.clear();
+                    self.cp_undo_replaced.clear();
+                    self.cp_all_rebuilt = false;
                 }
             } else {
-                quote! {}
+                quote! {
+                    self.cp_frames.clear();
+                    self.cp_undo_map.clear();
+                    self.cp_undo_all.clear();
+                    self.cp_undo_replaced.clear();
+                    self.cp_all_rebuilt = false;
+                }
             };
             let clone_subsume = if can_subsume {
                 quote! {
                     deferred_subsumes: self.deferred_subsumes.clone(),
                     uprooted_buf: self.uprooted_buf.clone(),
+                    cp_frames: Vec::new(),
+                    cp_undo_map: Vec::new(),
+                    cp_undo_all: Vec::new(),
+                    cp_undo_replaced: Vec::new(),
+                    cp_all_rebuilt: false,
                 }
             } else {
-                quote! {}
+                quote! {
+                    cp_frames: Vec::new(),
+                    cp_undo_map: Vec::new(),
+                    cp_undo_all: Vec::new(),
+                    cp_undo_replaced: Vec::new(),
+                    cp_all_rebuilt: false,
+                }
             };
 
             let key_has_fresh_uproots = {
@@ -2057,10 +2383,14 @@ pub(crate) fn codegen_slotted_table_relation(
                         let mut __check_revive = false;
                         match self.#field_ident.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
+                                let __cp_old = *entry.get();
                                 let (#(#val_y,)* timestamp, subsumed,) = entry.get_mut();
                                 let changed = false;
                                 #merge_stmts
                                 if changed {
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_map.push((__canon_key, Some(__cp_old)));
+                                    }
                                     #bump_occupied_vals
                                     let __old_ts = *timestamp;
                                     if self.dirty_since_ts.0 == 0 || __old_ts.0 < self.dirty_since_ts.0 {
@@ -2083,6 +2413,9 @@ pub(crate) fn codegen_slotted_table_relation(
                             runtime::HashMapEntry::Vacant(entry) => {
                                 #(#project_vacant_vals)*
                                 entry.insert((#(#value_ident,)* latest_timestamp, false,));
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_map.push((__canon_key, None));
+                                }
                                 #push_child_parents
                                 #bump_vacant_all
                                 self.new.push((#(#columns,)*));
@@ -2096,9 +2429,11 @@ pub(crate) fn codegen_slotted_table_relation(
                                 .get(&__raw_key)
                                 .is_some_and(|&(#(#val_ignore,)* _ts, s,)| s);
                             if !__raw_subsumed {
-                                if let Some((#(#val_y,)* timestamp, subsumed,)) =
-                                    self.#field_ident.get_mut(&__canon_key)
-                                {
+                                if let Some(__entry_ref) = self.#field_ident.get_mut(&__canon_key) {
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_map.push((__canon_key, Some(*__entry_ref)));
+                                    }
+                                    let (#(#val_y,)* timestamp, subsumed,) = __entry_ref;
                                     let __old_ts = *timestamp;
                                     if self.dirty_since_ts.0 == 0 || __old_ts.0 < self.dirty_since_ts.0 {
                                         self.dirty_since_ts = __old_ts;
@@ -2123,10 +2458,14 @@ pub(crate) fn codegen_slotted_table_relation(
                         let (#(#key_ident,)*) = __canon_key;
                         match self.#field_ident.entry(__canon_key) {
                             runtime::HashMapEntry::Occupied(mut entry) => {
+                                let __cp_old = *entry.get();
                                 let (#(#val_y,)* timestamp,) = entry.get_mut();
                                 let changed = false;
                                 #merge_stmts
                                 if changed {
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_map.push((__canon_key, Some(__cp_old)));
+                                    }
                                     #bump_occupied_vals
                                     let __old_ts = *timestamp;
                                     if self.dirty_since_ts.0 == 0 || __old_ts.0 < self.dirty_since_ts.0 {
@@ -2144,6 +2483,9 @@ pub(crate) fn codegen_slotted_table_relation(
                             runtime::HashMapEntry::Vacant(entry) => {
                                 #(#project_vacant_vals)*
                                 entry.insert((#(#value_ident,)* latest_timestamp,));
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_map.push((__canon_key, None));
+                                }
                                 #push_child_parents
                                 #bump_vacant_all
                                 self.new.push((#(#columns,)*));
@@ -2226,8 +2568,13 @@ pub(crate) fn codegen_slotted_table_relation(
                                 for __key in self.child_parents.iter(__raw_u) {
                                     let (#(#key_ident,)*) = __key;
                                     if #keys_are_canon {
-                                        if let Some((#(#val_y,)* __row_ts, subsumed,)) = self.#field_ident.get_mut(&__key) {
+                                        if let Some(__entry_ref) = self.#field_ident.get_mut(&__key) {
+                                            let __cp_old = *__entry_ref;
+                                            let (#(#val_y,)* __row_ts, subsumed,) = __entry_ref;
                                             if !(#vals_canon_check) {
+                                                if !self.cp_frames.is_empty() {
+                                                    self.cp_undo_map.push((__key, Some(__cp_old)));
+                                                }
                                                 __any_val_uprooted = true;
                                                 if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
                                                     __min_dirty_ts = *__row_ts;
@@ -2239,7 +2586,11 @@ pub(crate) fn codegen_slotted_table_relation(
                                                 }
                                             }
                                         }
-                                    } else if let Some((#(#value_ident,)* __row_ts, subsumed,)) = self.#field_ident.remove(&__key) {
+                                    } else if let Some(__removed_val) = self.#field_ident.remove(&__key) {
+                                        if !self.cp_frames.is_empty() {
+                                            self.cp_undo_map.push((__key, Some(__removed_val)));
+                                        }
+                                        let (#(#value_ident,)* __row_ts, subsumed,) = __removed_val;
                                         if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
                                             __min_dirty_ts = __row_ts;
                                         }
@@ -2249,9 +2600,16 @@ pub(crate) fn codegen_slotted_table_relation(
                             }
                         },
                         quote! {
-                            self.#field_ident.retain(|&(#(#key_ident,)*), (#(#val_y,)* __row_ts, subsumed,)| {
+                            let __cp_active = !self.cp_frames.is_empty();
+                            let __cp_undo_map = &mut self.cp_undo_map;
+                            self.#field_ident.retain(|&(#(#key_ident,)*), __entry_ref| {
+                                let __cp_old = *__entry_ref;
+                                let (#(#val_y,)* __row_ts, subsumed,) = __entry_ref;
                                 if #keys_are_canon {
                                     if !(#vals_canon_check) {
+                                        if __cp_active {
+                                            __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
+                                        }
                                         __any_val_uprooted = true;
                                         if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
                                             __min_dirty_ts = *__row_ts;
@@ -2264,6 +2622,9 @@ pub(crate) fn codegen_slotted_table_relation(
                                     }
                                     true
                                 } else {
+                                    if __cp_active {
+                                        __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
+                                    }
                                     if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
                                         __min_dirty_ts = *__row_ts;
                                     }
@@ -2283,8 +2644,13 @@ pub(crate) fn codegen_slotted_table_relation(
                                 for __key in self.child_parents.iter(__raw_u) {
                                     let (#(#key_ident,)*) = __key;
                                     if #keys_are_canon {
-                                        if let Some((#(#val_y,)* __row_ts,)) = self.#field_ident.get_mut(&__key) {
+                                        if let Some(__entry_ref) = self.#field_ident.get_mut(&__key) {
+                                            let __cp_old = *__entry_ref;
+                                            let (#(#val_y,)* __row_ts,) = __entry_ref;
                                             if !(#vals_canon_check) {
+                                                if !self.cp_frames.is_empty() {
+                                                    self.cp_undo_map.push((__key, Some(__cp_old)));
+                                                }
                                                 __any_val_uprooted = true;
                                                 if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
                                                     __min_dirty_ts = *__row_ts;
@@ -2294,7 +2660,11 @@ pub(crate) fn codegen_slotted_table_relation(
                                                 #push_source_occupied
                                             }
                                         }
-                                    } else if let Some((#(#value_ident,)* __row_ts,)) = self.#field_ident.remove(&__key) {
+                                    } else if let Some(__removed_val) = self.#field_ident.remove(&__key) {
+                                        if !self.cp_frames.is_empty() {
+                                            self.cp_undo_map.push((__key, Some(__removed_val)));
+                                        }
+                                        let (#(#value_ident,)* __row_ts,) = __removed_val;
                                         if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
                                             __min_dirty_ts = __row_ts;
                                         }
@@ -2304,9 +2674,16 @@ pub(crate) fn codegen_slotted_table_relation(
                             }
                         },
                         quote! {
-                            self.#field_ident.retain(|&(#(#key_ident,)*), (#(#val_y,)* __row_ts,)| {
+                            let __cp_active = !self.cp_frames.is_empty();
+                            let __cp_undo_map = &mut self.cp_undo_map;
+                            self.#field_ident.retain(|&(#(#key_ident,)*), __entry_ref| {
+                                let __cp_old = *__entry_ref;
+                                let (#(#val_y,)* __row_ts,) = __entry_ref;
                                 if #keys_are_canon {
                                     if !(#vals_canon_check) {
+                                        if __cp_active {
+                                            __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
+                                        }
                                         __any_val_uprooted = true;
                                         if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
                                             __min_dirty_ts = *__row_ts;
@@ -2317,6 +2694,9 @@ pub(crate) fn codegen_slotted_table_relation(
                                     }
                                     true
                                 } else {
+                                    if __cp_active {
+                                        __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
+                                    }
                                     if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
                                         __min_dirty_ts = *__row_ts;
                                     }
@@ -2339,9 +2719,16 @@ pub(crate) fn codegen_slotted_table_relation(
                 }
             } else if can_subsume {
                 quote! {
-                    self.#field_ident.retain(|&(#(#key_ident,)*), (#(#val_y,)* __row_ts, subsumed,)| {
+                    let __cp_active = !self.cp_frames.is_empty();
+                    let __cp_undo_map = &mut self.cp_undo_map;
+                    self.#field_ident.retain(|&(#(#key_ident,)*), __entry_ref| {
+                        let __cp_old = *__entry_ref;
+                        let (#(#val_y,)* __row_ts, subsumed,) = __entry_ref;
                         if #keys_are_canon {
                             if !(#vals_canon_check) {
+                                if __cp_active {
+                                    __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
+                                }
                                 __any_val_uprooted = true;
                                 if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
                                     __min_dirty_ts = *__row_ts;
@@ -2354,6 +2741,9 @@ pub(crate) fn codegen_slotted_table_relation(
                             }
                             true
                         } else {
+                            if __cp_active {
+                                __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
+                            }
                             if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
                                 __min_dirty_ts = *__row_ts;
                             }
@@ -2365,9 +2755,16 @@ pub(crate) fn codegen_slotted_table_relation(
                 }
             } else {
                 quote! {
-                    self.#field_ident.retain(|&(#(#key_ident,)*), (#(#val_y,)* __row_ts,)| {
+                    let __cp_active = !self.cp_frames.is_empty();
+                    let __cp_undo_map = &mut self.cp_undo_map;
+                    self.#field_ident.retain(|&(#(#key_ident,)*), __entry_ref| {
+                        let __cp_old = *__entry_ref;
+                        let (#(#val_y,)* __row_ts,) = __entry_ref;
                         if #keys_are_canon {
                             if !(#vals_canon_check) {
+                                if __cp_active {
+                                    __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
+                                }
                                 __any_val_uprooted = true;
                                 if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
                                     __min_dirty_ts = *__row_ts;
@@ -2378,6 +2775,9 @@ pub(crate) fn codegen_slotted_table_relation(
                             }
                             true
                         } else {
+                            if __cp_active {
+                                __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
+                            }
                             if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
                                 __min_dirty_ts = *__row_ts;
                             }
@@ -2414,6 +2814,7 @@ pub(crate) fn codegen_slotted_table_relation(
                             let (#(#key_ident,)*) = __canon_key;
                             match self.#field_ident.entry(__canon_key) {
                                 runtime::HashMapEntry::Occupied(mut entry) => {
+                                    let __cp_old = *entry.get();
                                     let (#(#val_y,)* timestamp, subsumed,) = entry.get_mut();
                                     let changed = false;
                                     #merge_stmts
@@ -2422,6 +2823,9 @@ pub(crate) fn codegen_slotted_table_relation(
                                         *subsumed = false;
                                     }
                                     if changed || __revived {
+                                        if !self.cp_frames.is_empty() {
+                                            self.cp_undo_map.push((__canon_key, Some(__cp_old)));
+                                        }
                                         #bump_occupied_vals
                                         let __old_ts = *timestamp;
                                         if self.dirty_since_ts.0 == 0 || __old_ts.0 < self.dirty_since_ts.0 {
@@ -2441,6 +2845,9 @@ pub(crate) fn codegen_slotted_table_relation(
                                 runtime::HashMapEntry::Vacant(entry) => {
                                     #(#project_vacant_vals)*
                                     entry.insert((#(#value_ident,)* latest_timestamp, was_subsumed,));
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_map.push((__canon_key, None));
+                                    }
                                     #push_child_parents
                                     #bump_vacant_all
                                     if !was_subsumed {
@@ -2507,20 +2914,69 @@ pub(crate) fn codegen_slotted_table_relation(
                 }
             };
 
+            let (
+                best_dirty_field,
+                clear_best_dirty,
+                clone_best_dirty,
+                push_best_dirty_subsume,
+                push_best_dirty_delete,
+            ) = if is_best_source && (can_subsume || can_delete) && value_columns.len() == 1 {
+                let out_col = *value_columns.keys().next().unwrap();
+                let out_type = &theory.types[rel.columns[out_col]];
+                if out_type.is_eclass() {
+                    let out_raw_ty = ident::type_raw_ty(out_type);
+                    let out_ident = ident::column(out_col);
+                    let out_val_y = ident::column_alt(out_col);
+                    let push_sub = if out_type.is_slotted() {
+                        quote! { self.best_dirty_roots.push((*#out_val_y).id); }
+                    } else {
+                        quote! { self.best_dirty_roots.push(*#out_val_y); }
+                    };
+                    let push_del = if out_type.is_slotted() {
+                        quote! { self.best_dirty_roots.push(#out_ident.id); }
+                    } else {
+                        quote! { self.best_dirty_roots.push(#out_ident); }
+                    };
+                    (
+                        quote! {
+                            #serde_skip
+                            pub(crate) best_dirty_roots: Vec<#out_raw_ty>,
+                        },
+                        quote! { self.best_dirty_roots.clear(); },
+                        quote! { best_dirty_roots: self.best_dirty_roots.clone(), },
+                        push_sub,
+                        push_del,
+                    )
+                } else {
+                    (quote! {}, quote! {}, quote! {}, quote! {}, quote! {})
+                }
+            } else {
+                (quote! {}, quote! {}, quote! {}, quote! {}, quote! {})
+            };
+
             let subsume_methods = if can_subsume {
+                let subsume_val_pat = if is_best_source && value_columns.len() == 1 {
+                    quote! { #(#val_y,)* }
+                } else {
+                    quote! { #(#val_ignore,)* }
+                };
                 quote! {
                     #[allow(unused_variables)]
                     #[inline(never)]
                     fn apply_subsumes_raw(&mut self, subsumes: &mut Vec<(#(#key_ty,)*)>) {
                         for key in subsumes.drain(..) {
-                            if let Some((#(#val_ignore,)* __row_ts, subsumed,)) =
-                                self.#field_ident.get_mut(&key)
-                            {
+                            if let Some(__entry_ref) = self.#field_ident.get_mut(&key) {
+                                let __cp_old = *__entry_ref;
+                                let (#subsume_val_pat __row_ts, subsumed,) = __entry_ref;
                                 if !*subsumed {
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_map.push((key, Some(__cp_old)));
+                                    }
                                     if self.dirty_since_ts.0 == 0 || __row_ts.0 < self.dirty_since_ts.0 {
                                         self.dirty_since_ts = *__row_ts;
                                     }
                                     *subsumed = true;
+                                    #push_best_dirty_subsume
                                     self.dirty = true;
                                     self.all_needs_rebuild = true;
                                 }
@@ -2534,14 +2990,18 @@ pub(crate) fn codegen_slotted_table_relation(
                     fn apply_subsumes_deferred(&mut self, uf: &mut Unification) {
                         for key in self.deferred_subsumes.drain(..) {
                             let (_num_pub, _shape_map, __canon_key) = Self::normalize_keys(key, uf);
-                            if let Some((#(#val_ignore,)* __row_ts, subsumed,)) =
-                                self.#field_ident.get_mut(&__canon_key)
-                            {
+                            if let Some(__entry_ref) = self.#field_ident.get_mut(&__canon_key) {
+                                let __cp_old = *__entry_ref;
+                                let (#subsume_val_pat __row_ts, subsumed,) = __entry_ref;
                                 if !*subsumed {
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_map.push((__canon_key, Some(__cp_old)));
+                                    }
                                     if self.dirty_since_ts.0 == 0 || __row_ts.0 < self.dirty_since_ts.0 {
                                         self.dirty_since_ts = *__row_ts;
                                     }
                                     *subsumed = true;
+                                    #push_best_dirty_subsume
                                     self.dirty = true;
                                     self.all_needs_rebuild = true;
                                 }
@@ -2554,10 +3014,15 @@ pub(crate) fn codegen_slotted_table_relation(
             };
 
             let delete_method = if can_delete {
-                let old_ts_pat = if can_subsume {
-                    quote! { (#(#val_ignore,)* __old_ts, _sub,) }
+                let del_val_pat = if is_best_source && value_columns.len() == 1 {
+                    quote! { #(#value_ident,)* }
                 } else {
-                    quote! { (#(#val_ignore,)* __old_ts,) }
+                    quote! { #(#val_ignore,)* }
+                };
+                let old_ts_pat = if can_subsume {
+                    quote! { (#del_val_pat __old_ts, _sub,) }
+                } else {
+                    quote! { (#del_val_pat __old_ts,) }
                 };
                 quote! {
                     #[allow(unused_variables)]
@@ -2566,10 +3031,15 @@ pub(crate) fn codegen_slotted_table_relation(
                         let mut removed = false;
                         for key in deletes.drain(..) {
                             let (_num_pub, _shape_map, __canon_key) = Self::normalize_keys(key, uf);
-                            if let Some(#old_ts_pat) = self.#field_ident.remove(&__canon_key) {
+                            if let Some(__removed_val) = self.#field_ident.remove(&__canon_key) {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_map.push((__canon_key, Some(__removed_val)));
+                                }
+                                let #old_ts_pat = __removed_val;
                                 if self.dirty_since_ts.0 == 0 || __old_ts.0 < self.dirty_since_ts.0 {
                                     self.dirty_since_ts = __old_ts;
                                 }
+                                #push_best_dirty_delete
                                 self.dirty = true;
                                 self.all_needs_rebuild = true;
                                 removed = true;
@@ -2615,6 +3085,125 @@ pub(crate) fn codegen_slotted_table_relation(
                             })
                         }
                     }
+                }
+            } else {
+                quote! {}
+            };
+
+            let best_source_extras = if is_best_source && value_columns.len() == 1 {
+                let out_col = *value_columns.keys().next().unwrap();
+                let out_type = &theory.types[rel.columns[out_col]];
+                if out_type.is_eclass() {
+                    let out_ty = ident::type_ty(out_type);
+                    let out_raw_ty = ident::type_raw_ty(out_type);
+                    let out_uf = ident::type_uf(out_type);
+                    let sort_enode_ty = ident::sort_enode_ty(out_type);
+                    let find_val_root = if out_type.is_slotted() {
+                        quote! { uf.#out_uf.find_root_imm(value.id) }
+                    } else {
+                        quote! { uf.#out_uf.find_imm(value) }
+                    };
+                    let key_touches_child = if same_sort_key_cols.is_empty() {
+                        quote! { false }
+                    } else {
+                        let checks: Vec<TokenStream> = same_sort_key_cols
+                            .iter()
+                            .map(|&(c, is_slotted)| {
+                                let id = ident::column(c);
+                                if is_slotted {
+                                    quote! { #id.id.0 == child_raw }
+                                } else {
+                                    quote! { #id.0 == child_raw }
+                                }
+                            })
+                            .collect();
+                        quote! { (false #(|| #checks)*) }
+                    };
+                    if can_subsume {
+                        quote! {
+                            #[allow(dead_code)]
+                            #[inline]
+                            pub(crate) fn is_key_live(&self, key: &(#(#key_ty,)*)) -> bool {
+                                self.#field_ident
+                                    .get(key)
+                                    .is_some_and(|&(_, _ts, subsumed,)| !subsumed)
+                            }
+                            #[allow(dead_code)]
+                            pub(crate) fn for_each_live_enode_of_root(
+                                &self,
+                                root: #out_raw_ty,
+                                uf: &Unification,
+                                mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                            ) {
+                                for __key in self.child_parents.iter(root.0) {
+                                    if let Some(&(value, _ts, false,)) = self.#field_ident.get(&__key) {
+                                        if #find_val_root == root {
+                                            let (#(#key_ident,)*) = __key;
+                                            f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
+                                        }
+                                    }
+                                }
+                            }
+                            #[allow(dead_code)]
+                            pub(crate) fn for_each_parent_root_of(
+                                &self,
+                                child_raw: u32,
+                                uf: &Unification,
+                                mut f: impl FnMut(#out_raw_ty),
+                            ) {
+                                for __key in self.child_parents.iter(child_raw) {
+                                    let (#(#key_ident,)*) = __key;
+                                    if #key_touches_child {
+                                        if let Some(&(value, _ts, false,)) = self.#field_ident.get(&__key) {
+                                            f(#find_val_root);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        quote! {
+                            #[allow(dead_code)]
+                            #[inline]
+                            pub(crate) fn is_key_live(&self, key: &(#(#key_ty,)*)) -> bool {
+                                self.#field_ident.contains_key(key)
+                            }
+                            #[allow(dead_code)]
+                            pub(crate) fn for_each_live_enode_of_root(
+                                &self,
+                                root: #out_raw_ty,
+                                uf: &Unification,
+                                mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                            ) {
+                                for __key in self.child_parents.iter(root.0) {
+                                    if let Some(&(value, _ts,)) = self.#field_ident.get(&__key) {
+                                        if #find_val_root == root {
+                                            let (#(#key_ident,)*) = __key;
+                                            f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
+                                        }
+                                    }
+                                }
+                            }
+                            #[allow(dead_code)]
+                            pub(crate) fn for_each_parent_root_of(
+                                &self,
+                                child_raw: u32,
+                                uf: &Unification,
+                                mut f: impl FnMut(#out_raw_ty),
+                            ) {
+                                for __key in self.child_parents.iter(child_raw) {
+                                    let (#(#key_ident,)*) = __key;
+                                    if #key_touches_child {
+                                        if let Some(&(value, _ts,)) = self.#field_ident.get(&__key) {
+                                            f(#find_val_root);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    quote! {}
                 }
             } else {
                 quote! {}
@@ -2909,6 +3498,11 @@ pub(crate) fn codegen_slotted_table_relation(
                         latest_timestamp: TimeStamp,
                     ) -> bool {
                         let mut old_map = std::mem::take(&mut self.#field_ident);
+                        if !self.cp_frames.is_empty() {
+                            for (&k, &v) in &old_map {
+                                self.cp_undo_map.push((k, Some(v)));
+                            }
+                        }
                         self.new.clear();
                         let mut __changed = false;
                         for (#(#columns,)*) in rows {
@@ -2919,6 +3513,9 @@ pub(crate) fn codegen_slotted_table_relation(
                             {
                                 self.#field_ident.insert(key, #old_entry);
                             } else {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_map.push((key, None));
+                                }
                                 __changed = true;
                                 self.#field_ident.insert(key, #new_entry);
                                 self.new.push((#(#columns,)*));
@@ -2928,6 +3525,9 @@ pub(crate) fn codegen_slotted_table_relation(
                             __changed = true;
                         }
                         if __changed {
+                            if !self.cp_frames.is_empty() {
+                                self.cp_all_rebuilt = true;
+                            }
                             self.all.clear();
                             for (&(#(#key_ident,)*), &#rebuild_pat) in self.#field_ident.iter() {
                                 self.all.push((#(#columns,)* ts,));
@@ -3024,6 +3624,7 @@ pub(crate) fn codegen_slotted_table_relation(
                     #(#secondary_fields)*
                     #analysis_target_field
                     #analysis_source_field
+                    #best_dirty_field
                     #aggregate_source_field
                     #(#uf_num_uprooted_at_latest_retain: usize,)*
                     #(#max_sym_fields: u32,)*
@@ -3038,9 +3639,135 @@ pub(crate) fn codegen_slotted_table_relation(
                     #subsume_methods
                     #delete_method
                     #analysis_source_extras
+                    #best_source_extras
                     #aggregate_source_method
                     #agg_target_method
                     #for_each_enode_method
+                    #[allow(dead_code, unused_variables)]
+                    #[inline]
+                    pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
+                        #cp_child_parents_chk
+                        self.cp_frames.push((
+                            cp_ts,
+                            self.all.len(),
+                            self.last_modified,
+                            self.cp_undo_map.len(),
+                            self.cp_undo_all.len(),
+                            self.cp_undo_replaced.len(),
+                            self.cp_all_rebuilt,
+                            (#(self.#max_sym_fields,)*),
+                        ));
+                    }
+                    #[allow(dead_code)]
+                    #[inline]
+                    pub(crate) fn commit_checkpoint(&mut self) {
+                        #cp_child_parents_commit
+                        self.cp_frames.pop();
+                        if self.cp_frames.is_empty() {
+                            self.cp_undo_map.clear();
+                            self.cp_undo_all.clear();
+                            self.cp_undo_replaced.clear();
+                            self.cp_all_rebuilt = false;
+                        }
+                    }
+                    #[allow(dead_code, unused_variables)]
+                    #[inline(never)]
+                    pub(crate) fn rollback(&mut self, _uf: &Unification) {
+                        let Some((
+                            cp_ts,
+                            saved_all_len,
+                            saved_last_mod,
+                            undo_map_pos,
+                            undo_all_pos,
+                            undo_rep_pos,
+                            prev_all_rebuilt,
+                            (#(#max_sym_fields,)*),
+                        )) = self.cp_frames.pop()
+                        else {
+                            return;
+                        };
+                        let touched = self.cp_undo_map.len() > undo_map_pos
+                            || self.cp_undo_all.len() > undo_all_pos
+                            || self.cp_undo_replaced.len() > undo_rep_pos
+                            || self.all.len() != saved_all_len
+                            || self.cp_all_rebuilt;
+                        for (k, old) in self.cp_undo_map.drain(undo_map_pos..).rev() {
+                            match old {
+                                Some(v) => {
+                                    self.#field_ident.insert(k, v);
+                                }
+                                None => {
+                                    self.#field_ident.remove(&k);
+                                }
+                            }
+                        }
+                        #cp_child_parents_rb
+                        if self.cp_all_rebuilt {
+                            self.all.clear();
+                            let latest_timestamp = TimeStamp(u32::MAX);
+                            #rebuild_body
+                            self.all.sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                            self.cp_undo_all.truncate(undo_all_pos);
+                            self.cp_undo_replaced.truncate(undo_rep_pos);
+                        } else {
+                            let had_all_removed = self.cp_undo_all.len() > undo_all_pos;
+                            let had_all_rep = self.cp_undo_replaced.len() > undo_rep_pos;
+                            if had_all_removed || had_all_rep {
+                                let cut = self.all.partition_point(|&(#(#all_cols,)* ts,)| ts <= cp_ts);
+                                self.all.truncate(cut);
+                                for (updated_row, orig_row) in self.cp_undo_replaced.drain(undo_rep_pos..).rev() {
+                                    let (#(#all_cols,)* uts,) = updated_row;
+                                    if uts <= cp_ts {
+                                        let lo = self.all.partition_point(|&(#(#all_cols,)* ts,)| ts < uts);
+                                        for slot in &mut self.all[lo..] {
+                                            if *slot == updated_row {
+                                                *slot = orig_row;
+                                                break;
+                                            }
+                                            let (#(#all_cols,)* ts,) = *slot;
+                                            if ts > uts {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut min_ts = TimeStamp(u32::MAX);
+                                for row in self.cp_undo_all.drain(undo_all_pos..) {
+                                    let (#(#all_cols,)* ts,) = row;
+                                    if ts <= cp_ts {
+                                        if ts.0 < min_ts.0 {
+                                            min_ts = ts;
+                                        }
+                                        self.all.push(row);
+                                    }
+                                }
+                                if min_ts.0 != u32::MAX {
+                                    let sort_start = self.all.partition_point(|&(#(#all_cols,)* ts,)| ts < min_ts);
+                                    self.all[sort_start..].sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                                }
+                            } else if self.all.len() > saved_all_len {
+                                self.all.truncate(saved_all_len);
+                            }
+                        }
+                        self.cp_all_rebuilt = prev_all_rebuilt;
+                        self.new.clear();
+                        self.last_modified = saved_last_mod;
+                        if cp_ts.0 > 0 && saved_last_mod == cp_ts {
+                            let start = self.all.partition_point(|&(#(#all_cols,)* ts,)| ts < cp_ts);
+                            self.new.extend(self.all[start..].iter().copied().map(|(#(#all_cols,)* _ts,)| (#(#all_cols,)*)));
+                        }
+                        #(self.#max_sym_fields = #max_sym_fields;)*
+                        #(#reset_num_uprooted)*
+                        self.dirty = false;
+                        self.all_needs_rebuild = false;
+                        self.dirty_since_ts = TimeStamp(0);
+                        #clear_analysis_target
+                        #clear_analysis_source
+                        #clear_best_dirty
+                        if touched {
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                    }
                     #[allow(dead_code)]
                     #[inline]
                     pub(crate) fn get_raw(&self, key: (#(#key_ty,)*), uf: &mut Unification) -> Option<(#(#val_ty,)*)> {
@@ -3089,6 +3816,7 @@ pub(crate) fn codegen_slotted_table_relation(
                             #(#secondary_deferred_flags: self.#secondary_deferred_flags,)*
                             #clone_analysis_target
                             #clone_analysis_source
+                            #clone_best_dirty
                             #clone_aggregate_source
                             #(#uf_num_uprooted_at_latest_retain: self.#uf_num_uprooted_at_latest_retain,)*
                             #(#max_sym_fields: self.#max_sym_fields,)*
@@ -3118,6 +3846,7 @@ pub(crate) fn codegen_slotted_table_relation(
                         #(self.#secondary_deferred_flags = 0;)*
                         #clear_analysis_target
                         #clear_analysis_source
+                        #clear_best_dirty
                         #clear_aggregate_source
                         #(#reset_num_uprooted)*
                         #(self.#max_sym_fields = 0;)*
@@ -3206,6 +3935,11 @@ pub(crate) fn codegen_slotted_table_relation(
                                             __write += 1;
                                         }
                                         Some(Some(__updated_row)) => {
+                                            if let Some(&(cp_ts, ..)) = self.cp_frames.last()
+                                                && ts <= cp_ts
+                                            {
+                                                self.cp_undo_replaced.push((__updated_row, __row));
+                                            }
                                             if __any_live_sec {
                                                 __removed.push(__row);
                                                 __readded.push(__updated_row);
@@ -3214,6 +3948,11 @@ pub(crate) fn codegen_slotted_table_relation(
                                             __write += 1;
                                         }
                                         None => {
+                                            if let Some(&(cp_ts, ..)) = self.cp_frames.last()
+                                                && ts <= cp_ts
+                                            {
+                                                self.cp_undo_all.push(__row);
+                                            }
                                             if __any_live_sec {
                                                 __removed.push(__row);
                                             }
@@ -3231,6 +3970,9 @@ pub(crate) fn codegen_slotted_table_relation(
                                 self.last_modified = self.all.last().map_or(TimeStamp(0), |&(#(#all_cols,)* ts,)| ts);
                                 #(self.#secondary_apply_diff_fns(&__removed, &__readded, latest_timestamp, __old_all_len, __new_all_len);)*
                             } else {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_all_rebuilt = true;
+                                }
                                 self.new.clear();
                                 self.all.clear();
                                 #rebuild_body
@@ -3316,12 +4058,18 @@ pub(crate) fn codegen_slotted_table_relation(
                             let k = uf.#k_uf.find_root_imm(x0.id);
                             if let Some(ts) = self.present.get_mut(k.0 as usize) {
                                 if ts.0 != 0 {
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_present.push((k.0, *ts));
+                                    }
                                     *ts = TimeStamp(0);
                                     any_deleted = true;
                                 }
                             }
                         }
                         if any_deleted {
+                            if !self.cp_frames.is_empty() && self.cp_saved_live_keys.is_none() {
+                                self.cp_saved_live_keys = Some(self.live_keys.clone());
+                            }
                             self.live_keys.retain(|&k| self.present[k.0 as usize].0 != 0);
                             self.new.retain(|&(x0,)| self.present.get(x0.id.0 as usize).is_some_and(|ts| ts.0 != 0));
                         }
@@ -3355,10 +4103,16 @@ pub(crate) fn codegen_slotted_table_relation(
                         latest_timestamp: TimeStamp,
                     ) -> bool {
                         let old_live = std::mem::take(&mut self.live_keys);
+                        if !self.cp_frames.is_empty() && self.cp_saved_live_keys.is_none() {
+                            self.cp_saved_live_keys = Some(old_live.clone());
+                        }
                         let mut old_map: runtime::HashMap<#k_raw_ty, TimeStamp> =
                             runtime::HashMap::with_capacity_and_hasher(old_live.len(), Default::default());
                         for k in old_live {
                             let ts = self.present[k.0 as usize];
+                            if !self.cp_frames.is_empty() && ts.0 != 0 {
+                                self.cp_undo_present.push((k.0, ts));
+                            }
                             self.present[k.0 as usize] = TimeStamp(0);
                             if ts.0 != 0 {
                                 old_map.insert(k, ts);
@@ -3378,6 +4132,9 @@ pub(crate) fn codegen_slotted_table_relation(
                                 self.present[idx] = old_ts;
                                 old_ts
                             } else {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_present.push((k.0, TimeStamp(0)));
+                                }
                                 __changed = true;
                                 self.present[idx] = latest_timestamp;
                                 self.new.push((app_k,));
@@ -3390,6 +4147,9 @@ pub(crate) fn codegen_slotted_table_relation(
                             __changed = true;
                         }
                         if __changed {
+                            if !self.cp_frames.is_empty() {
+                                self.cp_all_rebuilt = true;
+                            }
                             self.all = __rebuilt;
                             self.new.sort_unstable();
                             self.all.sort_unstable_by_key(|&(_, ts,)| ts.0);
@@ -3398,6 +4158,121 @@ pub(crate) fn codegen_slotted_table_relation(
                         }
                         #set_agg_changed
                         __changed
+                    }
+                    #[allow(dead_code, unused_variables)]
+                    #[inline(never)]
+                    pub(crate) fn apply_best_diff(
+                        &mut self,
+                        removed: &[(#k_col_ty,)],
+                        added: &[(#k_col_ty,)],
+                        uf: &mut Unification,
+                        latest_timestamp: TimeStamp,
+                    ) -> bool {
+                        if removed.is_empty() && added.is_empty() {
+                            return false;
+                        }
+                        self.new.clear();
+                        let mut __min_dirty_ts = TimeStamp(0);
+                        let mut __changed = false;
+                        for &(app_k,) in removed {
+                            let k = app_k.id;
+                            let idx = k.0 as usize;
+                            if idx < self.present.len() {
+                                let old_ts = self.present[idx];
+                                if old_ts.0 != 0 {
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_present.push((k.0, old_ts));
+                                    }
+                                    self.present[idx] = TimeStamp(0);
+                                    if __min_dirty_ts.0 == 0 || old_ts.0 < __min_dirty_ts.0 {
+                                        __min_dirty_ts = old_ts;
+                                    }
+                                    __changed = true;
+                                }
+                            }
+                        }
+                        for &(app_k,) in added {
+                            let k = uf.#k_uf.find_root_imm(app_k.id);
+                            let app_k = runtime::Applied::new(k, uf.#k_uf.live_slots(k));
+                            #bump_k
+                            let idx = k.0 as usize;
+                            if idx >= self.present.len() {
+                                self.present.resize(idx + 1, TimeStamp(0));
+                            }
+                            if self.present[idx].0 == 0 {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_present.push((k.0, TimeStamp(0)));
+                                }
+                                self.present[idx] = latest_timestamp;
+                                self.live_keys.push(k);
+                                self.new.push((app_k,));
+                                __changed = true;
+                            }
+                        }
+                        if !__changed {
+                            return false;
+                        }
+                        self.new.sort_unstable();
+                        self.new.dedup();
+                        if __min_dirty_ts.0 != 0 {
+                            if !self.cp_frames.is_empty() && self.cp_saved_live_keys.is_none() {
+                                self.cp_saved_live_keys = Some(self.live_keys.clone());
+                            }
+                            self.live_keys.retain(|&k| self.present[k.0 as usize].0 != 0);
+                            if self.all.len() > 64 {
+                                let __old_all_len = self.all.len();
+                                let mut __any_live_sec = false;
+                                #(__any_live_sec |= self.#secondary_catchup_fns(__old_all_len);)*
+                                let __keep_prefix =
+                                    self.all.partition_point(|&(_, ts,)| ts < __min_dirty_ts);
+                                let mut __rem = Vec::new();
+                                let mut __write = __keep_prefix;
+                                for __read in __keep_prefix..__old_all_len {
+                                    let __row = self.all[__read];
+                                    let (x0, ts,) = __row;
+                                    if self.present.get(x0.id.0 as usize).copied() == Some(ts)
+                                        && x0.map == uf.#k_uf.live_slots(x0.id)
+                                    {
+                                        self.all[__write] = __row;
+                                        __write += 1;
+                                    } else {
+                                        if let Some(&(cp_ts, ..)) = self.cp_frames.last()
+                                            && ts <= cp_ts
+                                        {
+                                            self.cp_undo_all.push(__row);
+                                        }
+                                        if __any_live_sec {
+                                            __rem.push(__row);
+                                        }
+                                    }
+                                }
+                                self.all.truncate(__write);
+                                self.all.extend(self.new.iter().copied().map(|(x0,)| (x0, latest_timestamp,)));
+                                let __new_all_len = self.all.len();
+                                self.last_modified = self.all.last().map_or(TimeStamp(0), |&(_, ts,)| ts);
+                                #(self.#secondary_apply_diff_fns(&__rem, &[], latest_timestamp, __old_all_len, __new_all_len);)*
+                            } else {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_all_rebuilt = true;
+                                }
+                                self.all.clear();
+                                for &k in &self.live_keys {
+                                    let ts = self.present[k.0 as usize];
+                                    let app_k = runtime::Applied::new(k, uf.#k_uf.live_slots(k));
+                                    self.all.push((app_k, ts,));
+                                }
+                                self.all.sort_unstable_by_key(|&(_, ts,)| ts.0);
+                                self.last_modified = self.all.last().map_or(TimeStamp(0), |&(_, ts,)| ts);
+                                #(self.#secondary_deferred_flags = usize::MAX;)*
+                            }
+                        } else {
+                            self.all.extend(self.new.iter().copied().map(|(x0,)| (x0, latest_timestamp,)));
+                            if !self.new.is_empty() {
+                                self.last_modified = latest_timestamp;
+                            }
+                        }
+                        #set_agg_changed
+                        true
                     }
                 }
             } else {
@@ -3421,12 +4296,130 @@ pub(crate) fn codegen_slotted_table_relation(
                     #(#max_sym_fields: u32,)*
                     dirty: bool,
                     all_needs_rebuild: bool,
+                    #serde_skip
+                    cp_frames: Vec<(TimeStamp, usize, usize, usize, TimeStamp, usize, usize, bool, (#(#max_sym_u32,)*))>,
+                    #serde_skip
+                    cp_undo_present: Vec<(u32, TimeStamp)>,
+                    #serde_skip
+                    cp_undo_all: Vec<(#k_col_ty, TimeStamp,)>,
+                    #serde_skip
+                    cp_saved_live_keys: Option<Vec<#k_raw_ty>>,
+                    #serde_skip
+                    cp_all_rebuilt: bool,
                 }
                 #[allow(unreachable_pub)]
                 impl #rel_ty {
                     #delete_method
                     #aggregate_source_method
                     #agg_target_method
+                    #[allow(dead_code, unused_variables)]
+                    #[inline]
+                    pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
+                        self.cp_frames.push((
+                            cp_ts,
+                            self.present.len(),
+                            self.live_keys.len(),
+                            self.all.len(),
+                            self.last_modified,
+                            self.cp_undo_present.len(),
+                            self.cp_undo_all.len(),
+                            self.cp_all_rebuilt,
+                            (#(self.#max_sym_fields,)*),
+                        ));
+                    }
+                    #[allow(dead_code)]
+                    #[inline]
+                    pub(crate) fn commit_checkpoint(&mut self) {
+                        self.cp_frames.pop();
+                        if self.cp_frames.is_empty() {
+                            self.cp_undo_present.clear();
+                            self.cp_undo_all.clear();
+                            self.cp_saved_live_keys = None;
+                            self.cp_all_rebuilt = false;
+                        }
+                    }
+                    #[allow(dead_code, unused_variables)]
+                    #[inline(never)]
+                    pub(crate) fn rollback(&mut self, uf: &Unification) {
+                        let Some((
+                            cp_ts,
+                            saved_present_len,
+                            saved_live_len,
+                            saved_all_len,
+                            saved_last_mod,
+                            undo_p_pos,
+                            undo_all_pos,
+                            prev_all_rebuilt,
+                            (#(#max_sym_fields,)*),
+                        )) = self.cp_frames.pop()
+                        else {
+                            return;
+                        };
+                        let touched = self.cp_undo_present.len() > undo_p_pos
+                            || self.cp_undo_all.len() > undo_all_pos
+                            || self.all.len() != saved_all_len
+                            || self.cp_all_rebuilt;
+                        for (idx, old_ts) in self.cp_undo_present.drain(undo_p_pos..).rev() {
+                            if (idx as usize) < saved_present_len {
+                                self.present[idx as usize] = old_ts;
+                            }
+                        }
+                        self.present.truncate(saved_present_len);
+                        if self.cp_frames.is_empty() {
+                            if let Some(saved_live) = self.cp_saved_live_keys.take() {
+                                self.live_keys = saved_live;
+                            } else if self.live_keys.len() > saved_live_len {
+                                self.live_keys.truncate(saved_live_len);
+                            }
+                        } else if self.live_keys.len() > saved_live_len {
+                            self.live_keys.truncate(saved_live_len);
+                        }
+                        if self.cp_all_rebuilt {
+                            self.all.clear();
+                            for &k in &self.live_keys {
+                                let ts = self.present[k.0 as usize];
+                                if ts.0 != 0 {
+                                    self.all.push((runtime::Applied::new(k, uf.#k_uf.live_slots(k)), ts,));
+                                }
+                            }
+                            self.all.sort_unstable_by_key(|&(_, ts,)| ts.0);
+                            self.cp_undo_all.truncate(undo_all_pos);
+                        } else if self.cp_undo_all.len() > undo_all_pos {
+                            let cut = self.all.partition_point(|&(_, ts,)| ts <= cp_ts);
+                            self.all.truncate(cut);
+                            let mut min_ts = TimeStamp(u32::MAX);
+                            for row in self.cp_undo_all.drain(undo_all_pos..) {
+                                let (_, ts,) = row;
+                                if ts <= cp_ts {
+                                    if ts.0 < min_ts.0 {
+                                        min_ts = ts;
+                                    }
+                                    self.all.push(row);
+                                }
+                            }
+                            if min_ts.0 != u32::MAX {
+                                let sort_start = self.all.partition_point(|&(_, ts,)| ts < min_ts);
+                                self.all[sort_start..].sort_unstable_by_key(|&(_, ts,)| ts.0);
+                            }
+                        } else if self.all.len() > saved_all_len {
+                            self.all.truncate(saved_all_len);
+                        }
+                        self.cp_all_rebuilt = prev_all_rebuilt;
+                        self.new.clear();
+                        self.last_modified = saved_last_mod;
+                        if cp_ts.0 > 0 && saved_last_mod == cp_ts {
+                            let start = self.all.partition_point(|&(_, ts,)| ts < cp_ts);
+                            self.new.extend(self.all[start..].iter().copied().map(|(x0, _ts,)| (x0,)));
+                        }
+                        #(self.#max_sym_fields = #max_sym_fields;)*
+                        #(#reset_num_uprooted)*
+                        self.dirty = false;
+                        self.all_needs_rebuild = false;
+                        #clear_delete
+                        if touched {
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                    }
                     #[allow(dead_code)]
                     #[inline(never)]
                     pub fn retain_rows(&mut self, mut keep: impl FnMut(<Self as Relation>::Row) -> bool) {
@@ -3490,6 +4483,11 @@ pub(crate) fn codegen_slotted_table_relation(
                             #(#max_sym_fields: self.#max_sym_fields,)*
                             dirty: self.dirty,
                             all_needs_rebuild: self.all_needs_rebuild,
+                            cp_frames: Vec::new(),
+                            cp_undo_present: Vec::new(),
+                            cp_undo_all: Vec::new(),
+                            cp_saved_live_keys: None,
+                            cp_all_rebuilt: false,
                         }
                     }
                 }
@@ -3516,6 +4514,11 @@ pub(crate) fn codegen_slotted_table_relation(
                         #(self.#max_sym_fields = 0;)*
                         self.dirty = false;
                         self.all_needs_rebuild = false;
+                        self.cp_frames.clear();
+                        self.cp_undo_present.clear();
+                        self.cp_undo_all.clear();
+                        self.cp_saved_live_keys = None;
+                        self.cp_all_rebuilt = false;
                     }
                     #[inline(never)]
                     fn release(&mut self) { *self = Self::default(); }
@@ -3563,10 +4566,17 @@ pub(crate) fn codegen_slotted_table_relation(
                         #guard
                         let mut any_uprooted = false;
                         if has_uproots {
+                            if !self.cp_frames.is_empty() && self.cp_saved_live_keys.is_none() {
+                                self.cp_saved_live_keys = Some(self.live_keys.clone());
+                            }
                             self.live_keys.retain(|&k| {
                                 if uf.#k_uf.is_root(k) {
                                     true
                                 } else {
+                                    let __old_ts = self.present[k.0 as usize];
+                                    if !self.cp_frames.is_empty() && __old_ts.0 != 0 {
+                                        self.cp_undo_present.push((k.0, __old_ts));
+                                    }
                                     self.present[k.0 as usize] = TimeStamp(0);
                                     any_uprooted = true;
                                     insertions.push((runtime::Applied::closed(k),));
@@ -3582,6 +4592,9 @@ pub(crate) fn codegen_slotted_table_relation(
                                 self.present.resize(idx + 1, TimeStamp(0));
                             }
                             if self.present[idx].0 == 0 {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_present.push((k.0, TimeStamp(0)));
+                                }
                                 self.present[idx] = latest_timestamp;
                                 self.live_keys.push(k);
                                 self.new.push((runtime::Applied::new(k, uf.#k_uf.live_slots(k)),));
@@ -3594,6 +4607,9 @@ pub(crate) fn codegen_slotted_table_relation(
                         }
                         self.new.sort_unstable();
                         if any_uprooted || any_deleted {
+                            if !self.cp_frames.is_empty() {
+                                self.cp_all_rebuilt = true;
+                            }
                             self.all.clear();
                             for &k in &self.live_keys {
                                 let ts = self.present[k.0 as usize];
@@ -3690,7 +4706,10 @@ pub(crate) fn codegen_slotted_table_relation(
                     if !self.pending_deletes.is_empty() {
                         for row in self.pending_deletes.drain(..) {
                             let (_np, _sm, canon) = Self::normalize_keys(row, uf);
-                            if self.primary_set.remove(&canon).is_some() {
+                            if let Some(__old_ts) = self.primary_set.remove(&canon) {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_set.push((canon, Some(__old_ts)));
+                                }
                                 any_deleted = true;
                             }
                         }
@@ -3716,6 +4735,26 @@ pub(crate) fn codegen_slotted_table_relation(
                     .iter()
                     .unique()
                     .filter_map(|ty| {
+                        let type_ = &theory.types[ty];
+                        type_.is_eclass().then(|| {
+                            let uf = ident::type_uf(type_);
+                            let max_sym = format_ident!("max_sym_{}_plus1", uf);
+                            quote! { (uf.#uf.num_uprooted() > 0 && uf.#uf.min_uprooted() < self.#max_sym) }
+                        })
+                    })
+                    .collect();
+                quote! { (false #(|| #checks)*) }
+            };
+            let has_other_sort_uproots_expr = {
+                let out_ty = rel.columns.iter().last();
+                let checks: Vec<_> = rel
+                    .columns
+                    .iter()
+                    .unique()
+                    .filter_map(|ty| {
+                        if Some(ty) == out_ty {
+                            return None;
+                        }
                         let type_ = &theory.types[ty];
                         type_.is_eclass().then(|| {
                             let uf = ident::type_uf(type_);
@@ -3752,6 +4791,11 @@ pub(crate) fn codegen_slotted_table_relation(
                         latest_timestamp: TimeStamp,
                     ) -> bool {
                         let mut old_set = std::mem::take(&mut self.primary_set);
+                        if !self.cp_frames.is_empty() {
+                            for (&k, &ts) in &old_set {
+                                self.cp_undo_set.push((k, Some(ts)));
+                            }
+                        }
                         self.new.clear();
                         let mut __changed = false;
                         for row in rows {
@@ -3760,6 +4804,9 @@ pub(crate) fn codegen_slotted_table_relation(
                             if let Some(old_ts) = old_set.remove(&row) {
                                 self.primary_set.insert(row, old_ts);
                             } else {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_set.push((row, None));
+                                }
                                 __changed = true;
                                 self.primary_set.insert(row, latest_timestamp);
                                 self.new.push(row);
@@ -3769,6 +4816,9 @@ pub(crate) fn codegen_slotted_table_relation(
                             __changed = true;
                         }
                         if __changed {
+                            if !self.cp_frames.is_empty() {
+                                self.cp_all_rebuilt = true;
+                            }
                             self.all.clear();
                             for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
                                 self.all.push((#(#all_cols,)* ts,));
@@ -3780,6 +4830,135 @@ pub(crate) fn codegen_slotted_table_relation(
                         }
                         #set_agg_changed
                         __changed
+                    }
+                    #[allow(dead_code, unused_variables)]
+                    #[inline(never)]
+                    pub(crate) fn apply_best_diff(
+                        &mut self,
+                        removed: &[<Self as Relation>::Row],
+                        added: &[<Self as Relation>::Row],
+                        uf: &mut Unification,
+                        latest_timestamp: TimeStamp,
+                    ) -> bool {
+                        let has_uproots = #has_other_sort_uproots_expr;
+                        if removed.is_empty() && added.is_empty() && !has_uproots {
+                            return false;
+                        }
+                        self.new.clear();
+                        let mut __min_dirty_ts = TimeStamp(0);
+                        let mut __changed = false;
+                        for &row in removed {
+                            if let Some(old_ts) = self.primary_set.remove(&row) {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_set.push((row, Some(old_ts)));
+                                }
+                                if __min_dirty_ts.0 == 0 || old_ts.0 < __min_dirty_ts.0 {
+                                    __min_dirty_ts = old_ts;
+                                }
+                                __changed = true;
+                            } else {
+                                let (_np, _sm, canon) = Self::normalize_keys(row, uf);
+                                if let Some(old_ts) = self.primary_set.remove(&canon) {
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_set.push((canon, Some(old_ts)));
+                                    }
+                                    if __min_dirty_ts.0 == 0 || old_ts.0 < __min_dirty_ts.0 {
+                                        __min_dirty_ts = old_ts;
+                                    }
+                                    __changed = true;
+                                }
+                            }
+                        }
+                        let mut __uprooted_rows = Vec::new();
+                        if has_uproots {
+                            let __cp_active = !self.cp_frames.is_empty();
+                            let __cp_undo_set = &mut self.cp_undo_set;
+                            self.primary_set.retain(|&(#(#all_cols,)*), &mut old_ts| {
+                                if #row_is_canon {
+                                    true
+                                } else {
+                                    if __cp_active {
+                                        __cp_undo_set.push(((#(#all_cols,)*), Some(old_ts)));
+                                    }
+                                    if __min_dirty_ts.0 == 0 || old_ts.0 < __min_dirty_ts.0 {
+                                        __min_dirty_ts = old_ts;
+                                    }
+                                    __uprooted_rows.push((#(#all_cols,)*));
+                                    __changed = true;
+                                    false
+                                }
+                            });
+                        }
+                        for row in __uprooted_rows.into_iter().chain(added.iter().copied()) {
+                            let (_np, _sm, canon) = Self::normalize_keys(row, uf);
+                            let (#(#all_cols,)*) = canon;
+                            #bump_all
+                            if let runtime::HashMapEntry::Vacant(entry) = self.primary_set.entry(canon) {
+                                entry.insert(latest_timestamp);
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_set.push((canon, None));
+                                }
+                                self.new.push(canon);
+                                __changed = true;
+                            }
+                        }
+                        if !__changed {
+                            return false;
+                        }
+                        self.new.sort_unstable();
+                        self.new.dedup();
+                        if __min_dirty_ts.0 != 0 {
+                            if self.all.len() > 64 {
+                                let __old_all_len = self.all.len();
+                                let mut __any_live_sec = false;
+                                #(__any_live_sec |= self.#secondary_catchup_fns(__old_all_len);)*
+                                let __keep_prefix = self
+                                    .all
+                                    .partition_point(|&(#(#all_cols,)* ts,)| ts < __min_dirty_ts);
+                                let mut __rem = Vec::new();
+                                let mut __write = __keep_prefix;
+                                for __read in __keep_prefix..__old_all_len {
+                                    let __row = self.all[__read];
+                                    let (#(#all_cols,)* ts,) = __row;
+                                    if self.primary_set.get(&(#(#all_cols,)*)).copied() == Some(ts) {
+                                        self.all[__write] = __row;
+                                        __write += 1;
+                                    } else {
+                                        if let Some(&(cp_ts, ..)) = self.cp_frames.last()
+                                            && ts <= cp_ts
+                                        {
+                                            self.cp_undo_all.push(__row);
+                                        }
+                                        if __any_live_sec {
+                                            __rem.push(__row);
+                                        }
+                                    }
+                                }
+                                self.all.truncate(__write);
+                                self.all.extend(self.new.iter().copied().map(|(#(#all_cols,)*)| (#(#all_cols,)* latest_timestamp,)));
+                                let __new_all_len = self.all.len();
+                                self.last_modified = self.all.last().map_or(TimeStamp(0), |&(#(#all_cols,)* ts,)| ts);
+                                #(self.#secondary_apply_diff_fns(&__rem, &[], latest_timestamp, __old_all_len, __new_all_len);)*
+                            } else {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_all_rebuilt = true;
+                                }
+                                self.all.clear();
+                                for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
+                                    self.all.push((#(#all_cols,)* ts,));
+                                }
+                                self.all.sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                                self.last_modified = self.all.last().map_or(TimeStamp(0), |&(#(#all_cols,)* ts,)| ts);
+                                #(self.#secondary_deferred_flags = usize::MAX;)*
+                            }
+                        } else {
+                            self.all.extend(self.new.iter().copied().map(|(#(#all_cols,)*)| (#(#all_cols,)* latest_timestamp,)));
+                            if !self.new.is_empty() {
+                                self.last_modified = latest_timestamp;
+                            }
+                        }
+                        #set_agg_changed
+                        true
                     }
                 }
             } else {
@@ -3803,6 +4982,14 @@ pub(crate) fn codegen_slotted_table_relation(
                     #(#max_sym_fields: u32,)*
                     dirty: bool,
                     all_needs_rebuild: bool,
+                    #serde_skip
+                    cp_frames: Vec<(TimeStamp, usize, TimeStamp, usize, usize, bool, (#(#max_sym_u32,)*))>,
+                    #serde_skip
+                    cp_undo_set: Vec<((#(#col_ty,)*), Option<TimeStamp>)>,
+                    #serde_skip
+                    cp_undo_all: Vec<(#(#col_ty,)* TimeStamp,)>,
+                    #serde_skip
+                    cp_all_rebuilt: bool,
                 }
                 #[allow(unreachable_pub)]
                 impl #rel_ty {
@@ -3810,6 +4997,101 @@ pub(crate) fn codegen_slotted_table_relation(
                     #delete_method
                     #aggregate_source_method
                     #agg_target_method
+                    #[allow(dead_code, unused_variables)]
+                    #[inline]
+                    pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
+                        self.cp_frames.push((
+                            cp_ts,
+                            self.all.len(),
+                            self.last_modified,
+                            self.cp_undo_set.len(),
+                            self.cp_undo_all.len(),
+                            self.cp_all_rebuilt,
+                            (#(self.#max_sym_fields,)*),
+                        ));
+                    }
+                    #[allow(dead_code)]
+                    #[inline]
+                    pub(crate) fn commit_checkpoint(&mut self) {
+                        self.cp_frames.pop();
+                        if self.cp_frames.is_empty() {
+                            self.cp_undo_set.clear();
+                            self.cp_undo_all.clear();
+                            self.cp_all_rebuilt = false;
+                        }
+                    }
+                    #[allow(dead_code, unused_variables)]
+                    #[inline(never)]
+                    pub(crate) fn rollback(&mut self, _uf: &Unification) {
+                        let Some((
+                            cp_ts,
+                            saved_all_len,
+                            saved_last_mod,
+                            undo_set_pos,
+                            undo_all_pos,
+                            prev_all_rebuilt,
+                            (#(#max_sym_fields,)*),
+                        )) = self.cp_frames.pop()
+                        else {
+                            return;
+                        };
+                        let touched = self.cp_undo_set.len() > undo_set_pos
+                            || self.cp_undo_all.len() > undo_all_pos
+                            || self.all.len() != saved_all_len
+                            || self.cp_all_rebuilt;
+                        for (row, old_ts) in self.cp_undo_set.drain(undo_set_pos..).rev() {
+                            match old_ts {
+                                Some(ts) => {
+                                    self.primary_set.insert(row, ts);
+                                }
+                                None => {
+                                    self.primary_set.remove(&row);
+                                }
+                            }
+                        }
+                        if self.cp_all_rebuilt {
+                            self.all.clear();
+                            for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
+                                self.all.push((#(#all_cols,)* ts,));
+                            }
+                            self.all.sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                            self.cp_undo_all.truncate(undo_all_pos);
+                        } else if self.cp_undo_all.len() > undo_all_pos {
+                            let cut = self.all.partition_point(|&(#(#all_cols,)* ts,)| ts <= cp_ts);
+                            self.all.truncate(cut);
+                            let mut min_ts = TimeStamp(u32::MAX);
+                            for row in self.cp_undo_all.drain(undo_all_pos..) {
+                                let (#(#all_cols,)* ts,) = row;
+                                if ts <= cp_ts {
+                                    if ts.0 < min_ts.0 {
+                                        min_ts = ts;
+                                    }
+                                    self.all.push(row);
+                                }
+                            }
+                            if min_ts.0 != u32::MAX {
+                                let sort_start = self.all.partition_point(|&(#(#all_cols,)* ts,)| ts < min_ts);
+                                self.all[sort_start..].sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                            }
+                        } else if self.all.len() > saved_all_len {
+                            self.all.truncate(saved_all_len);
+                        }
+                        self.cp_all_rebuilt = prev_all_rebuilt;
+                        self.new.clear();
+                        self.last_modified = saved_last_mod;
+                        if cp_ts.0 > 0 && saved_last_mod == cp_ts {
+                            let start = self.all.partition_point(|&(#(#all_cols,)* ts,)| ts < cp_ts);
+                            self.new.extend(self.all[start..].iter().copied().map(|(#(#all_cols,)* _ts,)| (#(#all_cols,)*)));
+                        }
+                        #(self.#max_sym_fields = #max_sym_fields;)*
+                        #(#reset_num_uprooted)*
+                        self.dirty = false;
+                        self.all_needs_rebuild = false;
+                        #clear_delete
+                        if touched {
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                    }
                     #[allow(dead_code)]
                     #[inline(never)]
                     pub fn retain_rows(&mut self, mut keep: impl FnMut(<Self as Relation>::Row) -> bool) {
@@ -3867,6 +5149,10 @@ pub(crate) fn codegen_slotted_table_relation(
                             #(#max_sym_fields: self.#max_sym_fields,)*
                             dirty: self.dirty,
                             all_needs_rebuild: self.all_needs_rebuild,
+                            cp_frames: Vec::new(),
+                            cp_undo_set: Vec::new(),
+                            cp_undo_all: Vec::new(),
+                            cp_all_rebuilt: false,
                         }
                     }
                 }
@@ -3892,6 +5178,10 @@ pub(crate) fn codegen_slotted_table_relation(
                         #(self.#max_sym_fields = 0;)*
                         self.dirty = false;
                         self.all_needs_rebuild = false;
+                        self.cp_frames.clear();
+                        self.cp_undo_set.clear();
+                        self.cp_undo_all.clear();
+                        self.cp_all_rebuilt = false;
                     }
                     #[inline(never)]
                     fn release(&mut self) { *self = Self::default(); }
@@ -3939,10 +5229,15 @@ pub(crate) fn codegen_slotted_table_relation(
                         #guard
                         let mut any_uprooted = false;
                         if has_uproots {
-                            self.primary_set.retain(|&(#(#all_cols,)*), _| {
+                            let __cp_active = !self.cp_frames.is_empty();
+                            let __cp_undo_set = &mut self.cp_undo_set;
+                            self.primary_set.retain(|&(#(#all_cols,)*), &mut __old_ts| {
                                 if #row_is_canon {
                                     true
                                 } else {
+                                    if __cp_active {
+                                        __cp_undo_set.push(((#(#all_cols,)*), Some(__old_ts)));
+                                    }
                                     any_uprooted = true;
                                     insertions.push((#(#all_cols,)*));
                                     false
@@ -3955,6 +5250,9 @@ pub(crate) fn codegen_slotted_table_relation(
                             #bump_all
                             if let runtime::HashMapEntry::Vacant(entry) = self.primary_set.entry(canon) {
                                 entry.insert(latest_timestamp);
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_set.push((canon, None));
+                                }
                                 self.new.push(canon);
                             }
                         }
@@ -3965,6 +5263,9 @@ pub(crate) fn codegen_slotted_table_relation(
                         }
                         self.new.sort_unstable();
                         if any_uprooted || any_deleted {
+                            if !self.cp_frames.is_empty() {
+                                self.cp_all_rebuilt = true;
+                            }
                             self.all.clear();
                             for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
                                 self.all.push((#(#all_cols,)* ts,));

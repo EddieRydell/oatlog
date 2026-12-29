@@ -100,10 +100,11 @@ pub(crate) enum AggregateOp {
     Min(ColumnId),
     Max(ColumnId),
     TopK {
-        item_col: ColumnId,
-        score_col: ColumnId,
+        item_cols: Vec<ColumnId>,
+        score_cols: Vec<ColumnId>,
         k: usize,
         min_score: Option<i64>,
+        ascending: bool,
     },
 }
 
@@ -115,6 +116,15 @@ pub(crate) struct AggregateSpec {
     pub(crate) op: AggregateOp,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct BestEnodeSpec {
+    pub(crate) sort: TypeId,
+    pub(crate) analysis_rel: Option<RelationId>,
+    pub(crate) cost_fn: Option<&'static str>,
+    /// `(ctor_rel, best_companion_rel)` pairs for constructors queried with `:best`.
+    pub(crate) best_rels: Vec<(RelationId, RelationId)>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Theory {
     pub(crate) name: Option<&'static str>,
@@ -123,6 +133,7 @@ pub(crate) struct Theory {
     pub(crate) analyses: Vec<AnalysisSpec>,
     pub(crate) confluents: Vec<ConfluentSpec>,
     pub(crate) aggregates: Vec<AggregateSpec>,
+    pub(crate) best_enodes: Vec<BestEnodeSpec>,
     // TODO loke: not all HIR relations become LIR relations, so the `RelationId` keyspace changes
     // between HIR and LIR. We should actually implement this, not do this `Option` hack.
     // TODO erik: is it actually critical that we have a contagious keyspace? We can just use a
@@ -283,6 +294,7 @@ impl RelationData {
         is_analysis_source: bool,
         is_aggregate_target: bool,
         is_aggregate_source: bool,
+        is_best_source: bool,
         commutative: bool,
         bound_slots: BTreeSet<ColumnId>,
     ) -> Self {
@@ -298,6 +310,7 @@ impl RelationData {
                 is_analysis_source,
                 is_aggregate_target,
                 is_aggregate_source,
+                is_best_source,
                 commutative,
                 bound_slots,
             },
@@ -366,6 +379,8 @@ pub enum RelationKind {
         is_aggregate_target: bool,
         /// True if changes to this table trigger one or more `(aggregate ...)` refreshes.
         is_aggregate_source: bool,
+        /// True if this constructor feeds a `(best-enode ...)` representative tracker.
+        is_best_source: bool,
         /// True if this binary constructor canonically sorts its two key columns `(0, 1)`.
         commutative: bool,
         /// Column indices of `Slot` inputs that are bound (private/alpha-renamable) by this constructor.

@@ -4,28 +4,46 @@ use crate::EclassRepr;
 // - for `new` when adding rule scheduling
 // - for `uprooted` maybe already
 
+#[derive(Clone, Debug)]
+struct UfCheckpoint<T> {
+    repr_len: usize,
+    new_saved: Vec<T>,
+    uprooted_len: usize,
+    uprooted_tick_start: usize,
+    min_uprooted: u32,
+    num_roots: usize,
+    undo_pos: usize,
+}
+
 /// The main union-find.
 /// Per eclass state.
 #[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UnionFind<T> {
-    /// `repr[i] == 0` for roots.
-    /// Parent of `i` is `i-repr[i]` otherwise.
+    /// `repr[i] == i` for roots.
     repr: Vec<u32>,
     /// Newly created eclasses since last `take_new`
     new: Vec<T>,
-    num_uprooted: usize,
+    uprooted_log: Vec<u32>,
+    uprooted_tick_start: usize,
     min_uprooted: u32,
     num_roots: usize,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    checkpoints: Vec<UfCheckpoint<T>>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    undo_repr: Vec<(u32, u32)>,
 }
 impl<T> Default for UnionFind<T> {
     fn default() -> Self {
         Self {
             repr: Vec::new(),
             new: Vec::new(),
-            num_uprooted: 0,
+            uprooted_log: Vec::new(),
+            uprooted_tick_start: 0,
             min_uprooted: u32::MAX,
             num_roots: 0,
+            checkpoints: Vec::new(),
+            undo_repr: Vec::new(),
         }
     }
 }
@@ -157,8 +175,12 @@ impl<T: EclassRepr> UnionFind<T> {
             return T::new(a);
         }
         let (root, uprooted) = (u32::min(a, b), u32::max(a, b));
+        if !self.checkpoints.is_empty() {
+            let old = self.repr[uprooted as usize];
+            self.undo_repr.push((uprooted, old));
+        }
         self.repr[uprooted as usize] = root;
-        self.num_uprooted += 1;
+        self.uprooted_log.push(uprooted);
         self.min_uprooted = self.min_uprooted.min(uprooted);
         self.num_roots -= 1;
         T::new(root)
@@ -189,7 +211,22 @@ impl<T: EclassRepr> UnionFind<T> {
     #[inline]
     #[must_use]
     pub fn num_uprooted(&self) -> usize {
-        self.num_uprooted
+        self.uprooted_log.len() - self.uprooted_tick_start
+    }
+    #[inline]
+    #[must_use]
+    pub fn tick_uprooted(&self) -> &[u32] {
+        &self.uprooted_log[self.uprooted_tick_start..]
+    }
+    #[inline]
+    #[must_use]
+    pub fn total_uprooted(&self) -> usize {
+        self.uprooted_log.len()
+    }
+    #[inline]
+    #[must_use]
+    pub fn uprooted_since(&self, cursor: usize) -> &[u32] {
+        &self.uprooted_log[cursor..]
     }
     #[inline]
     #[must_use]
@@ -198,15 +235,57 @@ impl<T: EclassRepr> UnionFind<T> {
     }
     #[inline]
     pub fn reset_num_uprooted(&mut self) {
-        self.num_uprooted = 0;
+        self.uprooted_tick_start = self.uprooted_log.len();
         self.min_uprooted = u32::MAX;
     }
     #[inline]
     pub fn clear(&mut self) {
         self.repr.clear();
         self.new.clear();
-        self.num_uprooted = 0;
+        self.uprooted_log.clear();
+        self.uprooted_tick_start = 0;
         self.min_uprooted = u32::MAX;
         self.num_roots = 0;
+        self.checkpoints.clear();
+        self.undo_repr.clear();
+    }
+    /// Push a lightweight `O(1)` checkpoint for undo-log rollback.
+    #[inline]
+    pub fn checkpoint(&mut self) {
+        self.checkpoints.push(UfCheckpoint {
+            repr_len: self.repr.len(),
+            new_saved: self.new.clone(),
+            uprooted_len: self.uprooted_log.len(),
+            uprooted_tick_start: self.uprooted_tick_start,
+            min_uprooted: self.min_uprooted,
+            num_roots: self.num_roots,
+            undo_pos: self.undo_repr.len(),
+        });
+    }
+    /// Discard the most recent checkpoint, keeping all changes made since it.
+    #[inline]
+    pub fn commit_checkpoint(&mut self) {
+        self.checkpoints.pop();
+        if self.checkpoints.is_empty() {
+            self.undo_repr.clear();
+        }
+    }
+    /// Roll back to the most recent checkpoint in `O(Δ)` time.
+    #[inline]
+    pub fn rollback(&mut self) {
+        let Some(cp) = self.checkpoints.pop() else {
+            return;
+        };
+        for (id, old_parent) in self.undo_repr.drain(cp.undo_pos..).rev() {
+            if (id as usize) < cp.repr_len {
+                self.repr[id as usize] = old_parent;
+            }
+        }
+        self.repr.truncate(cp.repr_len);
+        self.new = cp.new_saved;
+        self.uprooted_log.truncate(cp.uprooted_len);
+        self.uprooted_tick_start = cp.uprooted_tick_start;
+        self.min_uprooted = cp.min_uprooted;
+        self.num_roots = cp.num_roots;
     }
 }

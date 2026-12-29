@@ -42,6 +42,7 @@ pub(crate) struct CodegenRuleTrieCtx<'a> {
     pub(crate) variables_bound: &'a mut TVec<VariableId, bool>,
     pub(crate) variable_bindings: Vec<VariableId>,
     pub(crate) budgeted: bool,
+    pub(crate) check_cap: bool,
 }
 
 impl CodegenRuleTrieCtx<'_> {
@@ -189,6 +190,15 @@ impl CodegenRuleTrieCtx<'_> {
                             __s.record_match(#label);
                         }
                     }
+                } else if self.check_cap && !child.actions.is_empty() {
+                    quote! {
+                        if self.match_cap != 0 {
+                            self.match_count += 1;
+                            if self.match_count > self.match_cap {
+                                return;
+                            }
+                        }
+                    }
                 } else {
                     quote! {}
                 };
@@ -265,6 +275,15 @@ impl CodegenRuleTrieCtx<'_> {
                 }
                 if let Some(__s) = __stats.as_deref_mut() {
                     __s.record_match(#label);
+                }
+            }
+        } else if self.check_cap && !actions.is_empty() {
+            quote! {
+                if self.match_cap != 0 {
+                    self.match_count += 1;
+                    if self.match_count > self.match_cap {
+                        return;
+                    }
                 }
             }
         } else {

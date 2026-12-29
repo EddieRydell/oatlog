@@ -43,6 +43,8 @@ mod ast {
         /// ```
         /// Note that `=` and `!=` are considered functions.
         Call(Str, Vec<Spanned<Self>>),
+        /// Constructor match restricted to the e-class's current best enode (`(Ctor :best args...)`).
+        BestCall(Str, Vec<Spanned<Self>>),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -307,16 +309,23 @@ mod ast {
             analysis: Str,
             on_insert: Vec<(Str, Str, Option<Str>)>,
         },
-        /// Declare an incremental grouped aggregate or top-K selection relation maintained
-        /// automatically inside `canonicalize()`.
+        /// Declare an incremental grouped aggregate or top-K / bottom-K selection relation
+        /// maintained automatically inside `canonicalize()`.
         Aggregate {
             name: Str,
             keys: Vec<(Str, Str)>,
-            out_item: Option<Str>,
-            out_sort: Str,
+            out_items: Vec<(Str, Str)>,
+            out_sort: Option<Str>,
             from_rel: Str,
             from_vars: Vec<Str>,
             op: AggregateOp,
+        },
+        /// Declare incremental best-enode tracking for an e-class sort, maintained
+        /// automatically inside `canonicalize()`, enabling `(:best ...)` premises.
+        BestEnode {
+            sort: Str,
+            analysis: Option<Str>,
+            cost_fn: Option<Str>,
         },
         /// Declare a ruleset.
         /// ```egglog
@@ -440,8 +449,9 @@ mod ast {
         Max(Str),
         TopK {
             k: u64,
-            by: Str,
+            by: Vec<Str>,
             min_score: Option<i64>,
+            ascending: bool,
         },
     }
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -801,7 +811,7 @@ mod parse {
                 }
             ),
             "aggregate" => usage!(
-                "(aggregate <name> ((<kvar> <KSort>)*) <ValSort>|(<ivar> <ISort>) :from (<SrcRel> <col>*) :count | :sum <v> | :min <v> | :max <v> | :top-k <N> :by <score> (:min-score <M>)?)",
+                "(aggregate <name> ((<kvar> <KSort>)*) <ValSort>|(<ivar> <ISort>)|((<ivar> <ISort>)+) :from (<SrcRel> <col>*) :count | :sum <v> | :min <v> | :max <v> | (:top-k|:bottom-k) <N> :by <score>|(<score>+) (:min-score <M>)?)",
                 {
                     pattern!(args, [(Atom name), (List raw_keys), (out_sexp), (options @ ..)]);
                     let mut keys = Vec::with_capacity(raw_keys.len());
@@ -815,23 +825,43 @@ mod parse {
                         pattern!(pair, [(Atom kvar), (Atom ksort)]);
                         keys.push((kvar, ksort));
                     }
-                    let (out_item, out_sort) = match **out_sexp {
-                        Sexp::Atom(sort) => (None, sort),
-                        Sexp::List(pair) => {
-                            pattern!(pair, [(Atom ivar), (Atom isort)]);
-                            (Some(ivar), isort)
+                    let (out_items, out_sort) = match **out_sexp {
+                        Sexp::Atom(sort) => (Vec::new(), Some(sort)),
+                        Sexp::List(items) => {
+                            if let [a, b] = items
+                                && let (Sexp::Atom(ivar), Sexp::Atom(isort)) = (&**a, &**b)
+                            {
+                                (vec![(*ivar, *isort)], None)
+                            } else if !items.is_empty()
+                                && items.iter().all(|e| matches!(**e, Sexp::List(_)))
+                            {
+                                let mut parsed = Vec::with_capacity(items.len());
+                                for entry in items {
+                                    let Sexp::List(pair) = **entry else {
+                                        unreachable!()
+                                    };
+                                    pattern!(pair, [(Atom ivar), (Atom isort)]);
+                                    parsed.push((ivar, isort));
+                                }
+                                (parsed, None)
+                            } else {
+                                return err_!(
+                                    out_sexp.span,
+                                    "expected `<ValSort>`, `(<item_var> <ItemSort>)`, or `((<item_var> <ItemSort>)+)`"
+                                );
+                            }
                         }
                         _ => {
                             return err_!(
                                 out_sexp.span,
-                                "expected output sort or (<item_var> <ItemSort>)"
+                                "expected output sort or `(<item_var> <ItemSort>)`"
                             );
                         }
                     };
                     let mut from_spec: Option<(Str, Vec<Str>)> = None;
                     let mut op: Option<AggregateOp> = None;
-                    let mut top_k: Option<u64> = None;
-                    let mut by_var: Option<Str> = None;
+                    let mut top_k: Option<(u64, bool)> = None;
+                    let mut by_vars: Option<Vec<Str>> = None;
                     let mut min_score: Option<i64> = None;
                     options!(options,
                         (":from", [x]) => {
@@ -855,18 +885,45 @@ mod parse {
                         }
                         (":top-k", [x]) => {
                             let Sexp::Literal(lit) = **x else {
-                                return err_!(x.span, "expected positive integer for :top-k");
+                                return err_!(x.span, "expected non-negative integer for :top-k");
                             };
                             let Literal::I64(n) = *lit else {
-                                return err_!(x.span, "expected positive integer for :top-k");
+                                return err_!(x.span, "expected non-negative integer for :top-k");
                             };
                             let Ok(n) = u64::try_from(n) else {
                                 return err_!(x.span, ":top-k must be non-negative");
                             };
-                            top_k = Some(n);
+                            top_k = Some((n, false));
+                        }
+                        (":bottom-k", [x]) => {
+                            let Sexp::Literal(lit) = **x else {
+                                return err_!(x.span, "expected non-negative integer for :bottom-k");
+                            };
+                            let Literal::I64(n) = *lit else {
+                                return err_!(x.span, "expected non-negative integer for :bottom-k");
+                            };
+                            let Ok(n) = u64::try_from(n) else {
+                                return err_!(x.span, ":bottom-k must be non-negative");
+                            };
+                            top_k = Some((n, true));
                         }
                         (":by", [x]) => {
-                            by_var = Some(x.atom("score variable")?);
+                            match **x {
+                                Sexp::Atom(v) => by_vars = Some(vec![v]),
+                                Sexp::List(items) if !items.is_empty() => {
+                                    let mut vs = Vec::with_capacity(items.len());
+                                    for item in items {
+                                        vs.push(item.atom("score variable")?);
+                                    }
+                                    by_vars = Some(vs);
+                                }
+                                _ => {
+                                    return err_!(
+                                        x.span,
+                                        "expected `<score_var>` or `(<score_var>+)` for :by"
+                                    );
+                                }
+                            }
                         }
                         (":min-score", [x]) => {
                             let Sexp::Literal(lit) = **x else {
@@ -881,26 +938,33 @@ mod parse {
                     let Some((from_rel, from_vars)) = from_spec else {
                         return err!("aggregate requires `:from (<SrcRel> <var>*)`");
                     };
-                    let final_op = if let Some(k) = top_k {
+                    let final_op = if let Some((k, ascending)) = top_k {
                         if op.is_some() {
                             return err!(
-                                "cannot combine `:top-k` with `:count`/`:sum`/`:min`/`:max`"
+                                "cannot combine `:top-k`/`:bottom-k` with `:count`/`:sum`/`:min`/`:max`"
                             );
                         }
-                        let Some(by) = by_var else {
-                            return err!("`:top-k` requires `:by <score_var>`");
+                        let Some(by) = by_vars else {
+                            return err!("`:top-k`/`:bottom-k` requires `:by <score_var>`");
                         };
-                        if out_item.is_none() {
+                        if out_items.is_empty() {
                             return err!(
-                                "`:top-k` aggregate output must be `(<item_var> <ItemSort>)`"
+                                "`:top-k`/`:bottom-k` aggregate output must be `(<item_var> <ItemSort>)` or `((<item_var> <ItemSort>)+)`"
                             );
                         }
-                        AggregateOp::TopK { k, by, min_score }
-                    } else if let Some(scalar_op) = op {
-                        if by_var.is_some() || min_score.is_some() {
-                            return err!("`:by` and `:min-score` are only valid with `:top-k`");
+                        AggregateOp::TopK {
+                            k,
+                            by,
+                            min_score,
+                            ascending,
                         }
-                        if out_item.is_some() {
+                    } else if let Some(scalar_op) = op {
+                        if by_vars.is_some() || min_score.is_some() {
+                            return err!(
+                                "`:by` and `:min-score` are only valid with `:top-k`/`:bottom-k`"
+                            );
+                        }
+                        if out_sort.is_none() {
                             return err!(
                                 "scalar aggregate output must be `<ValSort>`, not `(<var> <Sort>)`"
                             );
@@ -908,17 +972,44 @@ mod parse {
                         scalar_op
                     } else {
                         return err!(
-                            "aggregate requires one of `:count`, `:sum`, `:min`, `:max`, or `:top-k`"
+                            "aggregate requires one of `:count`, `:sum`, `:min`, `:max`, `:top-k`, or `:bottom-k`"
                         );
                     };
                     Statement::Aggregate {
                         name,
                         keys,
-                        out_item,
+                        out_items,
                         out_sort,
                         from_rel,
                         from_vars,
                         op: final_op,
+                    }
+                }
+            ),
+            "best-enode" => usage!(
+                "(best-enode <Sort> (:analysis <AnalysisRel>)? (:cost \"<rust_fn>\")?)",
+                {
+                    pattern!(args, [(Atom sort), (options @ ..)]);
+                    let mut analysis: Option<Str> = None;
+                    let mut cost_fn: Option<Str> = None;
+                    options!(options,
+                        (":analysis", [x]) => {
+                            analysis = Some(x.atom("analysis relation")?);
+                        }
+                        (":cost", [x]) => {
+                            let Sexp::Literal(lit) = **x else {
+                                return err_!(x.span, "expected string literal for :cost");
+                            };
+                            let Literal::String(s) = *lit else {
+                                return err_!(x.span, "expected string literal for :cost");
+                            };
+                            cost_fn = Some(Spanned::new(s, x.span));
+                        }
+                    );
+                    Statement::BestEnode {
+                        sort,
+                        analysis,
+                        cost_fn,
                     }
                 }
             ),
@@ -1182,10 +1273,18 @@ mod parse {
             Sexp::Literal(literal) => Expr::Literal(literal),
             Sexp::Atom(atom) => Expr::Var(atom),
             Sexp::List(list) => {
-                pattern!(list,
-                    [(Atom function_name), (args @ .. parse_expr)] => { Expr::Call(function_name, args) }
-                    [] => { Expr::Literal(spanned!(Literal::Unit)) }
-                )
+                if let [first, second, rest @ ..] = list
+                    && let (Sexp::Atom(function_name), Sexp::Atom(flag)) = (&**first, &**second)
+                    && **flag == ":best"
+                {
+                    let args = rest.mapf(parse_expr)?;
+                    Expr::BestCall(*function_name, args)
+                } else {
+                    pattern!(list,
+                        [(Atom function_name), (args @ .. parse_expr)] => { Expr::Call(function_name, args) }
+                        [] => { Expr::Literal(spanned!(Literal::Unit)) }
+                    )
+                }
             }
         }))
     }
@@ -1461,6 +1560,10 @@ mod roundtrip {
                     let args = comma(args);
                     write!(f, "({x} {args})")
                 }
+                Expr::BestCall(x, args) => {
+                    let args = comma(args);
+                    write!(f, "({x} :best {args})")
+                }
             }
         }
     }
@@ -1618,16 +1721,25 @@ mod roundtrip {
                 Statement::Aggregate {
                     name,
                     keys,
-                    out_item,
+                    out_items,
                     out_sort,
                     from_rel,
                     from_vars,
                     op,
                 } => {
                     let keys_s = keys.iter().map(|(v, s)| format!("({v} {s})")).join(" ");
-                    let out_s = match out_item {
-                        Some(v) => format!("({v} {out_sort})"),
-                        None => format!("{out_sort}"),
+                    let out_s = if let Some(s) = out_sort {
+                        format!("{s}")
+                    } else if out_items.len() == 1 {
+                        format!("({} {})", out_items[0].0, out_items[0].1)
+                    } else {
+                        format!(
+                            "({})",
+                            out_items
+                                .iter()
+                                .map(|(v, s)| format!("({v} {s})"))
+                                .join(" ")
+                        )
                     };
                     let from_s = from_vars.iter().join(" ");
                     let op_s = match op {
@@ -1635,15 +1747,42 @@ mod roundtrip {
                         AggregateOp::Sum(v) => format!(":sum {v}"),
                         AggregateOp::Min(v) => format!(":min {v}"),
                         AggregateOp::Max(v) => format!(":max {v}"),
-                        AggregateOp::TopK { k, by, min_score } => match min_score {
-                            Some(m) => format!(":top-k {k} :by {by} :min-score {m}"),
-                            None => format!(":top-k {k} :by {by}"),
-                        },
+                        AggregateOp::TopK {
+                            k,
+                            by,
+                            min_score,
+                            ascending,
+                        } => {
+                            let kw = if *ascending { ":bottom-k" } else { ":top-k" };
+                            let by_s = if by.len() == 1 {
+                                format!("{}", by[0])
+                            } else {
+                                format!("({})", by.iter().join(" "))
+                            };
+                            match min_score {
+                                Some(m) => format!("{kw} {k} :by {by_s} :min-score {m}"),
+                                None => format!("{kw} {k} :by {by_s}"),
+                            }
+                        }
                     };
                     write!(
                         f,
                         "(aggregate {name} ({keys_s}) {out_s} :from ({from_rel} {from_s}) {op_s})"
                     )
+                }
+                Statement::BestEnode {
+                    sort,
+                    analysis,
+                    cost_fn,
+                } => {
+                    write!(f, "(best-enode {sort}")?;
+                    if let Some(a) = analysis {
+                        write!(f, " :analysis {a}")?;
+                    }
+                    if let Some(c) = cost_fn {
+                        write!(f, " :cost {c:?}")?;
+                    }
+                    write!(f, ")")
                 }
                 Statement::AddRuleSet { name, confluent } => {
                     if *confluent {
@@ -1889,6 +2028,16 @@ mod shrink {
                             args.shrink().map(move |args| Expr::Call(name, args))
                         }),
                 ),
+                Expr::BestCall(name, args) => Box::new(
+                    args.clone()
+                        .into_iter()
+                        .chain_rand(args.shrink().flatten())
+                        .map(move |x| x.x.clone())
+                        .chain_rand({
+                            let name = *name;
+                            args.shrink().map(move |args| Expr::BestCall(name, args))
+                        }),
+                ),
             }
         }
     }
@@ -1960,7 +2109,8 @@ mod shrink {
                     analysis: _,
                     on_insert: _,
                 }
-                | Statement::Aggregate { .. } => none,
+                | Statement::Aggregate { .. }
+                | Statement::BestEnode { .. } => none,
                 Statement::AddRuleSet { .. } => none,
                 Statement::UnstableCombinedRuleset(_name, _vec) => none,
                 Statement::Rule {
