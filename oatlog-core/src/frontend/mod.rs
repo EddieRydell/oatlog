@@ -1995,15 +1995,21 @@ impl Parser {
 
                 let (extract_cost, commutative, bound_slots) = match &kind {
                     EggFunctionKind::Constructor {
+                        output,
                         cost,
                         commutative,
                         bound_slots,
-                        ..
                     } => {
                         if *commutative && (inputs.len() != 2 || inputs[0] != inputs[1]) {
                             return err_!(
                                 name.span,
                                 ":commutative requires a constructor with exactly 2 inputs of the same sort"
+                            );
+                        }
+                        if !bound_slots.is_empty() && !self.types[*output].slotted {
+                            return err_!(
+                                name.span,
+                                "(bind Slot) is only supported on :slotted datatypes"
                             );
                         }
                         let bound_set: std::collections::BTreeSet<ColumnId> =

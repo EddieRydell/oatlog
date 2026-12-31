@@ -219,7 +219,7 @@ impl<'a> TableConfig<'a> {
 }
 
 /// Entry point called by `codegen::codegen_relation` for `RelationKind::Table`.
-pub(crate) fn codegen_table(rel: &RelationData, theory: &Theory) -> TokenStream {
+pub(crate) fn codegen_table(rel: &RelationData, theory: &Theory) -> (TokenStream, TokenStream) {
     let cfg = TableConfig::from_rel(rel, theory);
     if cfg.is_slotted {
         codegen_slotted_table(&cfg)
@@ -471,13 +471,19 @@ pub(crate) fn codegen_relation_trait_impl(
             fn clear(&mut self) { #clear_body }
             #[inline(never)]
             fn release(&mut self) { *self = Self::default(); }
+            #[inline]
             fn has_new(&self) -> bool { !self.new.is_empty() }
+            #[inline]
             fn last_modified(&self) -> TimeStamp { self.last_modified }
+            #[inline]
             fn clear_new(&mut self) { #clear_new_body }
+            #[inline]
             fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> { self.new.iter().copied() }
+            #[inline]
             fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
                 self.all.iter().copied().map(|(#(#all_cols,)* _ts,)| (#(#all_cols,)*))
             }
+            #[inline]
             fn iter_since(
                 &self,
                 since: TimeStamp,
@@ -492,6 +498,7 @@ pub(crate) fn codegen_relation_trait_impl(
                     |(#(#all_cols,)* _ts,)| (#(#all_cols,)*),
                 )
             }
+            #[inline]
             fn len(&self) -> usize { self.all.len() }
             #update_methods
             #serialize_method
@@ -500,7 +507,7 @@ pub(crate) fn codegen_relation_trait_impl(
 }
 
 /// Dispatch slotted table codegen to the appropriate layout submodule.
-fn codegen_slotted_table(cfg: &TableConfig<'_>) -> TokenStream {
+fn codegen_slotted_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStream) {
     let primary = cfg.classify_primary();
     match primary {
         PrimaryKind::UnaryFd {

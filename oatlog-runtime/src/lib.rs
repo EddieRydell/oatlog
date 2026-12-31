@@ -32,8 +32,8 @@ pub use crate::{
         SlottedUnionFind, TransportMaps, match_transport_slot, transport_applied, transport_slot,
     },
     table_undo::{
-        MapUndoLog, TableSnapshots, VecUndoLog, iter_since_rows, restore_new_at_ts,
-        rollback_all_log,
+        MapUndoLog, TableSnapshots, TimestampedRow, VecUndoLog, iter_since_rows, restore_new_at_ts,
+        restore_new_at_ts_row, rollback_all_log, rollback_all_log_ts, sort_by_ts,
     },
     uf::UnionFind,
 };

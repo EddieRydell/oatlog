@@ -22,7 +22,7 @@ pub(crate) fn codegen(
     primary_index: IndexId,
     key_columns: &BTreeSet<ColumnId>,
     value_columns: &BTreeMap<ColumnId, MergeTy>,
-) -> TokenStream {
+) -> (TokenStream, TokenStream) {
     let TableConfig { rel, theory, index_to_info, can_subsume, can_delete, extractable, is_analysis_source, is_aggregate_target, is_best_source, commutative, bound_slots, rel_ty, cost, ctx_ty, col_ty, all_cols, .. } = cfg;
     let (can_subsume, can_delete, extractable, is_analysis_source, is_aggregate_target, is_best_source, commutative, cost) = (*can_subsume, *can_delete, *extractable, *is_analysis_source, *is_aggregate_target, *is_best_source, *commutative, *cost);
     let sh = SlottedShared::new(cfg);
@@ -918,7 +918,7 @@ pub(crate) fn codegen(
                 quote! {
                     #[allow(unused_variables)]
                     #[inline(never)]
-                    fn apply_subsumes_raw(&mut self, subsumes: &mut Vec<(#(#key_ty,)*)>) {
+                    pub(crate) fn apply_subsumes_raw(&mut self, subsumes: &mut Vec<(#(#key_ty,)*)>) {
                         for key in subsumes.drain(..) {
                             if let Some(__entry_ref) = self.#field_ident.get_mut(&key) {
                                 let __cp_old = *__entry_ref;
@@ -942,7 +942,7 @@ pub(crate) fn codegen(
                     }
                     #[allow(unused_variables)]
                     #[inline(never)]
-                    fn apply_subsumes_deferred(&mut self, uf: &mut Unification) {
+                    pub(crate) fn apply_subsumes_deferred(&mut self, uf: &mut Unification) {
                         for key in self.deferred_subsumes.drain(..) {
                             let (_num_pub, _shape_map, __canon_key) = Self::normalize_keys(key, uf);
                             if let Some(__entry_ref) = self.#field_ident.get_mut(&__canon_key) {
@@ -982,7 +982,7 @@ pub(crate) fn codegen(
                 quote! {
                     #[allow(unused_variables)]
                     #[inline(never)]
-                    fn apply_deletes(&mut self, deletes: &mut Vec<(#(#key_ty,)*)>, uf: &mut Unification) -> bool {
+                    pub(crate) fn apply_deletes(&mut self, deletes: &mut Vec<(#(#key_ty,)*)>, uf: &mut Unification) -> bool {
                         let mut removed = false;
                         for key in deletes.drain(..) {
                             let (_num_pub, _shape_map, __canon_key) = Self::normalize_keys(key, uf);
@@ -1308,7 +1308,7 @@ pub(crate) fn codegen(
             let entry_impl = if has_panic_merge {
                 quote! {
                     #[allow(dead_code, clippy::panic)]
-                    fn #entry_ident(&self, key: (#(#key_ty,)*), _delta: &mut Delta, uf: &mut Unification) -> (#(#val_ty,)*) {
+                    pub(crate) fn #entry_ident(&self, key: (#(#key_ty,)*), _delta: &mut Delta, uf: &mut Unification) -> (#(#val_ty,)*) {
                         let (_num_pub, __shape_map, __canon_key) = Self::normalize_keys(key, uf);
                         if let Some(#raw_hit_pat) = self.#field_ident.get(&__canon_key).copied() {
                             return (#(#lift_val_exprs,)*);
@@ -1320,7 +1320,7 @@ pub(crate) fn codegen(
                 let (makes, rets): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
                 quote! {
                     #[allow(dead_code)]
-                    fn #entry_ident(&self, key: (#(#key_ty,)*), delta: &mut Delta, uf: &mut Unification) -> (#(#val_ty,)*) {
+                    pub(crate) fn #entry_ident(&self, key: (#(#key_ty,)*), delta: &mut Delta, uf: &mut Unification) -> (#(#val_ty,)*) {
                         let (__num_pub, __shape_map, __canon_key) = Self::normalize_keys(key, uf);
                         if !self.#field_ident.is_empty() {
                             if let Some(#raw_hit_pat) = self.#field_ident.get(&__canon_key).copied() {
@@ -1384,13 +1384,13 @@ pub(crate) fn codegen(
                 let check_extra_old_ident = ident::index_check_old(&full_cols);
                 quote! {
                     #[allow(dead_code)]
-                    fn #check_extra_ident(&self, (#(#arg,)*): (#(#arg_types,)*), uf: &mut Unification) -> bool {
+                    pub(crate) fn #check_extra_ident(&self, (#(#arg,)*): (#(#arg_types,)*), uf: &mut Unification) -> bool {
                         self.#iter_all_ident((#(#key_ident,)*), uf)
                             .next()
                             .is_some_and(|(#(#val_alt,)*)| true #(&& #cmp_checks)*)
                     }
                     #[allow(dead_code)]
-                    fn #check_extra_old_ident(&self, (#(#arg,)*): (#(#arg_types,)*), since: TimeStamp, uf: &mut Unification) -> bool {
+                    pub(crate) fn #check_extra_old_ident(&self, (#(#arg,)*): (#(#arg_types,)*), since: TimeStamp, uf: &mut Unification) -> bool {
                         self.#iter_old_ident((#(#key_ident,)*), since, uf)
                             .next()
                             .is_some_and(|(#(#val_alt,)*)| true #(&& #cmp_checks)*)
@@ -1463,7 +1463,7 @@ pub(crate) fn codegen(
                                 self.all.push((#(#columns,)* ts,));
                             }
                             self.new.sort_unstable();
-                            self.all.sort_unstable_by_key(|&(#(#columns,)* ts,)| ts.0);
+                            runtime::sort_by_ts(&mut self.all);
                             self.last_modified = latest_timestamp;
                             #(self.#secondary_deferred_flags = usize::MAX;)*
                         }
@@ -1542,7 +1542,7 @@ pub(crate) fn codegen(
                 )
             };
 
-            quote! {
+            let primary_def = quote! {
                 #[allow(unreachable_pub, unnameable_types)]
                 #[derive(Debug, Default)]
                 #serde_attr
@@ -1566,15 +1566,52 @@ pub(crate) fn codegen(
                 #[allow(unreachable_pub)]
                 impl #rel_ty {
                     #normalize_fn
-                    #subsume_methods
-                    #delete_method
                     #analysis_source_extras
                     #best_source_extras
                     #aggregate_source_method
-                    #agg_target_method
                     #for_each_enode_method
-                    #[allow(dead_code, unused_variables)]
+                    #[allow(dead_code)]
                     #[inline]
+                    pub(crate) fn get_raw(&self, key: (#(#key_ty,)*), uf: &mut Unification) -> Option<(#(#val_ty,)*)> {
+                        let (_num_pub, __shape_map, __canon_key) = Self::normalize_keys(key, uf);
+                        self.#field_ident.get(&__canon_key).copied()
+                            .map(|#raw_hit_pat| (#(#lift_val_exprs,)*))
+                    }
+                    #[allow(dead_code)]
+                    #[inline]
+                    pub(crate) fn #iter_all_ident(&self, key: (#(#key_ty,)*), uf: &mut Unification) -> impl Iterator<Item = (#(#val_ty,)*)> + use<> {
+                        let (_num_pub, __shape_map, __canon_key) = Self::normalize_keys(key, uf);
+                        #live_hit_check.into_iter()
+                    }
+                    #[allow(dead_code)]
+                    #[inline]
+                    pub(crate) fn #iter_old_ident(&self, key: (#(#key_ty,)*), since: TimeStamp, uf: &mut Unification) -> impl Iterator<Item = (#(#val_ty,)*)> + use<> {
+                        let (_num_pub, __shape_map, __canon_key) = Self::normalize_keys(key, uf);
+                        #old_hit_check.into_iter()
+                    }
+                    #entry_impl
+                    #[allow(dead_code)]
+                    #[inline]
+                    pub(crate) fn #check_ident(&self, key: (#(#key_ty,)*), uf: &mut Unification) -> bool {
+                        self.#iter_all_ident(key, uf).next().is_some()
+                    }
+                    #[allow(dead_code)]
+                    #[inline]
+                    pub(crate) fn #check_old_ident(&self, key: (#(#key_ty,)*), since: TimeStamp, uf: &mut Unification) -> bool {
+                        self.#iter_old_ident(key, since, uf).next().is_some()
+                    }
+                    #(#check_fns)*
+                    #(#secondary_query_methods)*
+                }
+            };
+            let heavy_impls = quote! {
+                #[allow(unreachable_pub)]
+                impl #rel_ty {
+                    #subsume_methods
+                    #delete_method
+                    #agg_target_method
+                    #[allow(dead_code, unused_variables)]
+                    #[inline(never)]
                     pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
                         #cp_child_parents_chk
                         self.cp_frames.push((
@@ -1589,7 +1626,7 @@ pub(crate) fn codegen(
                         ));
                     }
                     #[allow(dead_code)]
-                    #[inline]
+                    #[inline(never)]
                     pub(crate) fn commit_checkpoint(&mut self) {
                         #cp_child_parents_commit
                         self.cp_frames.pop();
@@ -1601,6 +1638,7 @@ pub(crate) fn codegen(
                         }
                     }
                     #[allow(dead_code, unused_variables)]
+                    #[cold]
                     #[inline(never)]
                     pub(crate) fn rollback(&mut self, _uf: &Unification) {
                         let Some((
@@ -1627,29 +1665,26 @@ pub(crate) fn codegen(
                             self.all.clear();
                             let latest_timestamp = TimeStamp(u32::MAX);
                             #rebuild_body
-                            self.all.sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                            runtime::sort_by_ts(&mut self.all);
                             self.cp_undo_all.truncate(undo_all_pos);
                             self.cp_undo_replaced.truncate(undo_rep_pos);
                         } else {
-                            runtime::rollback_all_log(
+                            runtime::rollback_all_log_ts(
                                 &mut self.all,
                                 &mut self.cp_undo_all,
                                 undo_all_pos,
                                 Some((&mut self.cp_undo_replaced, undo_rep_pos)),
                                 cp_ts,
                                 saved_all_len,
-                                |(#(#all_cols,)* ts,)| { let _ = (#(#all_cols,)*); ts },
                             );
                         }
                         self.cp_all_rebuilt = prev_all_rebuilt;
                         self.last_modified = saved_last_mod;
-                        runtime::restore_new_at_ts(
+                        runtime::restore_new_at_ts_row(
                             &self.all,
                             &mut self.new,
                             cp_ts,
                             saved_last_mod,
-                            |(#(#all_cols,)* ts,)| { let _ = (#(#all_cols,)*); ts },
-                            |(#(#all_cols,)* _ts,)| (#(#all_cols,)*),
                         );
                         #(self.#max_sym_fields = #max_sym_fields;)*
                         #(#reset_num_uprooted)*
@@ -1663,38 +1698,6 @@ pub(crate) fn codegen(
                             #(self.#secondary_deferred_flags = usize::MAX;)*
                         }
                     }
-                    #[allow(dead_code)]
-                    #[inline]
-                    pub(crate) fn get_raw(&self, key: (#(#key_ty,)*), uf: &mut Unification) -> Option<(#(#val_ty,)*)> {
-                        let (_num_pub, __shape_map, __canon_key) = Self::normalize_keys(key, uf);
-                        self.#field_ident.get(&__canon_key).copied()
-                            .map(|#raw_hit_pat| (#(#lift_val_exprs,)*))
-                    }
-                    #[allow(dead_code)]
-                    #[inline]
-                    fn #iter_all_ident(&self, key: (#(#key_ty,)*), uf: &mut Unification) -> impl Iterator<Item = (#(#val_ty,)*)> + use<> {
-                        let (_num_pub, __shape_map, __canon_key) = Self::normalize_keys(key, uf);
-                        #live_hit_check.into_iter()
-                    }
-                    #[allow(dead_code)]
-                    #[inline]
-                    fn #iter_old_ident(&self, key: (#(#key_ty,)*), since: TimeStamp, uf: &mut Unification) -> impl Iterator<Item = (#(#val_ty,)*)> + use<> {
-                        let (_num_pub, __shape_map, __canon_key) = Self::normalize_keys(key, uf);
-                        #old_hit_check.into_iter()
-                    }
-                    #entry_impl
-                    #[allow(dead_code)]
-                    #[inline]
-                    fn #check_ident(&self, key: (#(#key_ty,)*), uf: &mut Unification) -> bool {
-                        self.#iter_all_ident(key, uf).next().is_some()
-                    }
-                    #[allow(dead_code)]
-                    #[inline]
-                    fn #check_old_ident(&self, key: (#(#key_ty,)*), since: TimeStamp, uf: &mut Unification) -> bool {
-                        self.#iter_old_ident(key, since, uf).next().is_some()
-                    }
-                    #(#check_fns)*
-                    #(#secondary_query_methods)*
                     #(#secondary_deferred_methods)*
                 }
                 impl Clone for #rel_ty {
@@ -1751,18 +1754,24 @@ pub(crate) fn codegen(
                     }
                     #[inline(never)]
                     fn release(&mut self) { *self = Self::default(); }
+                    #[inline]
                     fn has_new(&self) -> bool { !self.new.is_empty() }
+                    #[inline]
                     fn last_modified(&self) -> TimeStamp { self.last_modified }
+                    #[inline]
                     fn clear_new(&mut self) {
                         self.new.clear();
                         #clear_analysis_target
                         #clear_analysis_source
                         self.all_needs_rebuild = false;
                     }
+                    #[inline]
                     fn iter_new(&self) -> impl '_ + Iterator<Item = Self::Row> { self.new.iter().copied() }
+                    #[inline]
                     fn iter_all(&self) -> impl '_ + Iterator<Item = Self::Row> {
                         self.all.iter().copied().map(|(#(#all_cols,)* _ts,)| (#(#all_cols,)*))
                     }
+                    #[inline]
                     fn iter_since(&self, since: TimeStamp, latest_timestamp: TimeStamp) -> impl '_ + Iterator<Item = Self::Row> {
                         runtime::iter_since_rows(
                         &self.new,
@@ -1773,6 +1782,7 @@ pub(crate) fn codegen(
                         |(#(#all_cols,)* _ts,)| (#(#all_cols,)*),
                     )
                     }
+                    #[inline]
                     fn len(&self) -> usize { self.all.len() }
                     #[allow(unreachable_code, unused_variables, clippy::panic, clippy::unwrap_used)]
                     #[inline(never)]
@@ -1869,7 +1879,7 @@ pub(crate) fn codegen(
                                 self.all.clear();
                                 #rebuild_body
                                 self.new.sort_unstable();
-                                self.all.sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                                runtime::sort_by_ts(&mut self.all);
                                 self.last_modified = self.all.last().map_or(TimeStamp(0), |&(#(#all_cols,)* ts,)| ts);
                                 #(self.#secondary_deferred_flags = usize::MAX;)*
                             }
@@ -1892,5 +1902,6 @@ pub(crate) fn codegen(
                     }
                     #extract_impl
                 }
-            }
+            };
+            (primary_def, heavy_impls)
         }

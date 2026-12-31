@@ -1903,4 +1903,155 @@ mod tests {
         assert_eq!(sm2, SlotMapId::EMPTY);
         assert_eq!(shape1, shape2);
     }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Clone, Debug)]
+        enum Op {
+            Add(u32),
+            Union {
+                a: usize,
+                b: usize,
+                perm_a: u8,
+                perm_b: u8,
+                drop_b: bool,
+            },
+            Checkpoint,
+            Commit,
+            Rollback,
+        }
+
+        fn op_strategy() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                3 => (0u32..=3).prop_map(Op::Add),
+                5 => (0usize..12, 0usize..12, 0u8..6, 0u8..6, any::<bool>()).prop_map(
+                    |(a, b, perm_a, perm_b, drop_b)| Op::Union { a, b, perm_a, perm_b, drop_b }
+                ),
+                2 => Just(Op::Checkpoint),
+                1 => Just(Op::Commit),
+                2 => Just(Op::Rollback),
+            ]
+        }
+
+        fn make_applied(
+            arena: &mut SlotMapArena,
+            uf: &SlottedUnionFind<Expr>,
+            id: Expr,
+            perm: u8,
+            pool: &[Slot],
+        ) -> Applied<Expr> {
+            let live = uf.live_slots(id);
+            let k = arena.len_of(live);
+            if k == 0 {
+                return Applied::closed(id);
+            }
+            let keys: Vec<Slot> = arena.get(live).iter().map(|&(s, _)| s).collect();
+            let mut vals: Vec<Slot> = pool[..k].to_vec();
+            // Deterministic permutation of `vals` using `perm`
+            if k == 2 && perm % 2 == 1 {
+                vals.swap(0, 1);
+            } else if k == 3 {
+                match perm % 6 {
+                    1 => vals.swap(0, 1),
+                    2 => vals.swap(1, 2),
+                    3 => {
+                        vals.swap(0, 1);
+                        vals.swap(1, 2);
+                    }
+                    4 => {
+                        vals.swap(1, 2);
+                        vals.swap(0, 1);
+                    }
+                    5 => vals.swap(0, 2),
+                    _ => {}
+                }
+            }
+            let pairs: Vec<(Slot, Slot)> = keys.into_iter().zip(vals).collect();
+            Applied::new(id, arena.intern_sorted(&pairs))
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+            #[test]
+            fn proptest_slotted_uf_axioms_and_rollback(ops in prop::collection::vec(op_strategy(), 1..40)) {
+                let mut arena = SlotMapArena::new();
+                let mut uf = SlottedUnionFind::<Expr>::new();
+                let pool: Vec<Slot> = (0..4).map(|_| arena.fresh_slot()).collect();
+                let mut handles: Vec<Applied<Expr>> = Vec::new();
+                let mut oracle: Vec<(
+                    usize,
+                    usize,
+                    (usize, u32),
+                    Vec<Applied<Expr>>,
+                    Vec<Applied<Expr>>,
+                )> = Vec::new();
+
+                for op in ops {
+                    match op {
+                        Op::Add(k) => {
+                            let id = uf.add_eclass(&mut arena, k);
+                            let app = make_applied(&mut arena, &uf, id, 0, &pool);
+                            handles.push(app);
+                        }
+                        Op::Union { a, b, perm_a, perm_b, drop_b } => {
+                            if handles.is_empty() {
+                                continue;
+                            }
+                            let ha = handles[a % handles.len()];
+                            let hb = handles[b % handles.len()];
+                            let fa = uf.find_applied(&mut arena, ha);
+                            let fb = uf.find_applied(&mut arena, hb);
+                            let app_a = make_applied(&mut arena, &uf, fa.id, perm_a, &pool);
+                            let app_b = if drop_b {
+                                let closed = uf.add_closed();
+                                Applied::closed(closed)
+                            } else {
+                                make_applied(&mut arena, &uf, fb.id, perm_b, &pool)
+                            };
+                            uf.union_applied(&mut arena, app_a, app_b);
+                            prop_assert!(uf.are_equal_applied(&mut arena, app_a, app_b));
+                            prop_assert!(uf.are_equal_applied(&mut arena, app_b, app_a));
+                        }
+                        Op::Checkpoint => {
+                            let snap_canon: Vec<_> = handles
+                                .iter()
+                                .map(|&h| uf.find_applied(&mut arena, h))
+                                .collect();
+                            let arena_cp = arena.checkpoint();
+                            oracle.push((uf.len(), uf.num_roots(), arena_cp, handles.clone(), snap_canon));
+                            uf.checkpoint();
+                        }
+                        Op::Commit => {
+                            if oracle.pop().is_some() {
+                                uf.commit_checkpoint();
+                            }
+                        }
+                        Op::Rollback => {
+                            if let Some((saved_len, saved_roots, arena_cp, saved_handles, saved_canon)) = oracle.pop() {
+                                uf.rollback();
+                                arena.rollback(arena_cp);
+                                handles = saved_handles;
+                                prop_assert_eq!(uf.len(), saved_len);
+                                prop_assert_eq!(uf.num_roots(), saved_roots);
+                                for (&h, &expected) in handles.iter().zip(&saved_canon) {
+                                    let got = uf.find_applied(&mut arena, h);
+                                    prop_assert_eq!(got, expected);
+                                }
+                            }
+                        }
+                    }
+
+                    // Equivalence-relation invariants on all live handles:
+                    for &h in &handles {
+                        let f1 = uf.find_applied(&mut arena, h);
+                        let f2 = uf.find_applied(&mut arena, f1);
+                        prop_assert_eq!(f1, f2);
+                        prop_assert!(uf.are_equal_applied(&mut arena, h, f1));
+                    }
+                }
+            }
+        }
+    }
 }

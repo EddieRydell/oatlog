@@ -17,6 +17,8 @@ pub use oatlog_runtime as runtime;
 
 #[cfg(test)]
 mod expect_tests;
+#[cfg(test)]
+mod frontend_tests;
 
 use frontend::MResult;
 use itertools::Itertools as _;

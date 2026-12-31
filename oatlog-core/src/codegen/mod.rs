@@ -109,20 +109,23 @@ impl<'a> CodegenCtx<'a> {
     }
 }
 
-fn codegen_relation(rel: &RelationData, theory: &Theory) -> TokenStream {
+fn codegen_relation(rel: &RelationData, theory: &Theory) -> (TokenStream, TokenStream) {
     match &rel.kind {
-        RelationKind::Global { .. } | RelationKind::SubstBest { .. } => quote! {},
+        RelationKind::Global { .. } | RelationKind::SubstBest { .. } => (quote! {}, quote! {}),
         RelationKind::ExternConst { expr } => {
             let const_ident = ident::extern_const(rel);
             let ty_tok = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
             let expr_tok: TokenStream = expr.parse().expect("valid rust const expression");
-            quote! {
-                #[allow(dead_code)]
-                const #const_ident: #ty_tok = #expr_tok;
-            }
+            (
+                quote! {
+                    #[allow(dead_code)]
+                    const #const_ident: #ty_tok = #expr_tok;
+                },
+                quote! {},
+            )
         }
         RelationKind::Table { .. } => relation::codegen_table(rel, theory),
-        RelationKind::Primitive { codegen, .. } => codegen.clone(),
+        RelationKind::Primitive { codegen, .. } => (codegen.clone(), quote! {}),
     }
 }
 
@@ -283,10 +286,13 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     let (global_variable_fields, global_variables_map, theory_initial) =
         schedules::codegen_globals_and_initial(theory, ctx_arg_sole);
 
-    let relations = theory
+    let relations: Vec<TokenStream> = theory
         .relations
         .iter()
-        .filter_map(|rel| Some(codegen_relation(rel.as_ref()?, theory)))
+        .filter_map(|rel| {
+            let (primary_def, heavy_impls) = codegen_relation(rel.as_ref()?, theory);
+            Some(quote! { #primary_def #heavy_impls })
+        })
         .collect_vec();
 
     let best_direct = best_enode::build_best_direct_map(theory);

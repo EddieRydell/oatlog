@@ -28,6 +28,8 @@ pub(crate) struct StdUpdateCtx<'a> {
     pub(crate) no_fresh_uprooted: TokenStream,
     pub(crate) update_num_uprooted: Vec<TokenStream>,
     pub(crate) secondary_deferred_flags: &'a [Ident],
+    pub(crate) secondary_catchup_fns: &'a [Ident],
+    pub(crate) secondary_apply_diff_fns: &'a [Ident],
 }
 
 impl StdUpdateCtx<'_> {
@@ -58,7 +60,7 @@ pub(crate) struct StdUpdateOut {
     pub(crate) relation_extras: TokenStream,
 }
 
-pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
+pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStream) {
     let rel = cfg.rel;
     let theory = cfg.theory;
     let index_to_info = cfg.index_to_info;
@@ -118,6 +120,14 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
         .iter()
         .map(|(_, _, _, info)| ident::deferred_update_index(info))
         .collect();
+    let secondary_catchup_fns: Vec<_> = secondary_deferred_fns
+        .iter()
+        .map(|f| format_ident!("catchup_{f}"))
+        .collect();
+    let secondary_apply_diff_fns: Vec<_> = secondary_deferred_fns
+        .iter()
+        .map(|f| format_ident!("apply_diff_{f}"))
+        .collect();
 
     let serde_map = serde_map_attr();
     let primary_fields = match primary {
@@ -128,11 +138,13 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                 quote! {
                     fd_vec: Vec<Option<(#v_ty, TimeStamp, bool,)>>,
                     live_keys: Vec<#k_ty>,
+                    dead_keys: usize,
                 }
             } else {
                 quote! {
                     fd_vec: Vec<Option<(#v_ty, TimeStamp,)>>,
                     live_keys: Vec<#k_ty>,
+                    dead_keys: usize,
                 }
             }
         }
@@ -180,6 +192,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
         PrimaryKind::UnaryFd { .. } => quote! {
             fd_vec: self.fd_vec.clone(),
             live_keys: self.live_keys.clone(),
+            dead_keys: self.dead_keys,
         },
         PrimaryKind::HashMapFd { primary_index, .. } => {
             let field = ident::index_field(&index_to_info[primary_index]);
@@ -198,6 +211,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
         PrimaryKind::UnaryFd { .. } => quote! {
             self.fd_vec.clear();
             self.live_keys.clear();
+            self.dead_keys = 0;
         },
         PrimaryKind::HashMapFd { primary_index, .. } => {
             let field = ident::index_field(&index_to_info[primary_index]);
@@ -229,6 +243,19 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                 .then(|| format_ident!("max_sym_{}_plus1", ident::type_uf(type_)))
         })
         .collect_vec();
+    let max_sym_u32: Vec<TokenStream> = max_sym_fields.iter().map(|_| quote! { u32 }).collect();
+    let reset_num_uprooted_cp: Vec<TokenStream> = rel
+        .columns
+        .iter()
+        .unique()
+        .filter_map(|ty| {
+            let type_ = &theory.types[ty];
+            (type_.kind == TypeKind::Symbolic).then(|| {
+                let latest = ident::type_num_uprooted_at_latest_retain(type_);
+                quote! { self.#latest = 0; }
+            })
+        })
+        .collect();
 
     let query_functions: TokenStream = index_to_info
         .iter_enumerate()
@@ -248,51 +275,63 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
     let secondary_deferred_methods: TokenStream = secondary_non_fds
         .iter()
         .map(|(_, key_columns, value_columns, info)| {
-            codegen_secondary_deferred_method(rel, key_columns, value_columns, info, commutative)
+            codegen_secondary_deferred_method(rel, theory, key_columns, value_columns, info, commutative)
         })
         .collect();
 
     let serde_skip = serde_skip();
-    let (best_child_parents_field, best_child_parents_clone, best_child_parents_clear) =
-        if is_best_source {
-            match primary {
-                PrimaryKind::UnaryFd {
-                    val_is_symbolic: true,
-                    ..
-                } => {
-                    let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
-                    (
-                        quote! {
-                            child_parents: runtime::IndexedSortedList<u32, (#k_ty,)>,
-                        },
-                        quote! { child_parents: self.child_parents.clone(), },
-                        quote! { self.child_parents.clear(); },
-                    )
-                }
-                PrimaryKind::HashMapFd {
-                    key_columns,
-                    value_columns,
-                    ..
-                } if value_columns.len() == 1
-                    && theory.types[rel.columns[*value_columns.keys().next().unwrap()]].kind
-                        == TypeKind::Symbolic =>
-                {
-                    let key_ty = key_columns
-                        .iter()
-                        .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]));
-                    (
-                        quote! {
-                            child_parents: runtime::IndexedSortedList<u32, (#(#key_ty,)*)>,
-                        },
-                        quote! { child_parents: self.child_parents.clone(), },
-                        quote! { self.child_parents.clear(); },
-                    )
-                }
-                _ => (quote! {}, quote! {}, quote! {}),
+    let (
+        best_child_parents_field,
+        best_child_parents_clone,
+        best_child_parents_clear,
+        best_child_parents_cp,
+        best_child_parents_commit,
+        best_child_parents_rollback,
+    ) = if is_best_source {
+        match primary {
+            PrimaryKind::UnaryFd {
+                val_is_symbolic: true,
+                ..
+            } => {
+                let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+                (
+                    quote! {
+                        child_parents: runtime::IndexedSortedList<u32, (#k_ty,)>,
+                    },
+                    quote! { child_parents: self.child_parents.clone(), },
+                    quote! { self.child_parents.clear(); },
+                    quote! { self.child_parents.checkpoint(); },
+                    quote! { self.child_parents.commit_checkpoint(); },
+                    quote! { self.child_parents.rollback(); },
+                )
             }
-        } else {
-            (quote! {}, quote! {}, quote! {})
-        };
+            PrimaryKind::HashMapFd {
+                key_columns,
+                value_columns,
+                ..
+            } if value_columns.len() == 1
+                && theory.types[rel.columns[*value_columns.keys().next().unwrap()]].kind
+                    == TypeKind::Symbolic =>
+            {
+                let key_ty = key_columns
+                    .iter()
+                    .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]));
+                (
+                    quote! {
+                        child_parents: runtime::IndexedSortedList<u32, (#(#key_ty,)*)>,
+                    },
+                    quote! { child_parents: self.child_parents.clone(), },
+                    quote! { self.child_parents.clear(); },
+                    quote! { self.child_parents.checkpoint(); },
+                    quote! { self.child_parents.commit_checkpoint(); },
+                    quote! { self.child_parents.rollback(); },
+                )
+            }
+            _ => (quote! {}, quote! {}, quote! {}, quote! {}, quote! {}, quote! {}),
+        }
+    } else {
+        (quote! {}, quote! {}, quote! {}, quote! {}, quote! {}, quote! {})
+    };
     let (best_dirty_field, best_dirty_clone, best_dirty_clear) = if is_best_source
         && (can_subsume || can_delete)
     {
@@ -339,6 +378,8 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
             primary,
             &secondary_deferred_flags,
             &secondary_deferred_fns,
+            &secondary_catchup_fns,
+            &secondary_apply_diff_fns,
         );
 
     let (extract_impl, for_each_enode_method) = codegen_serialize(
@@ -423,12 +464,23 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                         rows: Vec<(<Self as Relation>::Row)>,
                         latest_timestamp: TimeStamp,
                     ) -> bool {
-                        self.cp_touch();
+                        let __cp_active = !self.cp_frames.is_empty();
+                        if __cp_active {
+                            if let Some(__frame) = self.cp_frames.last_mut() {
+                                if __frame.11.is_none() {
+                                    __frame.11 = Some(self.live_keys.clone());
+                                }
+                            }
+                        }
                         let old_live = std::mem::take(&mut self.live_keys);
                         let mut old_map: runtime::HashMap<#k_ty, (#v_ty, TimeStamp)> =
                             runtime::HashMap::with_capacity_and_hasher(old_live.len(), Default::default());
                         for k in old_live {
+                            let __old_slot = self.fd_vec[k.0 as usize];
                             if let Some((v, ts)) = #read_old {
+                                if __cp_active {
+                                    self.cp_undo_vec.record(k.0, __old_slot);
+                                }
                                 old_map.insert(k, (v, ts));
                             }
                         }
@@ -445,6 +497,9 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                                 self.fd_vec[idx] = #old_entry;
                             } else {
                                 __changed = true;
+                                if __cp_active {
+                                    self.cp_undo_vec.record(k.0, None);
+                                }
                                 self.fd_vec[idx] = #new_entry;
                                 self.new.push((k, v));
                             }
@@ -454,13 +509,16 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                             __changed = true;
                         }
                         if __changed {
+                            if __cp_active {
+                                self.cp_all_rebuilt = true;
+                            }
                             self.all.clear();
                             for &k in &self.live_keys {
                                 #read_rebuild
                                 self.all.push((k, v, ts,));
                             }
                             self.new.sort_unstable();
-                            self.all.sort_unstable_by_key(|&(_, _, ts,)| ts.0);
+                            runtime::sort_by_ts(&mut self.all);
                             self.last_modified = latest_timestamp;
                             #(self.#secondary_deferred_flags = usize::MAX;)*
                         }
@@ -514,32 +572,51 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                         rows: Vec<(<Self as Relation>::Row)>,
                         latest_timestamp: TimeStamp,
                     ) -> bool {
-                        self.cp_touch();
+                        let __cp_active = !self.cp_frames.is_empty();
                         let mut old_map = std::mem::take(&mut self.#field_ident);
                         self.new.clear();
                         let mut __changed = false;
                         for (#(#all_cols,)*) in rows {
                             let key = (#(#key_idents,)*);
-                            if let Some(#old_pat) = old_map.remove(&key)
-                                && (#(#old_val_idents,)*) == (#(#val_idents,)*)
-                            {
-                                self.#field_ident.insert(key, #old_entry);
+                            if let Some(__old_full) = old_map.remove(&key) {
+                                let #old_pat = __old_full;
+                                if (#(#old_val_idents,)*) == (#(#val_idents,)*) {
+                                    self.#field_ident.insert(key, #old_entry);
+                                } else {
+                                    __changed = true;
+                                    if __cp_active {
+                                        self.cp_undo_map.record(key, Some(__old_full));
+                                    }
+                                    self.#field_ident.insert(key, #new_entry);
+                                    self.new.push((#(#all_cols,)*));
+                                }
                             } else {
                                 __changed = true;
+                                if __cp_active {
+                                    self.cp_undo_map.record(key, None);
+                                }
                                 self.#field_ident.insert(key, #new_entry);
                                 self.new.push((#(#all_cols,)*));
                             }
                         }
                         if !old_map.is_empty() {
                             __changed = true;
+                            if __cp_active {
+                                for (k, v) in old_map {
+                                    self.cp_undo_map.record(k, Some(v));
+                                }
+                            }
                         }
                         if __changed {
+                            if __cp_active {
+                                self.cp_all_rebuilt = true;
+                            }
                             self.all.clear();
                             for (&(#(#key_idents,)*), &#rebuild_pat) in self.#field_ident.iter() {
                                 self.all.push((#(#all_cols,)* ts,));
                             }
                             self.new.sort_unstable();
-                            self.all.sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                            runtime::sort_by_ts(&mut self.all);
                             self.last_modified = latest_timestamp;
                             #(self.#secondary_deferred_flags = usize::MAX;)*
                         }
@@ -560,7 +637,14 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                         rows: Vec<(<Self as Relation>::Row)>,
                         latest_timestamp: TimeStamp,
                     ) -> bool {
-                        self.cp_touch();
+                        let __cp_active = !self.cp_frames.is_empty();
+                        if __cp_active {
+                            if let Some(__frame) = self.cp_frames.last_mut() {
+                                if __frame.8.is_none() {
+                                    __frame.8 = Some(self.live_keys.clone());
+                                }
+                            }
+                        }
                         let old_live = std::mem::take(&mut self.live_keys);
                         let mut old_map: runtime::HashMap<#k_ty, TimeStamp> =
                             runtime::HashMap::with_capacity_and_hasher(old_live.len(), Default::default());
@@ -568,6 +652,9 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                             let ts = self.present[k.0 as usize];
                             self.present[k.0 as usize] = TimeStamp(0);
                             if ts.0 != 0 {
+                                if __cp_active {
+                                    self.cp_undo_vec.record(k.0, ts);
+                                }
                                 old_map.insert(k, ts);
                             }
                         }
@@ -582,6 +669,9 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                                 self.present[idx] = old_ts;
                             } else {
                                 __changed = true;
+                                if __cp_active {
+                                    self.cp_undo_vec.record(k.0, TimeStamp(0));
+                                }
                                 self.present[idx] = latest_timestamp;
                                 self.new.push((k,));
                             }
@@ -591,13 +681,16 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                             __changed = true;
                         }
                         if __changed {
+                            if __cp_active {
+                                self.cp_all_rebuilt = true;
+                            }
                             self.all.clear();
                             for &k in &self.live_keys {
                                 let ts = self.present[k.0 as usize];
                                 self.all.push((k, ts,));
                             }
                             self.new.sort_unstable();
-                            self.all.sort_unstable_by_key(|&(_, ts,)| ts.0);
+                            runtime::sort_by_ts(&mut self.all);
                             self.last_modified = latest_timestamp;
                             #(self.#secondary_deferred_flags = usize::MAX;)*
                         }
@@ -613,23 +706,27 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                         uf: &mut Unification,
                         latest_timestamp: TimeStamp,
                     ) -> bool {
-                        if !removed.is_empty() || !added.is_empty() {
-                            self.cp_touch();
-                        }
                         let has_uproots = uf.#k_uf.num_uprooted() > 0 && uf.#k_uf.min_uprooted() < self.#k_max_sym;
                         if removed.is_empty() && added.is_empty() && !has_uproots {
                             return false;
                         }
+                        let __cp_active = !self.cp_frames.is_empty();
                         self.new.clear();
                         let mut __any_removed = false;
                         for &(x0,) in removed {
                             let k = x0;
                             if let Some(slot) = self.present.get_mut(k.0 as usize) && slot.0 != 0 {
+                                if __cp_active {
+                                    self.cp_undo_vec.record(k.0, *slot);
+                                }
                                 *slot = TimeStamp(0);
                                 __any_removed = true;
                             } else {
                                 let kr = uf.#k_uf.find(x0);
                                 if let Some(slot) = self.present.get_mut(kr.0 as usize) && slot.0 != 0 {
+                                    if __cp_active {
+                                        self.cp_undo_vec.record(kr.0, *slot);
+                                    }
                                     *slot = TimeStamp(0);
                                     __any_removed = true;
                                 }
@@ -637,6 +734,13 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                         }
                         let mut __uprooted = Vec::new();
                         if has_uproots {
+                            if __cp_active {
+                                if let Some(__frame) = self.cp_frames.last_mut() {
+                                    if __frame.8.is_none() {
+                                        __frame.8 = Some(self.live_keys.clone());
+                                    }
+                                }
+                            }
                             self.live_keys.retain(|&x0| {
                                 if self.present[x0.0 as usize].0 == 0 {
                                     return false;
@@ -645,6 +749,10 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                                 if uf.#k_uf.is_root_mut(&mut x0_cur) {
                                     true
                                 } else {
+                                    let __old_ts = self.present[x0.0 as usize];
+                                    if __cp_active {
+                                        self.cp_undo_vec.record(x0.0, __old_ts);
+                                    }
                                     self.present[x0.0 as usize] = TimeStamp(0);
                                     __uprooted.push((x0_cur,));
                                     __any_removed = true;
@@ -652,6 +760,13 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                                 }
                             });
                         } else if __any_removed {
+                            if __cp_active {
+                                if let Some(__frame) = self.cp_frames.last_mut() {
+                                    if __frame.8.is_none() {
+                                        __frame.8 = Some(self.live_keys.clone());
+                                    }
+                                }
+                            }
                             self.live_keys.retain(|&k| self.present[k.0 as usize].0 != 0);
                         }
                         for (x0,) in __uprooted.into_iter().chain(added.iter().copied()) {
@@ -661,6 +776,9 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                                 self.present.resize(idx + 1, TimeStamp(0));
                             }
                             if self.present[idx].0 == 0 {
+                                if __cp_active {
+                                    self.cp_undo_vec.record(k.0, TimeStamp(0));
+                                }
                                 self.present[idx] = latest_timestamp;
                                 self.live_keys.push(k);
                                 self.new.push((k,));
@@ -674,12 +792,15 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                         self.new.sort_unstable();
                         self.new.dedup();
                         if __any_removed {
+                            if __cp_active {
+                                self.cp_all_rebuilt = true;
+                            }
                             self.all.clear();
                             for &k in &self.live_keys {
                                 let ts = self.present[k.0 as usize];
                                 self.all.push((k, ts,));
                             }
-                            self.all.sort_unstable_by_key(|&(_, ts,)| ts.0);
+                            runtime::sort_by_ts(&mut self.all);
                             self.last_modified = self.all.last().map_or(TimeStamp(0), |&(_, ts,)| ts);
                             #(self.#secondary_deferred_flags = usize::MAX;)*
                         } else {
@@ -739,7 +860,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                         rows: Vec<(<Self as Relation>::Row)>,
                         latest_timestamp: TimeStamp,
                     ) -> bool {
-                        self.cp_touch();
+                        let __cp_active = !self.cp_frames.is_empty();
                         let mut old_set = std::mem::take(&mut self.primary_set);
                         self.new.clear();
                         let mut __changed = false;
@@ -748,20 +869,31 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                                 self.primary_set.insert(row, old_ts);
                             } else {
                                 __changed = true;
+                                if __cp_active {
+                                    self.cp_undo_map.record(row, None);
+                                }
                                 self.primary_set.insert(row, latest_timestamp);
                                 self.new.push(row);
                             }
                         }
                         if !old_set.is_empty() {
                             __changed = true;
+                            if __cp_active {
+                                for (row, old_ts) in old_set {
+                                    self.cp_undo_map.record(row, Some(old_ts));
+                                }
+                            }
                         }
                         if __changed {
+                            if __cp_active {
+                                self.cp_all_rebuilt = true;
+                            }
                             self.all.clear();
                             for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
                                 self.all.push((#(#all_cols,)* ts,));
                             }
                             self.new.sort_unstable();
-                            self.all.sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                            runtime::sort_by_ts(&mut self.all);
                             self.last_modified = latest_timestamp;
                             #(self.#secondary_deferred_flags = usize::MAX;)*
                         }
@@ -781,26 +913,35 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                         if removed.is_empty() && added.is_empty() && !has_uproots {
                             return false;
                         }
-                        self.cp_touch();
+                        let __cp_active = !self.cp_frames.is_empty();
                         self.new.clear();
                         let mut __any_removed = false;
                         for &(#(#all_cols,)*) in removed {
-                            if self.primary_set.remove(&(#(#all_cols,)*)).is_some() {
+                            if let Some(__old_ts) = self.primary_set.remove(&(#(#all_cols,)*)) {
+                                if __cp_active {
+                                    self.cp_undo_map.record((#(#all_cols,)*), Some(__old_ts));
+                                }
                                 __any_removed = true;
                             } else {
                                 let canon = (#(#cols_find_best,)*);
-                                if self.primary_set.remove(&canon).is_some() {
+                                if let Some(__old_ts) = self.primary_set.remove(&canon) {
+                                    if __cp_active {
+                                        self.cp_undo_map.record(canon, Some(__old_ts));
+                                    }
                                     __any_removed = true;
                                 }
                             }
                         }
                         let mut __uprooted = Vec::new();
                         if has_uproots {
-                            self.primary_set.retain(|&(#(#all_cols,)*), _| {
+                            self.primary_set.retain(|&(#(#all_cols,)*), &mut __old_ts| {
                                 let canon = (#(#cols_find_best,)*);
                                 if canon == (#(#all_cols,)*) {
                                     true
                                 } else {
+                                    if __cp_active {
+                                        self.cp_undo_map.record((#(#all_cols,)*), Some(__old_ts));
+                                    }
                                     __uprooted.push(canon);
                                     __any_removed = true;
                                     false
@@ -810,6 +951,9 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                         for (#(#all_cols,)*) in __uprooted.into_iter().chain(added.iter().copied()) {
                             let canon = (#(#cols_find_best,)*);
                             if let runtime::HashMapEntry::Vacant(entry) = self.primary_set.entry(canon) {
+                                if __cp_active {
+                                    self.cp_undo_map.record(canon, None);
+                                }
                                 entry.insert(latest_timestamp);
                                 self.new.push(canon);
                                 let (#(#all_cols,)*) = canon;
@@ -823,11 +967,14 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                         self.new.sort_unstable();
                         self.new.dedup();
                         if __any_removed {
+                            if __cp_active {
+                                self.cp_all_rebuilt = true;
+                            }
                             self.all.clear();
                             for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
                                 self.all.push((#(#all_cols,)* ts,));
                             }
-                            self.all.sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                            runtime::sort_by_ts(&mut self.all);
                             self.last_modified = self.all.last().map_or(TimeStamp(0), |&(#(#all_cols,)* ts,)| ts);
                             #(self.#secondary_deferred_flags = usize::MAX;)*
                         } else {
@@ -842,6 +989,520 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
         }
     } else {
         quote! {}
+    };
+
+    let (cp_fields, cp_methods, cp_clear, cp_clone) = match primary {
+        PrimaryKind::UnaryFd { .. } => {
+            let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+            let v_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(1)]]);
+            let fd_entry_ty = if can_subsume {
+                quote! { (#v_ty, TimeStamp, bool,) }
+            } else {
+                quote! { (#v_ty, TimeStamp,) }
+            };
+            let rebuild_all_on_rollback = if can_subsume {
+                quote! {
+                    for &x0 in &self.live_keys {
+                        if let Some((x1, ts, subsumed,)) = self.fd_vec[x0.0 as usize] {
+                            if !subsumed {
+                                self.all.push((x0, x1, ts,));
+                            }
+                        }
+                    }
+                }
+            } else {
+                quote! {
+                    for &x0 in &self.live_keys {
+                        if let Some((x1, ts,)) = self.fd_vec[x0.0 as usize] {
+                            self.all.push((x0, x1, ts,));
+                        }
+                    }
+                }
+            };
+            (
+                quote! {
+                    #serde_skip
+                    cp_frames: Vec<(TimeStamp, usize, usize, usize, usize, TimeStamp, usize, usize, usize, bool, (#(#max_sym_u32,)*), Option<Vec<#k_ty>>,)>,
+                    #serde_skip
+                    cp_undo_vec: runtime::VecUndoLog<Option<#fd_entry_ty>>,
+                    #serde_skip
+                    cp_undo_all: Vec<(#(#col_ty,)* TimeStamp,)>,
+                    #serde_skip
+                    cp_undo_replaced: Vec<((#(#col_ty,)* TimeStamp,), (#(#col_ty,)* TimeStamp,))>,
+                    #serde_skip
+                    cp_all_rebuilt: bool,
+                },
+                quote! {
+                    #[allow(dead_code, unused_variables)]
+                    #[inline(never)]
+                    pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
+                        self.cp_frames.push((
+                            cp_ts,
+                            self.fd_vec.len(),
+                            self.live_keys.len(),
+                            self.dead_keys,
+                            self.all.len(),
+                            self.last_modified,
+                            self.cp_undo_vec.len(),
+                            self.cp_undo_all.len(),
+                            self.cp_undo_replaced.len(),
+                            self.cp_all_rebuilt,
+                            (#(self.#max_sym_fields,)*),
+                            None,
+                        ));
+                        #best_child_parents_cp
+                    }
+                    #[allow(dead_code)]
+                    #[inline(never)]
+                    pub(crate) fn commit_checkpoint(&mut self) {
+                        self.cp_frames.pop();
+                        if self.cp_frames.is_empty() {
+                            self.cp_undo_vec.clear();
+                            self.cp_undo_all.clear();
+                            self.cp_undo_replaced.clear();
+                            self.cp_all_rebuilt = false;
+                        }
+                        #best_child_parents_commit
+                    }
+                    #[allow(dead_code, unused_variables)]
+                    #[cold]
+                    #[inline(never)]
+                    pub(crate) fn rollback(&mut self, _uf: &Unification) {
+                        let Some((
+                            cp_ts,
+                            saved_fd_len,
+                            saved_live_len,
+                            saved_dead,
+                            saved_all_len,
+                            saved_last_mod,
+                            undo_vec_pos,
+                            undo_all_pos,
+                            undo_rep_pos,
+                            prev_all_rebuilt,
+                            (#(#max_sym_fields,)*),
+                            saved_live_keys,
+                        )) = self.cp_frames.pop()
+                        else {
+                            return;
+                        };
+                        let touched = self.cp_undo_vec.len() > undo_vec_pos
+                            || self.cp_undo_all.len() > undo_all_pos
+                            || self.cp_undo_replaced.len() > undo_rep_pos
+                            || self.all.len() != saved_all_len
+                            || self.cp_all_rebuilt;
+                        self.cp_undo_vec.rollback_into(&mut self.fd_vec, undo_vec_pos, saved_fd_len);
+                        if let Some(saved_live) = saved_live_keys {
+                            self.live_keys = saved_live;
+                        } else if self.live_keys.len() > saved_live_len {
+                            self.live_keys.truncate(saved_live_len);
+                        }
+                        self.dead_keys = saved_dead;
+                        if self.cp_all_rebuilt {
+                            self.all.clear();
+                            #rebuild_all_on_rollback
+                            runtime::sort_by_ts(&mut self.all);
+                            self.cp_undo_all.truncate(undo_all_pos);
+                            self.cp_undo_replaced.truncate(undo_rep_pos);
+                        } else {
+                            runtime::rollback_all_log_ts(
+                                &mut self.all,
+                                &mut self.cp_undo_all,
+                                undo_all_pos,
+                                Some((&mut self.cp_undo_replaced, undo_rep_pos)),
+                                cp_ts,
+                                saved_all_len,
+                            );
+                        }
+                        self.cp_all_rebuilt = prev_all_rebuilt;
+                        self.last_modified = saved_last_mod;
+                        runtime::restore_new_at_ts_row(
+                            &self.all,
+                            &mut self.new,
+                            cp_ts,
+                            saved_last_mod,
+                        );
+                        #(self.#max_sym_fields = #max_sym_fields;)*
+                        #(#reset_num_uprooted_cp)*
+                        self.dirty = false;
+                        self.all_needs_rebuild = false;
+                        self.dirty_since_ts = TimeStamp(0);
+                        #best_child_parents_rollback
+                        #clear_pending_subsumes
+                        #clear_analysis_target
+                        #clear_analysis_source
+                        #best_dirty_clear
+                        if touched {
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                    }
+                },
+                quote! {
+                    self.cp_frames.clear();
+                    self.cp_undo_vec.clear();
+                    self.cp_undo_all.clear();
+                    self.cp_undo_replaced.clear();
+                    self.cp_all_rebuilt = false;
+                },
+                quote! {
+                    cp_frames: Vec::new(),
+                    cp_undo_vec: runtime::VecUndoLog::default(),
+                    cp_undo_all: Vec::new(),
+                    cp_undo_replaced: Vec::new(),
+                    cp_all_rebuilt: false,
+                },
+            )
+        }
+        PrimaryKind::HashMapFd {
+            primary_index,
+            key_columns,
+            value_columns,
+            ..
+        } => {
+            let field_ident = ident::index_field(&index_to_info[primary_index]);
+            let key_ty = key_columns
+                .iter()
+                .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
+                .collect_vec();
+            let val_ty = value_columns
+                .keys()
+                .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
+                .collect_vec();
+            let key_idents = key_columns.iter().copied().map(ident::column).collect_vec();
+            let val_idents = value_columns.keys().copied().map(ident::column).collect_vec();
+            let hm_val_ty = if can_subsume {
+                quote! { (#(#val_ty,)* TimeStamp, bool,) }
+            } else {
+                quote! { (#(#val_ty,)* TimeStamp,) }
+            };
+            let rebuild_all_on_rollback = if can_subsume {
+                quote! {
+                    for (&(#(#key_idents,)*), &(#(#val_idents,)* ts, subsumed,)) in self.#field_ident.iter() {
+                        if !subsumed {
+                            self.all.push((#(#all_cols,)* ts,));
+                        }
+                    }
+                }
+            } else {
+                quote! {
+                    for (&(#(#key_idents,)*), &(#(#val_idents,)* ts,)) in self.#field_ident.iter() {
+                        self.all.push((#(#all_cols,)* ts,));
+                    }
+                }
+            };
+            (
+                quote! {
+                    #serde_skip
+                    cp_frames: Vec<(TimeStamp, usize, TimeStamp, usize, usize, usize, bool, (#(#max_sym_u32,)*),)>,
+                    #serde_skip
+                    cp_undo_map: runtime::MapUndoLog<(#(#key_ty,)*), #hm_val_ty>,
+                    #serde_skip
+                    cp_undo_all: Vec<(#(#col_ty,)* TimeStamp,)>,
+                    #serde_skip
+                    cp_undo_replaced: Vec<((#(#col_ty,)* TimeStamp,), (#(#col_ty,)* TimeStamp,))>,
+                    #serde_skip
+                    cp_all_rebuilt: bool,
+                },
+                quote! {
+                    #[allow(dead_code, unused_variables)]
+                    #[inline(never)]
+                    pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
+                        self.cp_frames.push((
+                            cp_ts,
+                            self.all.len(),
+                            self.last_modified,
+                            self.cp_undo_map.len(),
+                            self.cp_undo_all.len(),
+                            self.cp_undo_replaced.len(),
+                            self.cp_all_rebuilt,
+                            (#(self.#max_sym_fields,)*),
+                        ));
+                        #best_child_parents_cp
+                    }
+                    #[allow(dead_code)]
+                    #[inline(never)]
+                    pub(crate) fn commit_checkpoint(&mut self) {
+                        self.cp_frames.pop();
+                        if self.cp_frames.is_empty() {
+                            self.cp_undo_map.clear();
+                            self.cp_undo_all.clear();
+                            self.cp_undo_replaced.clear();
+                            self.cp_all_rebuilt = false;
+                        }
+                        #best_child_parents_commit
+                    }
+                    #[allow(dead_code, unused_variables)]
+                    #[cold]
+                    #[inline(never)]
+                    pub(crate) fn rollback(&mut self, _uf: &Unification) {
+                        let Some((
+                            cp_ts,
+                            saved_all_len,
+                            saved_last_mod,
+                            undo_map_pos,
+                            undo_all_pos,
+                            undo_rep_pos,
+                            prev_all_rebuilt,
+                            (#(#max_sym_fields,)*),
+                        )) = self.cp_frames.pop()
+                        else {
+                            return;
+                        };
+                        let touched = self.cp_undo_map.len() > undo_map_pos
+                            || self.cp_undo_all.len() > undo_all_pos
+                            || self.cp_undo_replaced.len() > undo_rep_pos
+                            || self.all.len() != saved_all_len
+                            || self.cp_all_rebuilt;
+                        self.cp_undo_map.rollback_into(&mut self.#field_ident, undo_map_pos);
+                        if self.cp_all_rebuilt {
+                            self.all.clear();
+                            #rebuild_all_on_rollback
+                            runtime::sort_by_ts(&mut self.all);
+                            self.cp_undo_all.truncate(undo_all_pos);
+                            self.cp_undo_replaced.truncate(undo_rep_pos);
+                        } else {
+                            runtime::rollback_all_log_ts(
+                                &mut self.all,
+                                &mut self.cp_undo_all,
+                                undo_all_pos,
+                                Some((&mut self.cp_undo_replaced, undo_rep_pos)),
+                                cp_ts,
+                                saved_all_len,
+                            );
+                        }
+                        self.cp_all_rebuilt = prev_all_rebuilt;
+                        self.last_modified = saved_last_mod;
+                        runtime::restore_new_at_ts_row(
+                            &self.all,
+                            &mut self.new,
+                            cp_ts,
+                            saved_last_mod,
+                        );
+                        #(self.#max_sym_fields = #max_sym_fields;)*
+                        #(#reset_num_uprooted_cp)*
+                        self.dirty = false;
+                        self.all_needs_rebuild = false;
+                        self.dirty_since_ts = TimeStamp(0);
+                        #best_child_parents_rollback
+                        #clear_pending_subsumes
+                        #clear_analysis_target
+                        #clear_analysis_source
+                        #best_dirty_clear
+                        if touched {
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                    }
+                },
+                quote! {
+                    self.cp_frames.clear();
+                    self.cp_undo_map.clear();
+                    self.cp_undo_all.clear();
+                    self.cp_undo_replaced.clear();
+                    self.cp_all_rebuilt = false;
+                },
+                quote! {
+                    cp_frames: Vec::new(),
+                    cp_undo_map: runtime::MapUndoLog::default(),
+                    cp_undo_all: Vec::new(),
+                    cp_undo_replaced: Vec::new(),
+                    cp_all_rebuilt: false,
+                },
+            )
+        }
+        PrimaryKind::UnaryRel { .. } => {
+            let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+            (
+                quote! {
+                    #serde_skip
+                    cp_frames: Vec<(TimeStamp, usize, usize, usize, TimeStamp, usize, bool, (#(#max_sym_u32,)*), Option<Vec<#k_ty>>,)>,
+                    #serde_skip
+                    cp_undo_vec: runtime::VecUndoLog<TimeStamp>,
+                    #serde_skip
+                    cp_all_rebuilt: bool,
+                },
+                quote! {
+                    #[allow(dead_code, unused_variables)]
+                    #[inline(never)]
+                    pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
+                        self.cp_frames.push((
+                            cp_ts,
+                            self.present.len(),
+                            self.live_keys.len(),
+                            self.all.len(),
+                            self.last_modified,
+                            self.cp_undo_vec.len(),
+                            self.cp_all_rebuilt,
+                            (#(self.#max_sym_fields,)*),
+                            None,
+                        ));
+                    }
+                    #[allow(dead_code)]
+                    #[inline(never)]
+                    pub(crate) fn commit_checkpoint(&mut self) {
+                        self.cp_frames.pop();
+                        if self.cp_frames.is_empty() {
+                            self.cp_undo_vec.clear();
+                            self.cp_all_rebuilt = false;
+                        }
+                    }
+                    #[allow(dead_code, unused_variables)]
+                    #[cold]
+                    #[inline(never)]
+                    pub(crate) fn rollback(&mut self, _uf: &Unification) {
+                        let Some((
+                            cp_ts,
+                            saved_present_len,
+                            saved_live_len,
+                            saved_all_len,
+                            saved_last_mod,
+                            undo_vec_pos,
+                            prev_all_rebuilt,
+                            (#(#max_sym_fields,)*),
+                            saved_live_keys,
+                        )) = self.cp_frames.pop()
+                        else {
+                            return;
+                        };
+                        let touched = self.cp_undo_vec.len() > undo_vec_pos
+                            || self.all.len() != saved_all_len
+                            || self.cp_all_rebuilt;
+                        self.cp_undo_vec.rollback_into(&mut self.present, undo_vec_pos, saved_present_len);
+                        if let Some(saved_live) = saved_live_keys {
+                            self.live_keys = saved_live;
+                        } else if self.live_keys.len() > saved_live_len {
+                            self.live_keys.truncate(saved_live_len);
+                        }
+                        if self.cp_all_rebuilt {
+                            self.all.clear();
+                            for &x0 in &self.live_keys {
+                                let ts = self.present[x0.0 as usize];
+                                if ts.0 != 0 {
+                                    self.all.push((x0, ts,));
+                                }
+                            }
+                            runtime::sort_by_ts(&mut self.all);
+                        } else if self.all.len() > saved_all_len {
+                            self.all.truncate(saved_all_len);
+                        }
+                        self.cp_all_rebuilt = prev_all_rebuilt;
+                        self.last_modified = saved_last_mod;
+                        runtime::restore_new_at_ts_row(
+                            &self.all,
+                            &mut self.new,
+                            cp_ts,
+                            saved_last_mod,
+                        );
+                        #(self.#max_sym_fields = #max_sym_fields;)*
+                        #(#reset_num_uprooted_cp)*
+                        self.dirty = false;
+                        self.all_needs_rebuild = false;
+                        self.dirty_since_ts = TimeStamp(0);
+                        #clear_pending_deletes
+                        if touched {
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                    }
+                },
+                quote! {
+                    self.cp_frames.clear();
+                    self.cp_undo_vec.clear();
+                    self.cp_all_rebuilt = false;
+                },
+                quote! {
+                    cp_frames: Vec::new(),
+                    cp_undo_vec: runtime::VecUndoLog::default(),
+                    cp_all_rebuilt: false,
+                },
+            )
+        }
+        PrimaryKind::HashMapRel { .. } => (
+            quote! {
+                #serde_skip
+                cp_frames: Vec<(TimeStamp, usize, TimeStamp, usize, bool, (#(#max_sym_u32,)*),)>,
+                #serde_skip
+                cp_undo_map: runtime::MapUndoLog<(#(#col_ty,)*), TimeStamp>,
+                #serde_skip
+                cp_all_rebuilt: bool,
+            },
+            quote! {
+                #[allow(dead_code, unused_variables)]
+                #[inline(never)]
+                pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
+                    self.cp_frames.push((
+                        cp_ts,
+                        self.all.len(),
+                        self.last_modified,
+                        self.cp_undo_map.len(),
+                        self.cp_all_rebuilt,
+                        (#(self.#max_sym_fields,)*),
+                    ));
+                }
+                #[allow(dead_code)]
+                #[inline(never)]
+                pub(crate) fn commit_checkpoint(&mut self) {
+                    self.cp_frames.pop();
+                    if self.cp_frames.is_empty() {
+                        self.cp_undo_map.clear();
+                        self.cp_all_rebuilt = false;
+                    }
+                }
+                #[allow(dead_code, unused_variables)]
+                #[cold]
+                #[inline(never)]
+                pub(crate) fn rollback(&mut self, _uf: &Unification) {
+                    let Some((
+                        cp_ts,
+                        saved_all_len,
+                        saved_last_mod,
+                        undo_map_pos,
+                        prev_all_rebuilt,
+                        (#(#max_sym_fields,)*),
+                    )) = self.cp_frames.pop()
+                    else {
+                        return;
+                    };
+                    let touched = self.cp_undo_map.len() > undo_map_pos
+                        || self.all.len() != saved_all_len
+                        || self.cp_all_rebuilt;
+                    self.cp_undo_map.rollback_into(&mut self.primary_set, undo_map_pos);
+                    if self.cp_all_rebuilt {
+                        self.all.clear();
+                        for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
+                            self.all.push((#(#all_cols,)* ts,));
+                        }
+                        runtime::sort_by_ts(&mut self.all);
+                    } else if self.all.len() > saved_all_len {
+                        self.all.truncate(saved_all_len);
+                    }
+                    self.cp_all_rebuilt = prev_all_rebuilt;
+                    self.last_modified = saved_last_mod;
+                    runtime::restore_new_at_ts_row(
+                        &self.all,
+                        &mut self.new,
+                        cp_ts,
+                        saved_last_mod,
+                    );
+                    #(self.#max_sym_fields = #max_sym_fields;)*
+                    #(#reset_num_uprooted_cp)*
+                    self.dirty = false;
+                    self.all_needs_rebuild = false;
+                    self.dirty_since_ts = TimeStamp(0);
+                    #clear_pending_deletes
+                    if touched {
+                        #(self.#secondary_deferred_flags = usize::MAX;)*
+                    }
+                }
+            },
+            quote! {
+                self.cp_frames.clear();
+                self.cp_undo_map.clear();
+                self.cp_all_rebuilt = false;
+            },
+            quote! {
+                cp_frames: Vec::new(),
+                cp_undo_map: runtime::MapUndoLog::default(),
+                cp_all_rebuilt: false,
+            },
+        ),
     };
 
     let primary_def = quote! {
@@ -866,42 +1527,13 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
             dirty: bool,
             all_needs_rebuild: bool,
             #serde_skip
-            cp_snapshots: runtime::TableSnapshots<Self>,
+            dirty_since_ts: TimeStamp,
+            #cp_fields
         }
         #[allow(unreachable_pub)]
         impl #rel_ty {
-            #[allow(dead_code, unused_variables)]
-            #[inline]
-            pub(crate) fn checkpoint(&mut self, _cp_ts: TimeStamp) {
-                self.cp_snapshots.checkpoint();
-            }
-            #[allow(dead_code)]
-            #[inline]
-            pub(crate) fn commit_checkpoint(&mut self) {
-                self.cp_snapshots.commit();
-            }
-            #[allow(dead_code, unused_variables)]
-            #[inline(never)]
-            pub(crate) fn rollback(&mut self, _uf: &Unification) {
-                if let Some(saved) = self.cp_snapshots.pop_snapshot() {
-                    let stack = std::mem::take(&mut self.cp_snapshots);
-                    *self = *saved;
-                    self.cp_snapshots = stack;
-                }
-            }
-            #[allow(dead_code)]
-            #[inline]
-            fn cp_touch(&mut self) {
-                if self.cp_snapshots.needs_touch() {
-                    let snap = self.clone();
-                    self.cp_snapshots.store_snapshot(snap);
-                }
-            }
-            #subsume_method
-            #delete_method
             #relation_extras
             #aggregate_source_method
-            #aggregate_target_method
             #for_each_enode_method
             #query_functions
         }
@@ -927,7 +1559,8 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
             #(self.#max_sym_fields = 0;)*
             self.dirty = false;
             self.all_needs_rebuild = false;
-            self.cp_snapshots.clear();
+            self.dirty_since_ts = TimeStamp(0);
+            #cp_clear
         },
         quote! {
             self.new.clear();
@@ -961,21 +1594,23 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
                     #(#max_sym_fields: self.#max_sym_fields,)*
                     dirty: self.dirty,
                     all_needs_rebuild: self.all_needs_rebuild,
-                    cp_snapshots: runtime::TableSnapshots::default(),
+                    dirty_since_ts: self.dirty_since_ts,
+                    #cp_clone
                 }
             }
         }
         #relation_trait_impl
         #[allow(unreachable_pub)]
         impl #rel_ty {
+            #cp_methods
+            #subsume_method
+            #delete_method
+            #aggregate_target_method
             #secondary_deferred_methods
         }
     };
 
-    quote! {
-        #primary_def
-        #heavy_impls
-    }
+    (primary_def, heavy_impls)
 }
 
 fn codegen_serialize(
@@ -1097,6 +1732,8 @@ fn codegen_update_dispatch(
     primary: PrimaryKind<'_>,
     secondary_deferred_flags: &[Ident],
     secondary_deferred_fns: &[Ident],
+    secondary_catchup_fns: &[Ident],
+    secondary_apply_diff_fns: &[Ident],
 ) -> (
     TokenStream,
     TokenStream,
@@ -1177,6 +1814,8 @@ fn codegen_update_dispatch(
         no_fresh_uprooted: no_fresh_uprooted.clone(),
         update_num_uprooted,
         secondary_deferred_flags,
+        secondary_catchup_fns,
+        secondary_apply_diff_fns,
     };
 
     let out = match primary {
@@ -1231,25 +1870,16 @@ fn codegen_update_dispatch(
             #[allow(unreachable_code, unused_variables, clippy::panic, clippy::unwrap_used)]
             #[inline(never)]
             fn update_begin(&mut self, insertions: &[Self::Row], uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) {
-                if !insertions.is_empty() {
-                    self.cp_touch();
-                }
                 #update_begin_impl
             }
             #[allow(unused_variables, clippy::unwrap_used)]
             #[inline(never)]
             fn update(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) -> bool {
-                if !(#no_fresh_uprooted) {
-                    self.cp_touch();
-                }
                 #update_impl
             }
             #[allow(unused_variables, clippy::unwrap_used)]
             #[inline(never)]
             fn update_finalize(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) {
-                if self.dirty || !insertions.is_empty() || !(#no_fresh_uprooted) {
-                    self.cp_touch();
-                }
                 #agg_src_reset
                 #update_finalize_impl
                 #agg_src_mark

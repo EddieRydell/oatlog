@@ -50,12 +50,20 @@ pub(crate) fn codegen_unary_rel_update(
                             let k = uf.#k_uf.find(x0);
                             if let Some(slot) = self.present.get_mut(k.0 as usize) {
                                 if slot.0 != 0 {
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_vec.record(k.0, *slot);
+                                    }
                                     *slot = TimeStamp(0);
                                     any_deleted = true;
                                 }
                             }
                         }
                         if any_deleted {
+                            if let Some(__frame) = self.cp_frames.last_mut() {
+                                if __frame.8.is_none() {
+                                    __frame.8 = Some(self.live_keys.clone());
+                                }
+                            }
                             self.live_keys.retain(|&k| self.present[k.0 as usize].0 != 0);
                             self.new.retain(|&(k,)| self.present[k.0 as usize].0 != 0);
                         }
@@ -70,11 +78,20 @@ pub(crate) fn codegen_unary_rel_update(
                 #guard
                 let mut any_uprooted = false;
                 if has_uproots {
+                    if let Some(__frame) = self.cp_frames.last_mut() {
+                        if __frame.8.is_none() {
+                            __frame.8 = Some(self.live_keys.clone());
+                        }
+                    }
                     self.live_keys.retain(|&x0| {
                         let mut x0_cur = x0;
                         if uf.#k_uf.is_root_mut(&mut x0_cur) {
                             true
                         } else {
+                            let __old_ts = self.present[x0.0 as usize];
+                            if !self.cp_frames.is_empty() {
+                                self.cp_undo_vec.record(x0.0, __old_ts);
+                            }
                             self.present[x0.0 as usize] = TimeStamp(0);
                             insertions.push((x0_cur,));
                             any_uprooted = true;
@@ -89,6 +106,9 @@ pub(crate) fn codegen_unary_rel_update(
                         self.present.resize(k_idx + 1, TimeStamp(0));
                     }
                     if self.present[k_idx].0 == 0 {
+                        if !self.cp_frames.is_empty() {
+                            self.cp_undo_vec.record(k.0, TimeStamp(0));
+                        }
                         self.present[k_idx] = latest_timestamp;
                         self.live_keys.push(k);
                         self.new.push((k,));
@@ -102,12 +122,15 @@ pub(crate) fn codegen_unary_rel_update(
                 }
                 #sort_new_impl
                 if any_uprooted || any_deleted {
+                    if !self.cp_frames.is_empty() {
+                        self.cp_all_rebuilt = true;
+                    }
                     self.all.clear();
                     for &x0 in &self.live_keys {
                         let ts = self.present[x0.0 as usize];
                         self.all.push((x0, ts,));
                     }
-                    self.all.sort_unstable_by_key(|&(_, ts,)| ts.0);
+                    runtime::sort_by_ts(&mut self.all);
                     self.last_modified = self.all.last().map_or(TimeStamp(0), |&(_, ts,)| ts);
                     #(self.#secondary_deferred_flags = usize::MAX;)*
                 } else {
@@ -125,14 +148,11 @@ pub(crate) fn codegen_unary_rel_update(
                     quote! {
                         #[allow(unused_variables)]
                         #[inline(never)]
-                        fn apply_deletes(
+                        pub(crate) fn apply_deletes(
                             &mut self,
                             deletes: &mut Vec<(#k_ty,)>,
                             uf: &mut Unification,
                         ) -> bool {
-                            if !deletes.is_empty() {
-                                self.cp_touch();
-                            }
                             let mut any = false;
                             for (x0,) in deletes.drain(..) {
                                 self.pending_deletes.push((uf.#k_uf.find(x0),));
@@ -148,6 +168,20 @@ pub(crate) fn codegen_unary_rel_update(
             let extras = quote! {
                 #[allow(dead_code)]
                 pub fn clear_rows(&mut self) {
+                    if !self.cp_frames.is_empty() {
+                        if let Some(__frame) = self.cp_frames.last_mut() {
+                            if __frame.8.is_none() {
+                                __frame.8 = Some(self.live_keys.clone());
+                            }
+                        }
+                        for &x0 in &self.live_keys {
+                            let ts = self.present[x0.0 as usize];
+                            if ts.0 != 0 {
+                                self.cp_undo_vec.record(x0.0, ts);
+                            }
+                        }
+                        self.cp_all_rebuilt = true;
+                    }
                     self.present.clear();
                     self.live_keys.clear();
                     self.new.clear();
@@ -158,10 +192,22 @@ pub(crate) fn codegen_unary_rel_update(
                 }
                 #[allow(dead_code)]
                 pub fn retain_rows(&mut self, mut keep: impl FnMut(<Self as Relation>::Row) -> bool) {
+                    let __cp_active = !self.cp_frames.is_empty();
+                    if __cp_active {
+                        if let Some(__frame) = self.cp_frames.last_mut() {
+                            if __frame.8.is_none() {
+                                __frame.8 = Some(self.live_keys.clone());
+                            }
+                        }
+                        self.cp_all_rebuilt = true;
+                    }
                     self.live_keys.retain(|&x0| {
                         if keep((x0,)) {
                             true
                         } else {
+                            if __cp_active {
+                                self.cp_undo_vec.record(x0.0, self.present[x0.0 as usize]);
+                            }
                             self.present[x0.0 as usize] = TimeStamp(0);
                             false
                         }
@@ -172,7 +218,7 @@ pub(crate) fn codegen_unary_rel_update(
                         let ts = self.present[x0.0 as usize];
                         self.all.push((x0, ts,));
                     }
-                    self.all.sort_unstable_by_key(|&(_, ts,)| ts.0);
+                    runtime::sort_by_ts(&mut self.all);
                     self.last_modified = self.all.last().map_or(TimeStamp(0), |&(_, ts,)| ts);
                     #(self.#secondary_deferred_flags = usize::MAX;)*
                 }
@@ -250,11 +296,15 @@ pub(crate) fn codegen_hashmap_rel_update(
                     #guard
                     let mut any_uprooted = false;
                     if has_uproots {
-                        self.primary_set.retain(|&(#(#columns,)*), _| {
+                        let __cp_active = !self.cp_frames.is_empty();
+                        self.primary_set.retain(|&(#(#columns,)*), &mut __old_ts| {
                             let canon = (#(#cols_find,)*);
                             if canon == (#(#columns,)*) {
                                 true
                             } else {
+                                if __cp_active {
+                                    self.cp_undo_map.record((#(#columns,)*), Some(__old_ts));
+                                }
                                 any_uprooted = true;
                                 insertions.push(canon);
                                 false
@@ -284,7 +334,10 @@ pub(crate) fn codegen_hashmap_rel_update(
                     if !self.pending_deletes.is_empty() {
                         for (#(#columns,)*) in self.pending_deletes.drain(..) {
                             let canon = (#(#cols_find,)*);
-                            if self.primary_set.remove(&canon).is_some() {
+                            if let Some(__old_ts) = self.primary_set.remove(&canon) {
+                                if !self.cp_frames.is_empty() {
+                                    self.cp_undo_map.record(canon, Some(__old_ts));
+                                }
                                 any_deleted = true;
                             }
                         }
@@ -303,6 +356,9 @@ pub(crate) fn codegen_hashmap_rel_update(
                 for (#(#columns,)*) in insertions.drain(..) {
                     let canon = (#(#cols_find,)*);
                     if let runtime::HashMapEntry::Vacant(entry) = self.primary_set.entry(canon) {
+                        if !self.cp_frames.is_empty() {
+                            self.cp_undo_map.record(canon, None);
+                        }
                         entry.insert(latest_timestamp);
                         self.new.push(canon);
                         let (#(#columns,)*) = canon;
@@ -316,11 +372,14 @@ pub(crate) fn codegen_hashmap_rel_update(
                 }
                 #sort_new_impl
                 if any_uprooted || any_deleted {
+                    if !self.cp_frames.is_empty() {
+                        self.cp_all_rebuilt = true;
+                    }
                     self.all.clear();
                     for (&(#(#columns,)*), &ts) in self.primary_set.iter() {
                         self.all.push((#(#columns,)* ts,));
                     }
-                    self.all.sort_unstable_by_key(|&(#(#columns,)* ts,)| ts.0);
+                    runtime::sort_by_ts(&mut self.all);
                     self.last_modified = self.all.last().map_or(TimeStamp(0), |&(#(#columns,)* ts,)| ts);
                     #(self.#secondary_deferred_flags = usize::MAX;)*
                 } else {
@@ -344,14 +403,11 @@ pub(crate) fn codegen_hashmap_rel_update(
                     quote! {
                         #[allow(unused_variables)]
                         #[inline(never)]
-                        fn apply_deletes(
+                        pub(crate) fn apply_deletes(
                             &mut self,
                             deletes: &mut Vec<(#(#col_ty,)*)>,
                             uf: &mut Unification,
                         ) -> bool {
-                            if !deletes.is_empty() {
-                                self.cp_touch();
-                            }
                             let mut any = false;
                             for (#(#columns,)*) in deletes.drain(..) {
                                 self.pending_deletes.push((#(#cols_find,)*));
@@ -368,6 +424,12 @@ pub(crate) fn codegen_hashmap_rel_update(
             let extras = quote! {
                 #[allow(dead_code)]
                 pub fn clear_rows(&mut self) {
+                    if !self.cp_frames.is_empty() {
+                        for (&row, &ts) in self.primary_set.iter() {
+                            self.cp_undo_map.record(row, Some(ts));
+                        }
+                        self.cp_all_rebuilt = true;
+                    }
                     self.primary_set.clear();
                     self.new.clear();
                     self.all.clear();
@@ -377,13 +439,26 @@ pub(crate) fn codegen_hashmap_rel_update(
                 }
                 #[allow(dead_code)]
                 pub fn retain_rows(&mut self, mut keep: impl FnMut(<Self as Relation>::Row) -> bool) {
-                    self.primary_set.retain(|&row, _| keep(row));
+                    let __cp_active = !self.cp_frames.is_empty();
+                    if __cp_active {
+                        self.cp_all_rebuilt = true;
+                    }
+                    self.primary_set.retain(|&row, &mut ts| {
+                        if keep(row) {
+                            true
+                        } else {
+                            if __cp_active {
+                                self.cp_undo_map.record(row, Some(ts));
+                            }
+                            false
+                        }
+                    });
                     self.new.clear();
                     self.all.clear();
                     for (&(#(#columns,)*), &ts) in self.primary_set.iter() {
                         self.all.push((#(#columns,)* ts,));
                     }
-                    self.all.sort_unstable_by_key(|&(#(#columns,)* ts,)| ts.0);
+                    runtime::sort_by_ts(&mut self.all);
                     self.last_modified = self.all.last().map_or(TimeStamp(0), |&(#(#columns,)* ts,)| ts);
                     #(self.#secondary_deferred_flags = usize::MAX;)*
                 }

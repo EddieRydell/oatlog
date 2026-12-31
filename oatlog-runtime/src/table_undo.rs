@@ -106,7 +106,8 @@ impl<V> VecUndoLog<V> {
     }
 
     /// Roll back all recorded overwrites after `undo_pos` and truncate `vec` to `saved_len`.
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub fn rollback_into(&mut self, vec: &mut Vec<V>, undo_pos: usize, saved_len: usize) {
         for (idx, old) in self.0.drain(undo_pos..).rev() {
             if (idx as usize) < saved_len {
@@ -164,7 +165,8 @@ impl<K, V> MapUndoLog<K, V> {
     }
 
     /// Roll back all map mutations recorded after `undo_pos`.
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub fn rollback_into(&mut self, map: &mut HashMap<K, V>, undo_pos: usize)
     where
         K: Eq + Hash,
@@ -180,6 +182,99 @@ impl<K, V> MapUndoLog<K, V> {
             }
         }
     }
+}
+
+/// Trait for timestamp-suffixed relation rows `(C0, C1, ..., TimeStamp,)` so sorting,
+/// rollback, and `new`-restoration monomorphize once per row tuple shape rather than
+/// once per call-site closure.
+pub trait TimestampedRow: Copy {
+    type Row: Copy;
+    fn timestamp(self) -> TimeStamp;
+    fn strip_timestamp(self) -> Self::Row;
+}
+
+impl TimestampedRow for (TimeStamp,) {
+    type Row = ();
+    #[inline(always)]
+    fn timestamp(self) -> TimeStamp {
+        self.0
+    }
+    #[inline(always)]
+    fn strip_timestamp(self) -> Self::Row {}
+}
+
+macro_rules! impl_timestamped_row {
+    ($($idx:tt : $T:ident),+ ; $ts_idx:tt) => {
+        impl<$($T: Copy),+> TimestampedRow for ($($T,)+ TimeStamp,) {
+            type Row = ($($T,)+);
+            #[inline(always)]
+            fn timestamp(self) -> TimeStamp {
+                self.$ts_idx
+            }
+            #[inline(always)]
+            fn strip_timestamp(self) -> Self::Row {
+                ($(self.$idx,)+)
+            }
+        }
+    };
+}
+
+impl_timestamped_row!(0: T0; 1);
+impl_timestamped_row!(0: T0, 1: T1; 2);
+impl_timestamped_row!(0: T0, 1: T1, 2: T2; 3);
+impl_timestamped_row!(0: T0, 1: T1, 2: T2, 3: T3; 4);
+impl_timestamped_row!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4; 5);
+impl_timestamped_row!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5; 6);
+impl_timestamped_row!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5, 6: T6; 7);
+impl_timestamped_row!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5, 6: T6, 7: T7; 8);
+impl_timestamped_row!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5, 6: T6, 7: T7, 8: T8; 9);
+impl_timestamped_row!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5, 6: T6, 7: T7, 8: T8, 9: T9; 10);
+impl_timestamped_row!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5, 6: T6, 7: T7, 8: T8, 9: T9, 10: T10; 11);
+impl_timestamped_row!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5, 6: T6, 7: T7, 8: T8, 9: T9, 10: T10, 11: T11; 12);
+impl_timestamped_row!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5, 6: T6, 7: T7, 8: T8, 9: T9, 10: T10, 11: T11, 12: T12; 13);
+impl_timestamped_row!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5, 6: T6, 7: T7, 8: T8, 9: T9, 10: T10, 11: T11, 12: T12, 13: T13; 14);
+impl_timestamped_row!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5, 6: T6, 7: T7, 8: T8, 9: T9, 10: T10, 11: T11, 12: T12, 13: T13, 14: T14; 15);
+impl_timestamped_row!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5, 6: T6, 7: T7, 8: T8, 9: T9, 10: T10, 11: T11, 12: T12, 13: T13, 14: T14, 15: T15; 16);
+
+/// Outlined timestamp sort shared across all relations with the same timestamped row type.
+#[inline(never)]
+pub fn sort_by_ts<T: TimestampedRow>(slice: &mut [T]) {
+    slice.sort_unstable_by_key(|&r| r.timestamp().0);
+}
+
+/// Outlined `rollback_all_log` specialization using [`TimestampedRow`] to avoid per-call-site
+/// closure monomorphization.
+#[cold]
+#[inline(never)]
+pub fn rollback_all_log_ts<T: TimestampedRow + PartialEq>(
+    all: &mut Vec<T>,
+    undo_all: &mut Vec<T>,
+    undo_all_pos: usize,
+    undo_replaced: Option<(&mut Vec<(T, T)>, usize)>,
+    cp_ts: TimeStamp,
+    saved_all_len: usize,
+) {
+    rollback_all_log(
+        all,
+        undo_all,
+        undo_all_pos,
+        undo_replaced,
+        cp_ts,
+        saved_all_len,
+        T::timestamp,
+    );
+}
+
+/// Outlined `restore_new_at_ts` specialization using [`TimestampedRow`].
+#[cold]
+#[inline(never)]
+pub fn restore_new_at_ts_row<T: TimestampedRow>(
+    all: &[T],
+    new: &mut Vec<T::Row>,
+    cp_ts: TimeStamp,
+    saved_last_mod: TimeStamp,
+) {
+    restore_new_at_ts(all, new, cp_ts, saved_last_mod, T::timestamp, T::strip_timestamp);
 }
 
 /// Roll back timestamp-sorted `all` log using recorded removals (`undo_all`) and optional
@@ -335,5 +430,128 @@ mod tests {
             all,
             vec![(1, TimeStamp(1)), (3, TimeStamp(2)), (2, TimeStamp(2))]
         );
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Clone, Debug)]
+        enum VecOp {
+            Write(usize, u32),
+            Push(u32),
+            Checkpoint,
+            Commit,
+            Rollback,
+        }
+
+        fn vec_op_strategy() -> impl Strategy<Value = VecOp> {
+            prop_oneof![
+                4 => (0usize..16, 0u32..1000).prop_map(|(i, v)| VecOp::Write(i, v)),
+                3 => (0u32..1000).prop_map(VecOp::Push),
+                2 => Just(VecOp::Checkpoint),
+                1 => Just(VecOp::Commit),
+                2 => Just(VecOp::Rollback),
+            ]
+        }
+
+        #[derive(Clone, Debug)]
+        enum MapOp {
+            Insert(u32, u32),
+            Remove(u32),
+            Checkpoint,
+            Commit,
+            Rollback,
+        }
+
+        fn map_op_strategy() -> impl Strategy<Value = MapOp> {
+            prop_oneof![
+                5 => (0u32..16, 0u32..1000).prop_map(|(k, v)| MapOp::Insert(k, v)),
+                3 => (0u32..16).prop_map(MapOp::Remove),
+                2 => Just(MapOp::Checkpoint),
+                1 => Just(MapOp::Commit),
+                2 => Just(MapOp::Rollback),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+            #[test]
+            fn proptest_vec_undo_log_nested_checkpoints(ops in prop::collection::vec(vec_op_strategy(), 1..50)) {
+                let mut vec: Vec<u32> = Vec::new();
+                let mut log = VecUndoLog::default();
+                let mut frames: Vec<(usize, usize, Vec<u32>)> = Vec::new();
+
+                for op in ops {
+                    match op {
+                        VecOp::Write(idx, val) => {
+                            if !vec.is_empty() {
+                                let i = idx % vec.len();
+                                if !frames.is_empty() {
+                                    log.record(i as u32, vec[i]);
+                                }
+                                vec[i] = val;
+                            }
+                        }
+                        VecOp::Push(val) => {
+                            vec.push(val);
+                        }
+                        VecOp::Checkpoint => {
+                            frames.push((log.len(), vec.len(), vec.clone()));
+                        }
+                        VecOp::Commit => {
+                            frames.pop();
+                            if frames.is_empty() {
+                                log.clear();
+                            }
+                        }
+                        VecOp::Rollback => {
+                            if let Some((undo_pos, saved_len, expected)) = frames.pop() {
+                                log.rollback_into(&mut vec, undo_pos, saved_len);
+                                prop_assert_eq!(&vec, &expected);
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn proptest_map_undo_log_nested_checkpoints(ops in prop::collection::vec(map_op_strategy(), 1..50)) {
+                let mut map: HashMap<u32, u32> = HashMap::default();
+                let mut log = MapUndoLog::default();
+                let mut frames: Vec<(usize, HashMap<u32, u32>)> = Vec::new();
+
+                for op in ops {
+                    match op {
+                        MapOp::Insert(k, v) => {
+                            let old = map.insert(k, v);
+                            if !frames.is_empty() {
+                                log.record(k, old);
+                            }
+                        }
+                        MapOp::Remove(k) => {
+                            if let Some(old) = map.remove(&k) && !frames.is_empty() {
+                                log.record(k, Some(old));
+                            }
+                        }
+                        MapOp::Checkpoint => {
+                            frames.push((log.len(), map.clone()));
+                        }
+                        MapOp::Commit => {
+                            frames.pop();
+                            if frames.is_empty() {
+                                log.clear();
+                            }
+                        }
+                        MapOp::Rollback => {
+                            if let Some((undo_pos, expected)) = frames.pop() {
+                                log.rollback_into(&mut map, undo_pos);
+                                prop_assert_eq!(&map, &expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

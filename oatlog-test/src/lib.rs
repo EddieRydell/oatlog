@@ -2858,5 +2858,286 @@ mod test {
                 assert_eq!(t.find(fast), expected);
             }
         }
+
+        mod phase15_cgu_sharding_and_context {
+            use oatlog::runtime::EclassProvider;
+
+            #[derive(Default)]
+            pub struct ShardCtx {
+                pub hooks_called: usize,
+            }
+
+            oatlog::compile_egraph_strict!(
+                (
+                    (no-budget)
+                    (extern-context "ShardCtx")
+                    (datatype Expr
+                        (Num i64)
+                        (Op0 Expr) (Op1 Expr) (Op2 Expr) (Op3 Expr)
+                        (Op4 Expr) (Op5 Expr) (Op6 Expr) (Op7 Expr)
+                        (Op8 Expr) (Op9 Expr) (Op10 Expr) (Op11 Expr)
+                        (Op12 Expr) (Op13 Expr) (Op14 Expr) (Op15 Expr)
+                        (Op16 Expr) (Op17 Expr)
+                    )
+                    (relation Tag (Expr i64))
+                    (ruleset extra)
+                )
+                {
+                    #[prim_func(name = "c-merge")]
+                    fn c_merge(a: i64, b: i64) -> i64 { a.min(b) }
+                    #[prim_func(name = "c-num")]
+                    fn c_num(n: i64) -> i64 { n }
+                    #[prim_func(name = "c-op")]
+                    fn c_op(v: i64) -> i64 { v.saturating_add(1) }
+                    #[prim_func(name = "c-simp")]
+                    fn c_simp(ctx: &mut ShardCtx, _v: i64) -> Option<i64> {
+                        ctx.hooks_called += 1;
+                        None
+                    }
+                }
+                (
+                    (analysis depth (Expr) i64
+                        :merge (c-merge old new)
+                        :on-insert ((Num c-num) (Op0 c-op)))
+                    (confluent Expr
+                        :analysis depth
+                        :on-insert ((Op0 c-simp -> Num)))
+                    // 18 independent rule branches -> triggers CGU sharding (NUM_CGU_SHARDS = 16).
+                    (rule ((= e (Op0 x))) ((Tag e 0)))
+                    (rule ((= e (Op1 x))) ((Tag e 1)))
+                    (rule ((= e (Op2 x))) ((Tag e 2)))
+                    (rule ((= e (Op3 x))) ((Tag e 3)))
+                    (rule ((= e (Op4 x))) ((Tag e 4)))
+                    (rule ((= e (Op5 x))) ((Tag e 5)))
+                    (rule ((= e (Op6 x))) ((Tag e 6)))
+                    (rule ((= e (Op7 x))) ((Tag e 7)))
+                    (rule ((= e (Op8 x))) ((Tag e 8)))
+                    (rule ((= e (Op9 x))) ((Tag e 9)))
+                    (rule ((= e (Op10 x))) ((Tag e 10)))
+                    (rule ((= e (Op11 x))) ((Tag e 11)))
+                    (rule ((= e (Op12 x))) ((Tag e 12)))
+                    (rule ((= e (Op13 x))) ((Tag e 13)))
+                    (rule ((= e (Op14 x))) ((Tag e 14)))
+                    (rule ((= e (Op15 x))) ((Tag e 15)))
+                    (rule ((= e (Op16 x))) ((Tag e 16)) :ruleset extra)
+                    (rule ((= e (Op17 x))) ((Tag e 17)) :ruleset extra)
+                )
+            );
+
+            #[test]
+            fn test_cgu_sharding_with_context_analysis_and_confluent() {
+                let mut ctx = ShardCtx::default();
+                let mut t = Theory::new(&mut ctx);
+                let n = t.make_num(5);
+                let o0 = t.make_op0(n);
+                let o16 = t.make_op16(n);
+                t.canonicalize(&mut ctx);
+                assert!(ctx.hooks_called >= 1);
+                assert_eq!(t.get_depth(o0), Some(6));
+                assert!(t.step(&mut ctx));
+                assert!(t.step_extra(&mut ctx));
+                let tags: Vec<_> = t.iter_tag().collect();
+                assert!(tags.contains(&(t.find(o0), 0)));
+                assert!(tags.contains(&(t.find(o16), 16)));
+            }
+        }
+
+        mod phase16_standard_rollback_all_layouts {
+            use oatlog::runtime::{EclassProvider, Relation};
+
+            oatlog::compile_egraph_strict!((
+                (no-budget)
+                (datatype Expr
+                    (Num i64)
+                    (Add Expr Expr)
+                    (Mul Expr Expr)
+                )
+                (function weight (Expr) i64 :merge (min old new))
+                (relation Tagged (Expr))
+                (relation Edge (Expr Expr))
+                (relation Reach (Expr Expr))
+                (ruleset rewrite_pass)
+                (ruleset edge_pass)
+                (ruleset del_pass)
+                (rewrite (Add a b) (Add b a) :ruleset rewrite_pass :subsume)
+                (rule ((Edge a b) (Edge b c)) ((Reach a c)) :ruleset edge_pass)
+                (rule ((Tagged x)) ((delete (Tagged x))) :ruleset del_pass)
+                (rule ((Edge a b) (Tagged a)) ((delete (Edge a b))) :ruleset del_pass)
+            ));
+
+            #[test]
+            fn test_standard_table_rollback_all_layouts_and_secondary_indexes() {
+                let mut t = Theory::new();
+                let n1 = t.make_num(1);
+                let n2 = t.make_num(2);
+                let n3 = t.make_num(3);
+                let _a12 = t.make_add(n1, n2);
+                t.insert_weight((n1, 10));
+                t.insert_weight((n2, 20));
+                t.insert_tagged((n1,));
+                t.insert_edge((n1, n2));
+                t.insert_edge((n2, n3));
+                t.canonicalize();
+
+                // Snapshot pre-checkpoint state across all 4 layouts
+                let snap_adds: Vec<_> = t.add_.iter_all().collect();
+                let snap_weights: Vec<_> = t.weight_.iter_all().collect();
+                let snap_tagged: Vec<_> = t.tagged_.iter_all().collect();
+                let snap_edges: Vec<_> = t.edge_.iter_all().collect();
+                let snap_uf = t.get_total_uf_count();
+
+                t.checkpoint();
+                // Mutate all 4 layouts: subsume rewrite, weight tighten, delete Tagged & Edge, secondary-index join
+                t.step_rewrite_pass();
+                t.insert_weight((n1, 3));
+                t.canonicalize();
+                t.step_del_pass();
+                t.step_edge_pass();
+                assert!(t.tagged_.iter_all().next().is_none());
+                assert_eq!(t.get_weight(n1), Some(3));
+
+                // Rollback must restore all 4 layouts cleanly
+                fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {
+                    v.sort();
+                    v
+                }
+                assert!(t.rollback());
+                assert_eq!(t.get_total_uf_count(), snap_uf);
+                assert_eq!(sorted(t.add_.iter_all().collect()), sorted(snap_adds));
+                assert_eq!(sorted(t.weight_.iter_all().collect()), sorted(snap_weights));
+                assert_eq!(sorted(t.tagged_.iter_all().collect()), sorted(snap_tagged));
+                assert_eq!(sorted(t.edge_.iter_all().collect()), sorted(snap_edges));
+                assert!(t.reach_.iter_all().next().is_none());
+
+                // Secondary-index join (Edge(a,b) x Edge(b,c) -> Reach(a,c)) must work after rollback!
+                assert!(t.step_edge_pass());
+                let reaches: Vec<_> = t.reach_.iter_all().collect();
+                assert_eq!(reaches, vec![(t.find(n1), t.find(n3))]);
+            }
+        }
+
+        mod phase17_slotted_subsume_delete_commutative_rollback {
+            use oatlog::runtime::{EclassProvider, Relation};
+
+            oatlog::compile_egraph_strict!((
+                (no-budget)
+                (datatype Term :slotted
+                    (Var Slot)
+                    (Num i64)
+                    (Add Term Term :commutative)
+                    (Lam (bind Slot) Term)
+                )
+                (relation Live (Term))
+                (relation Pair (Term Term))
+                (ruleset simp)
+                (ruleset cleanup)
+                (rewrite (Add a (Num 0)) a :ruleset simp :subsume)
+                (rule ((Live x)) ((delete (Live x))) :ruleset cleanup)
+                (rule ((Pair a b) (Live a)) ((delete (Pair a b))) :ruleset cleanup)
+            ));
+
+            #[test]
+            fn test_slotted_subsume_delete_commutative_and_symmetry_rollback() {
+                let mut t = Theory::new();
+                let s0 = t.fresh_slot();
+                let s1 = t.fresh_slot();
+                let v0 = t.make_var(s0);
+                let v1 = t.make_var(s1);
+                let z = t.make_num(0);
+                let add_v0_v1 = t.make_add(v0, v1);
+                let add_v1_v0 = t.make_add(v1, v0);
+                let add_z = t.make_add(v0, z);
+                t.insert_live((v0,));
+                t.insert_pair((v0, v1));
+                t.canonicalize();
+
+                // Commutative slotted constructor canonicalizes operand order immediately
+                assert_eq!(t.find(add_v0_v1), t.find(add_v1_v0));
+
+                let snap_adds: Vec<_> = t.add_.iter_all().collect();
+                let snap_live: Vec<_> = t.live_.iter_all().collect();
+                let snap_pair: Vec<_> = t.pair_.iter_all().collect();
+
+                t.checkpoint();
+                // Trigger :subsume, deletes on UnarySlottedRel & HashMapRel, and redundancy drop
+                t.step_simp();
+                assert_eq!(t.find(add_z), t.find(v0));
+                t.step_cleanup();
+                assert!(t.live_.iter_all().next().is_none());
+                assert!(t.pair_.iter_all().next().is_none());
+                t.union(add_v0_v1, z); // drops both slots via redundancy
+                t.canonicalize();
+                assert_eq!(t.find(add_v0_v1), t.find(z));
+
+                // Rollback restores exact pre-checkpoint slotted state
+                assert!(t.rollback());
+                assert_ne!(t.find(add_v0_v1), t.find(z));
+                assert_ne!(t.find(add_z), t.find(v0));
+                assert_eq!(t.add_.iter_all().collect::<Vec<_>>(), snap_adds);
+                assert_eq!(t.live_.iter_all().collect::<Vec<_>>(), snap_live);
+                assert_eq!(t.pair_.iter_all().collect::<Vec<_>>(), snap_pair);
+            }
+        }
+
+        mod phase18_cyclic_best_enode_and_pause_resume {
+            use oatlog::runtime::EclassProvider;
+
+            oatlog::compile_egraph_strict!((
+                (no-budget)
+                (datatype Term
+                    (Num i64 :cost 1)
+                    (Add Term Term :cost 3)
+                    (Mul Term Term :cost 10)
+                )
+                (best-enode Term)
+                (relation SeenBest (Term))
+                (ruleset watch)
+                (rule ((= e (Num :best _n))) ((SeenBest e)) :ruleset watch)
+            ));
+
+            #[test]
+            fn test_cyclic_best_enode_pause_resume_and_toggle() {
+                let mut t = Theory::new();
+                let z = t.make_num(0);
+                let five = t.make_num(5);
+                let cyc = t.make_add(five, z);
+                // Create cycle: five == Add(five, 0)
+                t.union(five, cyc);
+                t.canonicalize();
+
+                // Best enode must pick finite Num(5) (cost 1), not infinite cycle Add(five, 0)
+                let (cost, _, enode) = t.best_term(five).expect("best enode for cyclic class");
+                assert_eq!(cost, 1);
+                assert_eq!(enode, TermEnode::Num(5));
+
+                // Pause best tracking, insert cheaper equivalent, verify stale until resume
+                let big = t.make_mul(five, five);
+                t.canonicalize();
+                let (c_before, _, _) = t.best_term(big).unwrap();
+                assert_eq!(c_before, 12); // 10 + 1 + 1
+
+                t.pause_best_term();
+                let n25 = t.make_num(25);
+                t.union(big, n25);
+                t.canonicalize();
+                // Resume triggers resync -> best cost drops to 1
+                t.resume_best_term();
+                t.canonicalize();
+                let (c_after, _, e_after) = t.best_term(big).unwrap();
+                assert_eq!(c_after, 1);
+                assert_eq!(e_after, TermEnode::Num(25));
+
+                // Toggle set_track_best off -> on and verify :best premise still fires
+                t.set_track_best_term(false);
+                let n99 = t.make_num(99);
+                t.canonicalize();
+                t.set_track_best_term(true);
+                t.canonicalize();
+                assert_eq!(t.best_term(n99).map(|(c, _, _)| c), Some(1));
+                assert!(t.step_watch());
+                let seen: Vec<_> = t.iter_seen_best().collect();
+                assert!(seen.contains(&(t.find(n99),)));
+            }
+        }
     }
 }

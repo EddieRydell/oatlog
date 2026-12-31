@@ -622,6 +622,9 @@ impl Theory {
                     types,
                     containers: _,
                     analyses: _,
+                    confluents: _,
+                    aggregates: _,
+                    best_enodes: _,
                     relations,
                     rule_variables,
                     global_variable_types,
@@ -707,6 +710,11 @@ impl Theory {
                         extract_cost: _,
                         is_analysis_target: _,
                         is_analysis_source: _,
+                        is_aggregate_target: _,
+                        is_aggregate_source: _,
+                        is_best_source: _,
+                        commutative: _,
+                        bound_slots: _,
                     } => f
                         .debug_struct("Table")
                         .field(

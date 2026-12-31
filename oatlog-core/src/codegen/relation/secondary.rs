@@ -11,6 +11,7 @@ use quote::{format_ident, quote};
 use std::collections::BTreeSet;
 pub(crate) fn codegen_secondary_deferred_method(
     rel: &RelationData,
+    theory: &Theory,
     key_columns: &BTreeSet<ColumnId>,
     value_columns: &BTreeSet<ColumnId>,
     info: &IndexInfo,
@@ -23,45 +24,89 @@ pub(crate) fn codegen_secondary_deferred_method(
         .map(ident::column)
         .collect_vec();
     let columns = rel.columns.enumerate().map(ident::column).collect_vec();
+    let col_tys_all: Vec<TokenStream> = rel
+        .columns
+        .iter()
+        .map(|ty| ident::type_ty(&theory.types[ty]))
+        .collect();
 
     let field = ident::index_field(info);
     let flag = ident::deferred_flag_index(info);
     let fn_ident = ident::deferred_update_index(info);
     let slow_fn_ident = format_ident!("{fn_ident}_rebuild");
+    let catchup_fn = format_ident!("catchup_{fn_ident}");
+    let apply_diff_fn = format_ident!("apply_diff_{fn_ident}");
 
     let sym_single_col = commutative
         && rel.columns.len() == 3
         && key_columns.len() == 1
         && (key_columns.contains(&ColumnId(0)) || key_columns.contains(&ColumnId(1)));
-    if sym_single_col {
-        return quote! {
-            #[allow(dead_code)]
-            #[inline]
-            pub(crate) fn #fn_ident(&mut self) {
-                if self.#flag != self.all.len() {
-                    self.#slow_fn_ident();
-                }
-            }
-            #[allow(dead_code)]
-            #[inline(never)]
-            fn #slow_fn_ident(&mut self) {
-                let start = if self.#flag == usize::MAX {
-                    self.#field.clear();
-                    0
-                } else {
-                    self.#flag
-                };
-                self.#flag = self.all.len();
-                for &(x0, x1, x2, timestamp,) in &self.all[start..] {
-                    self.#field.push((#(#key_ident,)*), (#(#value_ident,)* timestamp,));
+
+    let kv_push = quote! {
+        self.#field.push((#(#key_ident,)*), (#(#value_ident,)* timestamp,));
+    };
+    let kv_remove = quote! {
+        self.#field.remove((#(#key_ident,)*), (#(#value_ident,)* timestamp,));
+    };
+    let push_ts_slice = |slice: TokenStream| {
+        if sym_single_col {
+            quote! {
+                for &(x0, x1, x2, timestamp,) in #slice {
+                    #kv_push
                     if x0 != x1 {
                         let (x0, x1) = (x1, x0);
-                        self.#field.push((#(#key_ident,)*), (#(#value_ident,)* timestamp,));
+                        #kv_push
                     }
                 }
             }
-        };
-    }
+        } else {
+            quote! {
+                self.#field.extend_rows(
+                    #slice,
+                    |(#(#columns,)* _timestamp,)| (#(#key_ident,)*),
+                    |(#(#columns,)* timestamp,)| (#(#value_ident,)* timestamp,),
+                );
+            }
+        }
+    };
+    let remove_ts_slice = if sym_single_col {
+        quote! {
+            for &(x0, x1, x2, timestamp,) in removed {
+                #kv_remove
+                if x0 != x1 {
+                    let (x0, x1) = (x1, x0);
+                    #kv_remove
+                }
+            }
+        }
+    } else {
+        quote! {
+            for &(#(#columns,)* timestamp,) in removed {
+                #kv_remove
+            }
+        }
+    };
+    let push_new_rows = if sym_single_col {
+        quote! {
+            for &(x0, x1, x2,) in &self.new {
+                #kv_push
+                if x0 != x1 {
+                    let (x0, x1) = (x1, x0);
+                    #kv_push
+                }
+            }
+        }
+    } else {
+        quote! {
+            for &(#(#columns,)*) in &self.new {
+                #kv_push
+            }
+        }
+    };
+
+    let push_all_tail = push_ts_slice(quote! { &self.all[start..] });
+    let push_all_catchup = push_ts_slice(quote! { &self.all[start..old_all_len] });
+    let push_readded = push_ts_slice(quote! { readded });
 
     quote! {
         #[allow(dead_code)]
@@ -72,6 +117,7 @@ pub(crate) fn codegen_secondary_deferred_method(
             }
         }
         #[allow(dead_code)]
+        #[cold]
         #[inline(never)]
         fn #slow_fn_ident(&mut self) {
             let start = if self.#flag == usize::MAX {
@@ -81,11 +127,50 @@ pub(crate) fn codegen_secondary_deferred_method(
                 self.#flag
             };
             self.#flag = self.all.len();
-            self.#field.extend_rows(
-                &self.all[start..],
-                |(#(#columns,)* _timestamp,)| (#(#key_ident,)*),
-                |(#(#columns,)* timestamp,)| (#(#value_ident,)* timestamp,),
-            );
+            #push_all_tail
+        }
+        #[allow(dead_code)]
+        #[inline(never)]
+        fn #catchup_fn(&mut self, old_all_len: usize) -> bool {
+            if self.#flag == old_all_len {
+                return true;
+            }
+            if self.#flag != 0
+                && self.#flag < old_all_len
+                && (old_all_len - self.#flag).saturating_mul(16) < old_all_len
+            {
+                let start = self.#flag;
+                self.#flag = old_all_len;
+                #push_all_catchup
+                return true;
+            }
+            false
+        }
+        #[allow(dead_code)]
+        #[inline(never)]
+        fn #apply_diff_fn(
+            &mut self,
+            removed: &[(#(#col_tys_all,)* TimeStamp,)],
+            readded: &[(#(#col_tys_all,)* TimeStamp,)],
+            latest_timestamp: TimeStamp,
+            old_all_len: usize,
+            new_all_len: usize,
+        ) {
+            if self.#flag == old_all_len
+                && (removed.len() + readded.len()).saturating_mul(16) < old_all_len
+            {
+                #remove_ts_slice
+                #push_readded
+                let timestamp = latest_timestamp;
+                #push_new_rows
+                self.#flag = if self.#field.needs_compact() {
+                    usize::MAX
+                } else {
+                    new_all_len
+                };
+            } else {
+                self.#flag = usize::MAX;
+            }
         }
     }
 }
@@ -172,13 +257,13 @@ pub(crate) fn per_index(
                 let check_extra_old_ident = ident::index_check_old(&full_cols);
                 quote! {
                     #[allow(dead_code)]
-                    fn #check_extra_ident(&self, (#(#arg,)*): (#(#arg_types,)*)) -> bool {
+                    pub(crate) fn #check_extra_ident(&self, (#(#arg,)*): (#(#arg_types,)*)) -> bool {
                         self.#iter_all_ident((#(#key,)*))
                             .next()
                             .is_some_and(|(#(#val_alt,)*)| true #(&& #value_subset == #value_subset_alt)*)
                     }
                     #[allow(dead_code)]
-                    fn #check_extra_old_ident(&self, (#(#arg,)*): (#(#arg_types,)*), since: TimeStamp) -> bool {
+                    pub(crate) fn #check_extra_old_ident(&self, (#(#arg,)*): (#(#arg_types,)*), since: TimeStamp) -> bool {
                         self.#iter_old_ident((#(#key,)*), since)
                             .next()
                             .is_some_and(|(#(#val_alt,)*)| true #(&& #value_subset == #value_subset_alt)*)
@@ -228,7 +313,7 @@ pub(crate) fn per_index(
             let entry_impl = if has_panic_merge {
                 quote! {
                     #[allow(dead_code, clippy::panic)]
-                    fn #entry_ident(&self, (#(#key,)*): (#(#key_ty,)*), _delta: &mut Delta, _uf: &mut Unification) -> (#(#val_ty,)*) {
+                    pub(crate) fn #entry_ident(&self, (#(#key,)*): (#(#key_ty,)*), _delta: &mut Delta, _uf: &mut Unification) -> (#(#val_ty,)*) {
                         #entry_lookup
                         panic!("entry on value not present in database for a panic-merge implicit rule")
                     }
@@ -238,7 +323,7 @@ pub(crate) fn per_index(
             {
                 quote! {
                     #[allow(dead_code)]
-                    fn #entry_ident(&self, (#(#key,)*): (#(#key_ty,)*), delta: &mut Delta, uf: &mut Unification) -> (#(#val_ty,)*) {
+                    pub(crate) fn #entry_ident(&self, (#(#key,)*): (#(#key_ty,)*), delta: &mut Delta, uf: &mut Unification) -> (#(#val_ty,)*) {
                         #entry_canon_comm
                         #entry_lookup
                         #(let #val = #entry_make_value;)*
@@ -303,23 +388,23 @@ pub(crate) fn per_index(
                 }
                 #[allow(dead_code)]
                 #[inline]
-                fn #iter_all_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
+                pub(crate) fn #iter_all_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
                     #iter_all_body
                 }
                 #[allow(dead_code)]
                 #[inline]
-                fn #iter_old_ident(&self, (#(#key,)*): (#(#key_ty,)*), since: TimeStamp) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
+                pub(crate) fn #iter_old_ident(&self, (#(#key,)*): (#(#key_ty,)*), since: TimeStamp) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
                     #iter_old_body
                 }
                 #entry_impl
                 #[allow(dead_code)]
                 #[inline]
-                fn #check_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> bool {
+                pub(crate) fn #check_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> bool {
                     self.#iter_all_ident((#(#key,)*)).next().is_some()
                 }
                 #[allow(dead_code)]
                 #[inline]
-                fn #check_old_ident(&self, (#(#key,)*): (#(#key_ty,)*), since: TimeStamp) -> bool {
+                pub(crate) fn #check_old_ident(&self, (#(#key,)*): (#(#key_ty,)*), since: TimeStamp) -> bool {
                     self.#iter_old_ident((#(#key,)*), since).next().is_some()
                 }
                 #(#check_fns)*
@@ -367,22 +452,22 @@ pub(crate) fn per_index(
                             }
                             #[allow(dead_code)]
                             #[inline]
-                            fn #check_ident(&self, (#k0,): (#(#key_ty,)*)) -> bool {
+                            pub(crate) fn #check_ident(&self, (#k0,): (#(#key_ty,)*)) -> bool {
                                 self.present.get(#k0.0 as usize).is_some_and(|ts| ts.0 != 0)
                             }
                             #[allow(dead_code)]
                             #[inline]
-                            fn #check_old_ident(&self, (#k0,): (#(#key_ty,)*), since: TimeStamp) -> bool {
+                            pub(crate) fn #check_old_ident(&self, (#k0,): (#(#key_ty,)*), since: TimeStamp) -> bool {
                                 self.present.get(#k0.0 as usize).is_some_and(|&ts| ts.0 != 0 && ts <= since)
                             }
                             #[allow(dead_code)]
                             #[inline]
-                            fn #iter_all_ident(&self, (#k0,): (#(#key_ty,)*)) -> impl Iterator<Item = ()> + use<'_> {
+                            pub(crate) fn #iter_all_ident(&self, (#k0,): (#(#key_ty,)*)) -> impl Iterator<Item = ()> + use<'_> {
                                 self.#check_ident((#k0,)).then_some(()).into_iter()
                             }
                             #[allow(dead_code)]
                             #[inline]
-                            fn #iter_old_ident(&self, (#k0,): (#(#key_ty,)*), since: TimeStamp) -> impl Iterator<Item = ()> + use<'_> {
+                            pub(crate) fn #iter_old_ident(&self, (#k0,): (#(#key_ty,)*), since: TimeStamp) -> impl Iterator<Item = ()> + use<'_> {
                                 self.#check_old_ident((#k0,), since).then_some(()).into_iter()
                             }
                         };
@@ -396,22 +481,22 @@ pub(crate) fn per_index(
                             }
                             #[allow(dead_code)]
                             #[inline]
-                            fn #check_ident(&self, key: (#(#key_ty,)*)) -> bool {
+                            pub(crate) fn #check_ident(&self, key: (#(#key_ty,)*)) -> bool {
                                 self.primary_set.contains_key(&key)
                             }
                             #[allow(dead_code)]
                             #[inline]
-                            fn #check_old_ident(&self, key: (#(#key_ty,)*), since: TimeStamp) -> bool {
+                            pub(crate) fn #check_old_ident(&self, key: (#(#key_ty,)*), since: TimeStamp) -> bool {
                                 self.primary_set.get(&key).is_some_and(|&ts| ts <= since)
                             }
                             #[allow(dead_code)]
                             #[inline]
-                            fn #iter_all_ident(&self, key: (#(#key_ty,)*)) -> impl Iterator<Item = ()> + use<'_> {
+                            pub(crate) fn #iter_all_ident(&self, key: (#(#key_ty,)*)) -> impl Iterator<Item = ()> + use<'_> {
                                 self.#check_ident(key).then_some(()).into_iter()
                             }
                             #[allow(dead_code)]
                             #[inline]
-                            fn #iter_old_ident(&self, key: (#(#key_ty,)*), since: TimeStamp) -> impl Iterator<Item = ()> + use<'_> {
+                            pub(crate) fn #iter_old_ident(&self, key: (#(#key_ty,)*), since: TimeStamp) -> impl Iterator<Item = ()> + use<'_> {
                                 self.#check_old_ident(key, since).then_some(()).into_iter()
                             }
                         };
@@ -424,24 +509,24 @@ pub(crate) fn per_index(
             quote! {
                 #[allow(dead_code)]
                 #[inline]
-                fn #iter_all_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
+                pub(crate) fn #iter_all_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
                     self.#index_field.iter((#(#key,)*))
                         .map(|(#(#val,)* _timestamp,)| (#(#val,)*))
                 }
                 #[allow(dead_code)]
                 #[inline]
-                fn #iter_old_ident(&self, (#(#key,)*): (#(#key_ty,)*), since: TimeStamp) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
+                pub(crate) fn #iter_old_ident(&self, (#(#key,)*): (#(#key_ty,)*), since: TimeStamp) -> impl Iterator<Item = (#(#val_ty,)*)> + use<'_> {
                     self.#index_field.iter((#(#key,)*))
                         .filter_map(move |(#(#val,)* timestamp,)| (timestamp <= since).then_some((#(#val,)*)))
                 }
                 #[allow(dead_code)]
                 #[inline]
-                fn #check_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> bool {
+                pub(crate) fn #check_ident(&self, (#(#key,)*): (#(#key_ty,)*)) -> bool {
                     self.#index_field.contains_key(&(#(#key,)*))
                 }
                 #[allow(dead_code)]
                 #[inline]
-                fn #check_old_ident(&self, (#(#key,)*): (#(#key_ty,)*), since: TimeStamp) -> bool {
+                pub(crate) fn #check_old_ident(&self, (#(#key,)*): (#(#key_ty,)*), since: TimeStamp) -> bool {
                     self.#iter_old_ident((#(#key,)*), since).next().is_some()
                 }
             }
@@ -800,6 +885,7 @@ pub(crate) fn codegen_slotted_secondary_index(
             }
         }
         #[allow(dead_code)]
+        #[cold]
         #[inline(never)]
         fn #slow_fn_ident(&mut self) {
             let start = if self.#flag == usize::MAX {
@@ -812,7 +898,7 @@ pub(crate) fn codegen_slotted_secondary_index(
             #push_all_tail
         }
         #[allow(dead_code)]
-        #[inline]
+        #[inline(never)]
         fn #catchup_fn(&mut self, old_all_len: usize) -> bool {
             if self.#flag == old_all_len {
                 return true;
@@ -829,7 +915,7 @@ pub(crate) fn codegen_slotted_secondary_index(
             false
         }
         #[allow(dead_code)]
-        #[inline]
+        #[inline(never)]
         fn #apply_diff_fn(
             &mut self,
             removed: &[(#(#col_tys_all,)* TimeStamp,)],
@@ -865,24 +951,24 @@ pub(crate) fn codegen_slotted_secondary_index(
     let query_methods = quote! {
         #[allow(dead_code)]
         #[inline]
-        fn #iter_all_ident(&self, (#(#arg_idents,)*): (#(#idx_key_tys,)*)) -> impl Iterator<Item = (#(#val_tys,)* #(#key_map_tys,)* #(#key_slot_tys,)*)> + use<'_> {
+        pub(crate) fn #iter_all_ident(&self, (#(#arg_idents,)*): (#(#idx_key_tys,)*)) -> impl Iterator<Item = (#(#val_tys,)* #(#key_map_tys,)* #(#key_slot_tys,)*)> + use<'_> {
             self.#field.iter((#(#arg_idents,)*))
                 .map(|(#(#val_idents,)* #(#key_map_idents,)* #(#key_slot_idents,)* _timestamp,)| (#(#val_idents,)* #(#key_map_idents,)* #(#key_slot_idents,)*))
         }
         #[allow(dead_code)]
         #[inline]
-        fn #iter_old_ident(&self, (#(#arg_idents,)*): (#(#idx_key_tys,)*), since: TimeStamp) -> impl Iterator<Item = (#(#val_tys,)* #(#key_map_tys,)* #(#key_slot_tys,)*)> + use<'_> {
+        pub(crate) fn #iter_old_ident(&self, (#(#arg_idents,)*): (#(#idx_key_tys,)*), since: TimeStamp) -> impl Iterator<Item = (#(#val_tys,)* #(#key_map_tys,)* #(#key_slot_tys,)*)> + use<'_> {
             self.#field.iter((#(#arg_idents,)*))
                 .filter_map(move |(#(#val_idents,)* #(#key_map_idents,)* #(#key_slot_idents,)* timestamp,)| (timestamp <= since).then_some((#(#val_idents,)* #(#key_map_idents,)* #(#key_slot_idents,)*)))
         }
         #[allow(dead_code)]
         #[inline]
-        fn #check_ident(&self, key: (#(#idx_key_tys,)*)) -> bool {
+        pub(crate) fn #check_ident(&self, key: (#(#idx_key_tys,)*)) -> bool {
             self.#field.contains_key(&key)
         }
         #[allow(dead_code)]
         #[inline]
-        fn #check_old_ident(&self, key: (#(#idx_key_tys,)*), since: TimeStamp) -> bool {
+        pub(crate) fn #check_old_ident(&self, key: (#(#idx_key_tys,)*), since: TimeStamp) -> bool {
             self.#iter_old_ident(key, since).next().is_some()
         }
     };
