@@ -1,0 +1,1336 @@
+//! Standard (non-slotted) table relation codegen.
+
+use crate::{
+    codegen::{
+        ident,
+        relation::{
+            PrimaryKind, TableConfig, codegen_common_aux_fields, codegen_relation_trait_impl,
+            find_col_expr,
+            secondary::{codegen_secondary_deferred_method, per_index},
+            std_hashmap_fd, std_rel, std_unary_fd,
+        },
+        serde_derive, serde_map_attr, serde_skip,
+    },
+    ids::{ColumnId, IndexId},
+    lir::{IndexInfo, RelationData, Theory, TypeKind},
+    typed_vec::TVec,
+};
+use itertools::Itertools as _;
+use proc_macro2::{Ident, TokenStream};
+use quote::{format_ident, quote};
+
+pub(crate) struct StdUpdateCtx<'a> {
+    pub(crate) columns: Vec<Ident>,
+    pub(crate) cols_find: Vec<TokenStream>,
+    pub(crate) reset_num_uprooted: TokenStream,
+    pub(crate) sort_new_impl: TokenStream,
+    pub(crate) debug_invariants: TokenStream,
+    pub(crate) no_fresh_uprooted: TokenStream,
+    pub(crate) update_num_uprooted: Vec<TokenStream>,
+    pub(crate) secondary_deferred_flags: &'a [Ident],
+}
+
+impl StdUpdateCtx<'_> {
+    pub(crate) fn bump_sym(
+        &self,
+        cfg: &TableConfig<'_>,
+        c: ColumnId,
+        expr: TokenStream,
+    ) -> TokenStream {
+        let type_ = &cfg.theory.types[cfg.rel.columns[c]];
+        if type_.kind == TypeKind::Symbolic {
+            let max_sym = format_ident!("max_sym_{}_plus1", ident::type_uf(type_));
+            quote! { self.#max_sym = self.#max_sym.max(#expr.0 + 1); }
+        } else {
+            quote! {}
+        }
+    }
+}
+
+pub(crate) struct StdUpdateOut {
+    pub(crate) update_begin: TokenStream,
+    pub(crate) update: TokenStream,
+    pub(crate) update_finalize: TokenStream,
+    pub(crate) subsume_field: TokenStream,
+    pub(crate) subsume_method: TokenStream,
+    pub(crate) delete_field: TokenStream,
+    pub(crate) delete_method: TokenStream,
+    pub(crate) relation_extras: TokenStream,
+}
+
+pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> TokenStream {
+    let rel = cfg.rel;
+    let theory = cfg.theory;
+    let index_to_info = cfg.index_to_info;
+    let can_subsume = cfg.can_subsume;
+    let can_delete = cfg.can_delete;
+    let extractable = cfg.extractable;
+    let is_analysis_target = cfg.is_analysis_target;
+    let is_analysis_source = cfg.is_analysis_source;
+    let is_aggregate_target = cfg.is_aggregate_target;
+    let is_best_source = cfg.is_best_source;
+    let commutative = cfg.commutative;
+    let rel_ty = &cfg.rel_ty;
+    let col_ty = &cfg.col_ty;
+    let all_cols = &cfg.all_cols;
+    let primary = cfg.classify_primary();
+    if is_analysis_target {
+        assert!(
+            matches!(primary, PrimaryKind::UnaryFd { .. }),
+            "analysis target must be a unary symbolic FD table"
+        );
+    }
+    if is_analysis_source {
+        assert!(
+            matches!(primary, PrimaryKind::UnaryFd { .. } | PrimaryKind::HashMapFd { .. }),
+            "analysis source must be an FD table"
+        );
+    }
+
+    let secondary_non_fds = cfg.secondary_non_fds();
+    let secondary_fields: Vec<TokenStream> = secondary_non_fds
+        .iter()
+        .map(|(_, key_columns, value_columns, info)| {
+            let key_ty = key_columns
+                .iter()
+                .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]));
+            let val_ty = value_columns
+                .iter()
+                .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]));
+            let field = ident::index_field(info);
+            let flag = ident::deferred_flag_index(info);
+            quote! {
+                #field: runtime::IndexedSortedList<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp,)>,
+                #flag: usize,
+            }
+        })
+        .collect();
+
+    let secondary_field_idents: Vec<_> = secondary_non_fds
+        .iter()
+        .map(|(_, _, _, info)| ident::index_field(info))
+        .collect();
+    let secondary_deferred_flags: Vec<_> = secondary_non_fds
+        .iter()
+        .map(|(_, _, _, info)| ident::deferred_flag_index(info))
+        .collect();
+    let secondary_deferred_fns: Vec<_> = secondary_non_fds
+        .iter()
+        .map(|(_, _, _, info)| ident::deferred_update_index(info))
+        .collect();
+
+    let serde_map = serde_map_attr();
+    let primary_fields = match primary {
+        PrimaryKind::UnaryFd { .. } => {
+            let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+            let v_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(1)]]);
+            if can_subsume {
+                quote! {
+                    fd_vec: Vec<Option<(#v_ty, TimeStamp, bool,)>>,
+                    live_keys: Vec<#k_ty>,
+                }
+            } else {
+                quote! {
+                    fd_vec: Vec<Option<(#v_ty, TimeStamp,)>>,
+                    live_keys: Vec<#k_ty>,
+                }
+            }
+        }
+        PrimaryKind::HashMapFd {
+            primary_index,
+            key_columns,
+            value_columns,
+            ..
+        } => {
+            let key_ty = key_columns
+                .iter()
+                .map(|col| ident::type_ty(&theory.types[rel.columns[col]]));
+            let val_ty = value_columns
+                .iter()
+                .map(|(col, _)| ident::type_ty(&theory.types[rel.columns[col]]));
+            let field = ident::index_field(&index_to_info[primary_index]);
+            if can_subsume {
+                quote! {
+                    #serde_map
+                    #field: runtime::HashMap<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp, bool,)>,
+                }
+            } else {
+                quote! {
+                    #serde_map
+                    #field: runtime::HashMap<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp,)>,
+                }
+            }
+        }
+        PrimaryKind::UnaryRel { .. } => {
+            let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+            quote! {
+                present: Vec<TimeStamp>,
+                live_keys: Vec<#k_ty>,
+            }
+        }
+        PrimaryKind::HashMapRel { .. } => {
+            quote! {
+                #serde_map
+                primary_set: runtime::HashMap<(#(#col_ty,)*), TimeStamp>,
+            }
+        }
+    };
+
+    let primary_clone = match primary {
+        PrimaryKind::UnaryFd { .. } => quote! {
+            fd_vec: self.fd_vec.clone(),
+            live_keys: self.live_keys.clone(),
+        },
+        PrimaryKind::HashMapFd { primary_index, .. } => {
+            let field = ident::index_field(&index_to_info[primary_index]);
+            quote! { #field: self.#field.clone(), }
+        }
+        PrimaryKind::UnaryRel { .. } => quote! {
+            present: self.present.clone(),
+            live_keys: self.live_keys.clone(),
+        },
+        PrimaryKind::HashMapRel { .. } => quote! {
+            primary_set: self.primary_set.clone(),
+        },
+    };
+
+    let primary_clear = match primary {
+        PrimaryKind::UnaryFd { .. } => quote! {
+            self.fd_vec.clear();
+            self.live_keys.clear();
+        },
+        PrimaryKind::HashMapFd { primary_index, .. } => {
+            let field = ident::index_field(&index_to_info[primary_index]);
+            quote! { self.#field.clear(); }
+        }
+        PrimaryKind::UnaryRel { .. } => quote! {
+            self.present.clear();
+            self.live_keys.clear();
+        },
+        PrimaryKind::HashMapRel { .. } => quote! {
+            self.primary_set.clear();
+        },
+    };
+
+    let uf_num_uprooted_at_latest_retain = rel
+        .columns
+        .iter()
+        .map(|ty| ident::type_num_uprooted_at_latest_retain(&theory.types[ty]))
+        .unique()
+        .collect_vec();
+
+    let max_sym_fields = rel
+        .columns
+        .iter()
+        .unique()
+        .filter_map(|ty| {
+            let type_ = &theory.types[ty];
+            (type_.kind == TypeKind::Symbolic)
+                .then(|| format_ident!("max_sym_{}_plus1", ident::type_uf(type_)))
+        })
+        .collect_vec();
+
+    let query_functions: TokenStream = index_to_info
+        .iter_enumerate()
+        .map(|(idx_id, index)| {
+            per_index(
+                rel,
+                theory,
+                idx_id,
+                index,
+                primary,
+                can_subsume,
+                commutative,
+            )
+        })
+        .collect();
+
+    let secondary_deferred_methods: TokenStream = secondary_non_fds
+        .iter()
+        .map(|(_, key_columns, value_columns, info)| {
+            codegen_secondary_deferred_method(rel, key_columns, value_columns, info, commutative)
+        })
+        .collect();
+
+    let serde_skip = serde_skip();
+    let (best_child_parents_field, best_child_parents_clone, best_child_parents_clear) =
+        if is_best_source {
+            match primary {
+                PrimaryKind::UnaryFd {
+                    val_is_symbolic: true,
+                    ..
+                } => {
+                    let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+                    (
+                        quote! {
+                            child_parents: runtime::IndexedSortedList<u32, (#k_ty,)>,
+                        },
+                        quote! { child_parents: self.child_parents.clone(), },
+                        quote! { self.child_parents.clear(); },
+                    )
+                }
+                PrimaryKind::HashMapFd {
+                    key_columns,
+                    value_columns,
+                    ..
+                } if value_columns.len() == 1
+                    && theory.types[rel.columns[*value_columns.keys().next().unwrap()]].kind
+                        == TypeKind::Symbolic =>
+                {
+                    let key_ty = key_columns
+                        .iter()
+                        .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]));
+                    (
+                        quote! {
+                            child_parents: runtime::IndexedSortedList<u32, (#(#key_ty,)*)>,
+                        },
+                        quote! { child_parents: self.child_parents.clone(), },
+                        quote! { self.child_parents.clear(); },
+                    )
+                }
+                _ => (quote! {}, quote! {}, quote! {}),
+            }
+        } else {
+            (quote! {}, quote! {}, quote! {})
+        };
+    let (best_dirty_field, best_dirty_clone, best_dirty_clear) = if is_best_source
+        && (can_subsume || can_delete)
+    {
+        match primary {
+            PrimaryKind::UnaryFd {
+                val_is_symbolic: true,
+                ..
+            } => {
+                let v_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(1)]]);
+                (
+                    quote! {
+                        #serde_skip
+                        pub(crate) best_dirty_roots: Vec<#v_ty>,
+                    },
+                    quote! { best_dirty_roots: self.best_dirty_roots.clone(), },
+                    quote! { self.best_dirty_roots.clear(); },
+                )
+            }
+            PrimaryKind::HashMapFd { value_columns, .. }
+                if value_columns.len() == 1
+                    && theory.types[rel.columns[*value_columns.keys().next().unwrap()]].kind
+                        == TypeKind::Symbolic =>
+            {
+                let out_col = *value_columns.keys().next().unwrap();
+                let out_ty = ident::type_ty(&theory.types[rel.columns[out_col]]);
+                (
+                    quote! {
+                        #serde_skip
+                        pub(crate) best_dirty_roots: Vec<#out_ty>,
+                    },
+                    quote! { best_dirty_roots: self.best_dirty_roots.clone(), },
+                    quote! { self.best_dirty_roots.clear(); },
+                )
+            }
+            _ => (quote! {}, quote! {}, quote! {}),
+        }
+    } else {
+        (quote! {}, quote! {}, quote! {})
+    };
+
+    let (update_impl, subsume_field, subsume_method, delete_field, delete_method, relation_extras) =
+        codegen_update_dispatch(
+            cfg,
+            primary,
+            &secondary_deferred_flags,
+            &secondary_deferred_fns,
+        );
+
+    let (extract_impl, for_each_enode_method) = codegen_serialize(
+        rel,
+        theory,
+        index_to_info,
+        primary,
+        can_subsume,
+        extractable,
+    );
+
+    let (clear_pending_subsumes, clone_pending_subsumes) = if can_subsume {
+        (
+            quote! {
+                self.deferred_subsumes.clear();
+                self.uprooted_buf.clear();
+            },
+            quote! {
+                deferred_subsumes: self.deferred_subsumes.clone(),
+                uprooted_buf: self.uprooted_buf.clone(),
+            },
+        )
+    } else {
+        (quote! {}, quote! {})
+    };
+    let (clear_pending_deletes, clone_pending_deletes) = if can_delete
+        && matches!(
+            primary,
+            PrimaryKind::UnaryRel { .. } | PrimaryKind::HashMapRel { .. }
+        ) {
+        (
+            quote! { self.pending_deletes.clear(); },
+            quote! { pending_deletes: self.pending_deletes.clone(), },
+        )
+    } else {
+        (quote! {}, quote! {})
+    };
+
+    let serde_attr = serde_derive();
+    let aux = codegen_common_aux_fields(cfg);
+    let analysis_target_field = &aux.analysis_target_field;
+    let clear_analysis_target = &aux.clear_analysis_target;
+    let clone_analysis_target = &aux.clone_analysis_target;
+    let analysis_source_field = &aux.analysis_source_field;
+    let clear_analysis_source = &aux.clear_analysis_source;
+    let clone_analysis_source = &aux.clone_analysis_source;
+    let aggregate_source_field = &aux.aggregate_source_field;
+    let clear_aggregate_source = &aux.clear_aggregate_source;
+    let clone_aggregate_source = &aux.clone_aggregate_source;
+    let aggregate_source_method = &aux.aggregate_source_method;
+
+    let aggregate_target_method = if is_aggregate_target {
+        let set_agg_changed = &aux.set_agg_changed;
+        match primary {
+            PrimaryKind::UnaryFd { .. } => {
+                let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+                let v_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(1)]]);
+                let read_old = if can_subsume {
+                    quote! { self.fd_vec[k.0 as usize].take().map(|(v, ts, _)| (v, ts)) }
+                } else {
+                    quote! { self.fd_vec[k.0 as usize].take() }
+                };
+                let make_entry = |ts_expr: TokenStream| {
+                    if can_subsume {
+                        quote! { Some((v, #ts_expr, false,)) }
+                    } else {
+                        quote! { Some((v, #ts_expr,)) }
+                    }
+                };
+                let old_entry = make_entry(quote!(old_ts));
+                let new_entry = make_entry(quote!(latest_timestamp));
+                let read_rebuild = if can_subsume {
+                    quote! { let (v, ts, _) = self.fd_vec[k.0 as usize].unwrap(); }
+                } else {
+                    quote! { let (v, ts) = self.fd_vec[k.0 as usize].unwrap(); }
+                };
+                quote! {
+                    #[allow(dead_code, clippy::unwrap_used)]
+                    #[inline(never)]
+                    pub(crate) fn sync_aggregate_rows(
+                        &mut self,
+                        rows: Vec<(<Self as Relation>::Row)>,
+                        latest_timestamp: TimeStamp,
+                    ) -> bool {
+                        self.cp_touch();
+                        let old_live = std::mem::take(&mut self.live_keys);
+                        let mut old_map: runtime::HashMap<#k_ty, (#v_ty, TimeStamp)> =
+                            runtime::HashMap::with_capacity_and_hasher(old_live.len(), Default::default());
+                        for k in old_live {
+                            if let Some((v, ts)) = #read_old {
+                                old_map.insert(k, (v, ts));
+                            }
+                        }
+                        self.new.clear();
+                        let mut __changed = false;
+                        for (k, v) in rows {
+                            let idx = k.0 as usize;
+                            if idx >= self.fd_vec.len() {
+                                self.fd_vec.resize(idx + 1, None);
+                            }
+                            if let Some((old_v, old_ts)) = old_map.remove(&k)
+                                && old_v == v
+                            {
+                                self.fd_vec[idx] = #old_entry;
+                            } else {
+                                __changed = true;
+                                self.fd_vec[idx] = #new_entry;
+                                self.new.push((k, v));
+                            }
+                            self.live_keys.push(k);
+                        }
+                        if !old_map.is_empty() {
+                            __changed = true;
+                        }
+                        if __changed {
+                            self.all.clear();
+                            for &k in &self.live_keys {
+                                #read_rebuild
+                                self.all.push((k, v, ts,));
+                            }
+                            self.new.sort_unstable();
+                            self.all.sort_unstable_by_key(|&(_, _, ts,)| ts.0);
+                            self.last_modified = latest_timestamp;
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                        #set_agg_changed
+                        __changed
+                    }
+                }
+            }
+            PrimaryKind::HashMapFd {
+                primary_index,
+                key_columns,
+                value_columns,
+                ..
+            } => {
+                let field_ident = ident::index_field(&index_to_info[primary_index]);
+                let key_idents = key_columns.iter().copied().map(ident::column).collect_vec();
+                let val_idents = value_columns
+                    .keys()
+                    .copied()
+                    .map(ident::column)
+                    .collect_vec();
+                let old_val_idents = value_columns
+                    .keys()
+                    .copied()
+                    .map(ident::column_alt)
+                    .collect_vec();
+                let old_pat = if can_subsume {
+                    quote! { (#(#old_val_idents,)* old_ts, _sub,) }
+                } else {
+                    quote! { (#(#old_val_idents,)* old_ts,) }
+                };
+                let make_entry = |ts_expr: TokenStream| {
+                    if can_subsume {
+                        quote! { (#(#val_idents,)* #ts_expr, false,) }
+                    } else {
+                        quote! { (#(#val_idents,)* #ts_expr,) }
+                    }
+                };
+                let old_entry = make_entry(quote!(old_ts));
+                let new_entry = make_entry(quote!(latest_timestamp));
+                let rebuild_pat = if can_subsume {
+                    quote! { (#(#val_idents,)* ts, _sub,) }
+                } else {
+                    quote! { (#(#val_idents,)* ts,) }
+                };
+                quote! {
+                    #[allow(dead_code)]
+                    #[inline(never)]
+                    pub(crate) fn sync_aggregate_rows(
+                        &mut self,
+                        rows: Vec<(<Self as Relation>::Row)>,
+                        latest_timestamp: TimeStamp,
+                    ) -> bool {
+                        self.cp_touch();
+                        let mut old_map = std::mem::take(&mut self.#field_ident);
+                        self.new.clear();
+                        let mut __changed = false;
+                        for (#(#all_cols,)*) in rows {
+                            let key = (#(#key_idents,)*);
+                            if let Some(#old_pat) = old_map.remove(&key)
+                                && (#(#old_val_idents,)*) == (#(#val_idents,)*)
+                            {
+                                self.#field_ident.insert(key, #old_entry);
+                            } else {
+                                __changed = true;
+                                self.#field_ident.insert(key, #new_entry);
+                                self.new.push((#(#all_cols,)*));
+                            }
+                        }
+                        if !old_map.is_empty() {
+                            __changed = true;
+                        }
+                        if __changed {
+                            self.all.clear();
+                            for (&(#(#key_idents,)*), &#rebuild_pat) in self.#field_ident.iter() {
+                                self.all.push((#(#all_cols,)* ts,));
+                            }
+                            self.new.sort_unstable();
+                            self.all.sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                            self.last_modified = latest_timestamp;
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                        #set_agg_changed
+                        __changed
+                    }
+                }
+            }
+            PrimaryKind::UnaryRel { .. } => {
+                let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+                let k_uf = ident::type_uf(&theory.types[rel.columns[ColumnId(0)]]);
+                let k_max_sym = format_ident!("max_sym_{}_plus1", k_uf);
+                quote! {
+                    #[allow(dead_code)]
+                    #[inline(never)]
+                    pub(crate) fn sync_aggregate_rows(
+                        &mut self,
+                        rows: Vec<(<Self as Relation>::Row)>,
+                        latest_timestamp: TimeStamp,
+                    ) -> bool {
+                        self.cp_touch();
+                        let old_live = std::mem::take(&mut self.live_keys);
+                        let mut old_map: runtime::HashMap<#k_ty, TimeStamp> =
+                            runtime::HashMap::with_capacity_and_hasher(old_live.len(), Default::default());
+                        for k in old_live {
+                            let ts = self.present[k.0 as usize];
+                            self.present[k.0 as usize] = TimeStamp(0);
+                            if ts.0 != 0 {
+                                old_map.insert(k, ts);
+                            }
+                        }
+                        self.new.clear();
+                        let mut __changed = false;
+                        for (k,) in rows {
+                            let idx = k.0 as usize;
+                            if idx >= self.present.len() {
+                                self.present.resize(idx + 1, TimeStamp(0));
+                            }
+                            if let Some(old_ts) = old_map.remove(&k) {
+                                self.present[idx] = old_ts;
+                            } else {
+                                __changed = true;
+                                self.present[idx] = latest_timestamp;
+                                self.new.push((k,));
+                            }
+                            self.live_keys.push(k);
+                        }
+                        if !old_map.is_empty() {
+                            __changed = true;
+                        }
+                        if __changed {
+                            self.all.clear();
+                            for &k in &self.live_keys {
+                                let ts = self.present[k.0 as usize];
+                                self.all.push((k, ts,));
+                            }
+                            self.new.sort_unstable();
+                            self.all.sort_unstable_by_key(|&(_, ts,)| ts.0);
+                            self.last_modified = latest_timestamp;
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                        #set_agg_changed
+                        __changed
+                    }
+                    #[allow(dead_code, unused_variables)]
+                    #[inline(never)]
+                    pub(crate) fn apply_best_diff(
+                        &mut self,
+                        removed: &[<Self as Relation>::Row],
+                        added: &[<Self as Relation>::Row],
+                        uf: &mut Unification,
+                        latest_timestamp: TimeStamp,
+                    ) -> bool {
+                        if !removed.is_empty() || !added.is_empty() {
+                            self.cp_touch();
+                        }
+                        let has_uproots = uf.#k_uf.num_uprooted() > 0 && uf.#k_uf.min_uprooted() < self.#k_max_sym;
+                        if removed.is_empty() && added.is_empty() && !has_uproots {
+                            return false;
+                        }
+                        self.new.clear();
+                        let mut __any_removed = false;
+                        for &(x0,) in removed {
+                            let k = x0;
+                            if let Some(slot) = self.present.get_mut(k.0 as usize) && slot.0 != 0 {
+                                *slot = TimeStamp(0);
+                                __any_removed = true;
+                            } else {
+                                let kr = uf.#k_uf.find(x0);
+                                if let Some(slot) = self.present.get_mut(kr.0 as usize) && slot.0 != 0 {
+                                    *slot = TimeStamp(0);
+                                    __any_removed = true;
+                                }
+                            }
+                        }
+                        let mut __uprooted = Vec::new();
+                        if has_uproots {
+                            self.live_keys.retain(|&x0| {
+                                if self.present[x0.0 as usize].0 == 0 {
+                                    return false;
+                                }
+                                let mut x0_cur = x0;
+                                if uf.#k_uf.is_root_mut(&mut x0_cur) {
+                                    true
+                                } else {
+                                    self.present[x0.0 as usize] = TimeStamp(0);
+                                    __uprooted.push((x0_cur,));
+                                    __any_removed = true;
+                                    false
+                                }
+                            });
+                        } else if __any_removed {
+                            self.live_keys.retain(|&k| self.present[k.0 as usize].0 != 0);
+                        }
+                        for (x0,) in __uprooted.into_iter().chain(added.iter().copied()) {
+                            let k = uf.#k_uf.find(x0);
+                            let idx = k.0 as usize;
+                            if idx >= self.present.len() {
+                                self.present.resize(idx + 1, TimeStamp(0));
+                            }
+                            if self.present[idx].0 == 0 {
+                                self.present[idx] = latest_timestamp;
+                                self.live_keys.push(k);
+                                self.new.push((k,));
+                                self.#k_max_sym = self.#k_max_sym.max(k.0 + 1);
+                            }
+                        }
+                        let __changed = __any_removed || !self.new.is_empty();
+                        if !__changed {
+                            return false;
+                        }
+                        self.new.sort_unstable();
+                        self.new.dedup();
+                        if __any_removed {
+                            self.all.clear();
+                            for &k in &self.live_keys {
+                                let ts = self.present[k.0 as usize];
+                                self.all.push((k, ts,));
+                            }
+                            self.all.sort_unstable_by_key(|&(_, ts,)| ts.0);
+                            self.last_modified = self.all.last().map_or(TimeStamp(0), |&(_, ts,)| ts);
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        } else {
+                            self.all.extend(self.new.iter().copied().map(|(k,)| (k, latest_timestamp,)));
+                            self.last_modified = latest_timestamp;
+                        }
+                        #set_agg_changed
+                        true
+                    }
+                }
+            }
+            PrimaryKind::HashMapRel { has_symbolic, .. } => {
+                let cols_find_best: Vec<TokenStream> = rel
+                    .columns
+                    .enumerate()
+                    .map(|c| find_col_expr(rel, theory, c))
+                    .collect();
+                let out_ty_b = rel.columns.iter().last();
+                let (sym_ufs_b, sym_max_b): (Vec<_>, Vec<_>) = rel
+                    .columns
+                    .iter()
+                    .unique()
+                    .filter_map(|ty| {
+                        if Some(ty) == out_ty_b {
+                            return None;
+                        }
+                        let type_ = &theory.types[ty];
+                        (type_.kind == TypeKind::Symbolic).then(|| {
+                            let uf = ident::type_uf(type_);
+                            let max_sym = format_ident!("max_sym_{}_plus1", uf);
+                            (uf, max_sym)
+                        })
+                    })
+                    .unzip();
+                let bump_best_syms: TokenStream = rel
+                    .columns
+                    .enumerate()
+                    .filter_map(|c| {
+                        let type_ = &theory.types[rel.columns[c]];
+                        (type_.kind == TypeKind::Symbolic).then(|| {
+                            let id = ident::column(c);
+                            let max_sym = format_ident!("max_sym_{}_plus1", ident::type_uf(type_));
+                            quote! { self.#max_sym = self.#max_sym.max(#id.0 + 1); }
+                        })
+                    })
+                    .collect();
+                let has_uproots_best = if has_symbolic {
+                    quote! { (false #(|| (uf.#sym_ufs_b.num_uprooted() > 0 && uf.#sym_ufs_b.min_uprooted() < self.#sym_max_b))*) }
+                } else {
+                    quote! { false }
+                };
+                quote! {
+                    #[allow(dead_code)]
+                    #[inline(never)]
+                    pub(crate) fn sync_aggregate_rows(
+                        &mut self,
+                        rows: Vec<(<Self as Relation>::Row)>,
+                        latest_timestamp: TimeStamp,
+                    ) -> bool {
+                        self.cp_touch();
+                        let mut old_set = std::mem::take(&mut self.primary_set);
+                        self.new.clear();
+                        let mut __changed = false;
+                        for row in rows {
+                            if let Some(old_ts) = old_set.remove(&row) {
+                                self.primary_set.insert(row, old_ts);
+                            } else {
+                                __changed = true;
+                                self.primary_set.insert(row, latest_timestamp);
+                                self.new.push(row);
+                            }
+                        }
+                        if !old_set.is_empty() {
+                            __changed = true;
+                        }
+                        if __changed {
+                            self.all.clear();
+                            for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
+                                self.all.push((#(#all_cols,)* ts,));
+                            }
+                            self.new.sort_unstable();
+                            self.all.sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                            self.last_modified = latest_timestamp;
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        }
+                        #set_agg_changed
+                        __changed
+                    }
+                    #[allow(dead_code, unused_variables)]
+                    #[inline(never)]
+                    pub(crate) fn apply_best_diff(
+                        &mut self,
+                        removed: &[<Self as Relation>::Row],
+                        added: &[<Self as Relation>::Row],
+                        uf: &mut Unification,
+                        latest_timestamp: TimeStamp,
+                    ) -> bool {
+                        let has_uproots = #has_uproots_best;
+                        if removed.is_empty() && added.is_empty() && !has_uproots {
+                            return false;
+                        }
+                        self.cp_touch();
+                        self.new.clear();
+                        let mut __any_removed = false;
+                        for &(#(#all_cols,)*) in removed {
+                            if self.primary_set.remove(&(#(#all_cols,)*)).is_some() {
+                                __any_removed = true;
+                            } else {
+                                let canon = (#(#cols_find_best,)*);
+                                if self.primary_set.remove(&canon).is_some() {
+                                    __any_removed = true;
+                                }
+                            }
+                        }
+                        let mut __uprooted = Vec::new();
+                        if has_uproots {
+                            self.primary_set.retain(|&(#(#all_cols,)*), _| {
+                                let canon = (#(#cols_find_best,)*);
+                                if canon == (#(#all_cols,)*) {
+                                    true
+                                } else {
+                                    __uprooted.push(canon);
+                                    __any_removed = true;
+                                    false
+                                }
+                            });
+                        }
+                        for (#(#all_cols,)*) in __uprooted.into_iter().chain(added.iter().copied()) {
+                            let canon = (#(#cols_find_best,)*);
+                            if let runtime::HashMapEntry::Vacant(entry) = self.primary_set.entry(canon) {
+                                entry.insert(latest_timestamp);
+                                self.new.push(canon);
+                                let (#(#all_cols,)*) = canon;
+                                #bump_best_syms
+                            }
+                        }
+                        let __changed = __any_removed || !self.new.is_empty();
+                        if !__changed {
+                            return false;
+                        }
+                        self.new.sort_unstable();
+                        self.new.dedup();
+                        if __any_removed {
+                            self.all.clear();
+                            for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
+                                self.all.push((#(#all_cols,)* ts,));
+                            }
+                            self.all.sort_unstable_by_key(|&(#(#all_cols,)* ts,)| ts.0);
+                            self.last_modified = self.all.last().map_or(TimeStamp(0), |&(#(#all_cols,)* ts,)| ts);
+                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                        } else {
+                            self.all.extend(self.new.iter().copied().map(|(#(#all_cols,)*)| (#(#all_cols,)* latest_timestamp,)));
+                            self.last_modified = latest_timestamp;
+                        }
+                        #set_agg_changed
+                        true
+                    }
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+
+    let primary_def = quote! {
+        #[allow(unreachable_pub, unnameable_types)]
+        #[derive(Debug, Default)]
+        #serde_attr
+        pub struct #rel_ty {
+            new: Vec<<Self as Relation>::Row>,
+            all: Vec<(#(#col_ty,)* TimeStamp,)>,
+            last_modified: TimeStamp,
+            #primary_fields
+            #best_child_parents_field
+            #(#secondary_fields)*
+            #subsume_field
+            #delete_field
+            #analysis_target_field
+            #analysis_source_field
+            #best_dirty_field
+            #aggregate_source_field
+            #(#uf_num_uprooted_at_latest_retain: usize,)*
+            #(#max_sym_fields: u32,)*
+            dirty: bool,
+            all_needs_rebuild: bool,
+            #serde_skip
+            cp_snapshots: runtime::TableSnapshots<Self>,
+        }
+        #[allow(unreachable_pub)]
+        impl #rel_ty {
+            #[allow(dead_code, unused_variables)]
+            #[inline]
+            pub(crate) fn checkpoint(&mut self, _cp_ts: TimeStamp) {
+                self.cp_snapshots.checkpoint();
+            }
+            #[allow(dead_code)]
+            #[inline]
+            pub(crate) fn commit_checkpoint(&mut self) {
+                self.cp_snapshots.commit();
+            }
+            #[allow(dead_code, unused_variables)]
+            #[inline(never)]
+            pub(crate) fn rollback(&mut self, _uf: &Unification) {
+                if let Some(saved) = self.cp_snapshots.pop_snapshot() {
+                    let stack = std::mem::take(&mut self.cp_snapshots);
+                    *self = *saved;
+                    self.cp_snapshots = stack;
+                }
+            }
+            #[allow(dead_code)]
+            #[inline]
+            fn cp_touch(&mut self) {
+                if self.cp_snapshots.needs_touch() {
+                    let snap = self.clone();
+                    self.cp_snapshots.store_snapshot(snap);
+                }
+            }
+            #subsume_method
+            #delete_method
+            #relation_extras
+            #aggregate_source_method
+            #aggregate_target_method
+            #for_each_enode_method
+            #query_functions
+        }
+    };
+
+    let relation_trait_impl = codegen_relation_trait_impl(
+        cfg,
+        quote! {
+            self.new.clear();
+            self.all.clear();
+            self.last_modified = TimeStamp(0);
+            #primary_clear
+            #best_child_parents_clear
+            #(self.#secondary_field_idents.clear();)*
+            #(self.#secondary_deferred_flags = 0;)*
+            #clear_pending_subsumes
+            #clear_pending_deletes
+            #clear_analysis_target
+            #clear_analysis_source
+            #best_dirty_clear
+            #clear_aggregate_source
+            #(self.#uf_num_uprooted_at_latest_retain = 0;)*
+            #(self.#max_sym_fields = 0;)*
+            self.dirty = false;
+            self.all_needs_rebuild = false;
+            self.cp_snapshots.clear();
+        },
+        quote! {
+            self.new.clear();
+            #clear_analysis_target
+            #clear_analysis_source
+            self.all_needs_rebuild = false;
+        },
+        update_impl,
+        extract_impl,
+    );
+
+    let heavy_impls = quote! {
+        impl Clone for #rel_ty {
+            #[inline(never)]
+            fn clone(&self) -> Self {
+                Self {
+                    new: self.new.clone(),
+                    all: self.all.clone(),
+                    last_modified: self.last_modified,
+                    #primary_clone
+                    #best_child_parents_clone
+                    #(#secondary_field_idents: self.#secondary_field_idents.clone(),)*
+                    #(#secondary_deferred_flags: self.#secondary_deferred_flags,)*
+                    #clone_pending_subsumes
+                    #clone_pending_deletes
+                    #clone_analysis_target
+                    #clone_analysis_source
+                    #best_dirty_clone
+                    #clone_aggregate_source
+                    #(#uf_num_uprooted_at_latest_retain: self.#uf_num_uprooted_at_latest_retain,)*
+                    #(#max_sym_fields: self.#max_sym_fields,)*
+                    dirty: self.dirty,
+                    all_needs_rebuild: self.all_needs_rebuild,
+                    cp_snapshots: runtime::TableSnapshots::default(),
+                }
+            }
+        }
+        #relation_trait_impl
+        #[allow(unreachable_pub)]
+        impl #rel_ty {
+            #secondary_deferred_methods
+        }
+    };
+
+    quote! {
+        #primary_def
+        #heavy_impls
+    }
+}
+
+fn codegen_serialize(
+    rel: &RelationData,
+    theory: &Theory,
+    index_to_info: &TVec<IndexId, IndexInfo>,
+    primary: PrimaryKind<'_>,
+    can_subsume: bool,
+    extractable: bool,
+) -> (TokenStream, TokenStream) {
+    if !extractable {
+        return (quote!(), quote!());
+    }
+    let is_symbolic = |x: ColumnId| theory.types[rel.columns[x]].kind == TypeKind::Symbolic;
+    let rel_ty = ident::rel_enode_ty(rel);
+
+    match primary {
+        PrimaryKind::UnaryFd {
+            val_is_symbolic: true,
+            ..
+        } => {
+            let out_type = &theory.types[rel.columns[ColumnId(1)]];
+            let out_ty = ident::type_ty(out_type);
+            let sort_enode_ty = ident::sort_enode_ty(out_type);
+            if can_subsume {
+                (
+                    quote! {
+                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
+                            for &x0 in &self.live_keys {
+                                if let Some((value, _timestamp, subsumed,)) = self.fd_vec[x0.0 as usize] {
+                                    if !subsumed {
+                                        out.push((Enode::#rel_ty(x0.into()), value.into()));
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    quote! {
+                        #[allow(dead_code)]
+                        pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
+                            for &x0 in &self.live_keys {
+                                if let Some((value, _timestamp, subsumed,)) = self.fd_vec[x0.0 as usize] {
+                                    if !subsumed {
+                                        f(value, #sort_enode_ty::#rel_ty(x0));
+                                    }
+                                }
+                            }
+                        }
+                        #[allow(dead_code)]
+                        pub fn for_each_enode_since(
+                            &self,
+                            since: TimeStamp,
+                            latest_timestamp: TimeStamp,
+                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                        ) {
+                            for (x0, value,) in self.iter_since(since, latest_timestamp) {
+                                f(value, #sort_enode_ty::#rel_ty(x0));
+                            }
+                        }
+                    },
+                )
+            } else {
+                (
+                    quote! {
+                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
+                            for &x0 in &self.live_keys {
+                                if let Some((value, _timestamp,)) = self.fd_vec[x0.0 as usize] {
+                                    out.push((Enode::#rel_ty(x0.into()), value.into()));
+                                }
+                            }
+                        }
+                    },
+                    quote! {
+                        #[allow(dead_code)]
+                        pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
+                            for &x0 in &self.live_keys {
+                                if let Some((value, _timestamp,)) = self.fd_vec[x0.0 as usize] {
+                                    f(value, #sort_enode_ty::#rel_ty(x0));
+                                }
+                            }
+                        }
+                        #[allow(dead_code)]
+                        pub fn for_each_enode_since(
+                            &self,
+                            since: TimeStamp,
+                            latest_timestamp: TimeStamp,
+                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                        ) {
+                            for (x0, value,) in self.iter_since(since, latest_timestamp) {
+                                f(value, #sort_enode_ty::#rel_ty(x0));
+                            }
+                        }
+                    },
+                )
+            }
+        }
+        PrimaryKind::HashMapFd {
+            primary_index,
+            key_columns,
+            value_columns,
+            ..
+        } if value_columns.len() == 1 => {
+            let out_col = *value_columns.keys().next().unwrap();
+            if !is_symbolic(out_col) {
+                return (quote!(), quote!());
+            }
+            let out_type = &theory.types[rel.columns[out_col]];
+            let out_ty = ident::type_ty(out_type);
+            let sort_enode_ty = ident::sort_enode_ty(out_type);
+            let index_ident = ident::index_field(&index_to_info[primary_index]);
+            let key_idents = key_columns.iter().copied().map(ident::column).collect_vec();
+            if can_subsume {
+                (
+                    quote! {
+                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
+                            for (&(#(#key_idents,)*), &(value, _timestamp, subsumed,)) in self.#index_ident.iter() {
+                                if !subsumed {
+                                    out.push((Enode::#rel_ty(#(#key_idents.into(),)*), value.into()));
+                                }
+                            }
+                        }
+                    },
+                    quote! {
+                        #[allow(dead_code)]
+                        pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
+                            for (&(#(#key_idents,)*), &(value, _timestamp, subsumed,)) in self.#index_ident.iter() {
+                                if !subsumed {
+                                    f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
+                                }
+                            }
+                        }
+                        #[allow(dead_code)]
+                        pub fn for_each_enode_since(
+                            &self,
+                            since: TimeStamp,
+                            latest_timestamp: TimeStamp,
+                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                        ) {
+                            for (#(#key_idents,)* value,) in self.iter_since(since, latest_timestamp) {
+                                f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
+                            }
+                        }
+                    },
+                )
+            } else {
+                (
+                    quote! {
+                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
+                            for (&(#(#key_idents,)*), &(value, _timestamp,)) in self.#index_ident.iter() {
+                                out.push((Enode::#rel_ty(#(#key_idents.into(),)*), value.into()));
+                            }
+                        }
+                    },
+                    quote! {
+                        #[allow(dead_code)]
+                        pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
+                            for (&(#(#key_idents,)*), &(value, _timestamp,)) in self.#index_ident.iter() {
+                                f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
+                            }
+                        }
+                        #[allow(dead_code)]
+                        pub fn for_each_enode_since(
+                            &self,
+                            since: TimeStamp,
+                            latest_timestamp: TimeStamp,
+                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                        ) {
+                            for (#(#key_idents,)* value,) in self.iter_since(since, latest_timestamp) {
+                                f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
+                            }
+                        }
+                    },
+                )
+            }
+        }
+        _ => (quote!(), quote!()),
+    }
+}
+
+
+fn codegen_update_dispatch(
+    cfg: &TableConfig<'_>,
+    primary: PrimaryKind<'_>,
+    secondary_deferred_flags: &[Ident],
+    secondary_deferred_fns: &[Ident],
+) -> (
+    TokenStream,
+    TokenStream,
+    TokenStream,
+    TokenStream,
+    TokenStream,
+    TokenStream,
+) {
+    let rel = cfg.rel;
+    let theory = cfg.theory;
+    let ctx_ty = &cfg.ctx_ty;
+    let columns = rel.columns.enumerate().map(ident::column).collect_vec();
+    let cols_find = rel.columns.enumerate().map(|c| find_col_expr(rel, theory, c)).collect_vec();
+    let reset_num_uprooted: TokenStream = rel
+        .columns
+        .iter()
+        .unique()
+        .filter_map(|ty| {
+            let type_ = &theory.types[ty];
+            (type_.kind == TypeKind::Symbolic).then(|| {
+                let latest = ident::type_num_uprooted_at_latest_retain(type_);
+                quote! { self.#latest = 0; }
+            })
+        })
+        .collect();
+    let sort_new_impl = if rel.can_radix_sort_new(&theory.types) {
+        quote! { runtime::sort_rows(&mut self.new); }
+    } else {
+        quote! { self.new.sort_unstable(); }
+    };
+    let debug_invariants = quote! {
+        if runtime::DEBUG_INVARIANTS {
+            self.new.iter().for_each(|&(#(#columns,)*)| {
+                assert_eq!((#(#columns,)*), (#(#cols_find,)*), "new is canonical");
+            });
+            let mut new_chk = self.new.clone();
+            new_chk.sort();
+            new_chk.dedup();
+            assert_eq!(new_chk.len(), self.new.len(), "new only has unique elements");
+            self.all.iter().for_each(|&(#(#columns,)* _timestamp)| {
+                assert_eq!((#(#columns,)*), (#(#cols_find,)*), "all is canonical");
+            });
+            let mut all_chk: Vec<_> = self.all.iter().map(|&(#(#columns,)* _timestamp)| (#(#columns,)*)).collect();
+            all_chk.sort();
+            all_chk.dedup();
+            assert_eq!(all_chk.len(), self.all.len(), "all only has unique elements");
+            assert!(self.all.is_sorted_by_key(|&(#(#columns,)* ts,)| ts.0), "all is sorted by timestamp");
+        }
+    };
+    let (no_fresh_uprooted, update_num_uprooted): (Vec<_>, Vec<_>) = rel
+        .columns
+        .iter()
+        .unique()
+        .filter_map(|ty| {
+            let type_ = &theory.types[ty];
+            (type_.kind == TypeKind::Symbolic).then(|| {
+                let latest = ident::type_num_uprooted_at_latest_retain(type_);
+                let uf = ident::type_uf(type_);
+                let max_sym = format_ident!("max_sym_{}_plus1", uf);
+                (
+                    quote!((self.#latest == uf.#uf.num_uprooted() || uf.#uf.min_uprooted() >= self.#max_sym)),
+                    quote!(self.#latest = uf.#uf.num_uprooted();),
+                )
+            })
+        })
+        .collect();
+    let no_fresh_uprooted = no_fresh_uprooted
+        .into_iter()
+        .reduce(|a, b| quote! { #a && #b })
+        .unwrap_or(quote! { true });
+
+    let uctx = StdUpdateCtx {
+        columns,
+        cols_find,
+        reset_num_uprooted,
+        sort_new_impl,
+        debug_invariants,
+        no_fresh_uprooted: no_fresh_uprooted.clone(),
+        update_num_uprooted,
+        secondary_deferred_flags,
+    };
+
+    let out = match primary {
+        PrimaryKind::UnaryFd { merge, val_is_symbolic, .. } => {
+            std_unary_fd::codegen_update(cfg, &uctx, merge, val_is_symbolic)
+        }
+        PrimaryKind::HashMapFd { primary_index, key_columns, value_columns, has_symbolic } => {
+            std_hashmap_fd::codegen_update(cfg, &uctx, primary_index, key_columns, value_columns, has_symbolic)
+        }
+        PrimaryKind::UnaryRel { .. } => std_rel::codegen_unary_rel_update(cfg, &uctx),
+        PrimaryKind::HashMapRel { has_symbolic, .. } => {
+            std_rel::codegen_hashmap_rel_update(cfg, &uctx, has_symbolic)
+        }
+    };
+
+    let update_begin_impl = out.update_begin;
+    let update_impl = out.update;
+    let update_finalize_impl = out.update_finalize;
+    let agg_src_reset = if cfg.is_aggregate_source {
+        quote! { self.agg_changed = false; }
+    } else {
+        quote! {}
+    };
+    let agg_src_mark = if cfg.is_aggregate_source {
+        quote! { self.agg_changed = true; }
+    } else {
+        quote! {}
+    };
+    let update_methods = if cfg.is_aggregate_target {
+        quote! {
+            #[allow(unused_variables)]
+            #[inline(never)]
+            fn update_begin(&mut self, _insertions: &[Self::Row], _uf: &mut Unification, _ctx: &mut #ctx_ty, _latest_timestamp: TimeStamp) {}
+            #[allow(unused_variables)]
+            #[inline(never)]
+            fn update(&mut self, _insertions: &mut Vec<Self::Row>, _uf: &mut Unification, _ctx: &mut #ctx_ty, _latest_timestamp: TimeStamp) -> bool {
+                false
+            }
+            #[allow(unused_variables)]
+            #[inline(never)]
+            fn update_finalize(&mut self, insertions: &mut Vec<Self::Row>, _uf: &mut Unification, _ctx: &mut #ctx_ty, _latest_timestamp: TimeStamp) {
+                #agg_src_reset
+                insertions.clear();
+            }
+            #[inline(never)]
+            fn deferred_update(&mut self) {
+                #(self.#secondary_deferred_fns();)*
+            }
+        }
+    } else {
+        quote! {
+            #[allow(unreachable_code, unused_variables, clippy::panic, clippy::unwrap_used)]
+            #[inline(never)]
+            fn update_begin(&mut self, insertions: &[Self::Row], uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) {
+                if !insertions.is_empty() {
+                    self.cp_touch();
+                }
+                #update_begin_impl
+            }
+            #[allow(unused_variables, clippy::unwrap_used)]
+            #[inline(never)]
+            fn update(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) -> bool {
+                if !(#no_fresh_uprooted) {
+                    self.cp_touch();
+                }
+                #update_impl
+            }
+            #[allow(unused_variables, clippy::unwrap_used)]
+            #[inline(never)]
+            fn update_finalize(&mut self, insertions: &mut Vec<Self::Row>, uf: &mut Unification, ctx: &mut #ctx_ty, latest_timestamp: TimeStamp) {
+                if self.dirty || !insertions.is_empty() || !(#no_fresh_uprooted) {
+                    self.cp_touch();
+                }
+                #agg_src_reset
+                #update_finalize_impl
+                #agg_src_mark
+            }
+            #[inline(never)]
+            fn deferred_update(&mut self) {
+                #(self.#secondary_deferred_fns();)*
+            }
+        }
+    };
+
+    (
+        update_methods,
+        out.subsume_field,
+        out.subsume_method,
+        out.delete_field,
+        out.delete_method,
+        out.relation_extras,
+    )
+}

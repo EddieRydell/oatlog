@@ -8,6 +8,7 @@ mod global_vars;
 mod index;
 mod row;
 pub mod slotted;
+pub mod table_undo;
 mod uf;
 
 pub use crate::{
@@ -29,6 +30,10 @@ pub use crate::{
     slotted::{
         Applied, MatchedExtras, Slot, SlotExtras, SlotMapArena, SlotMapId, SlotNormalizer,
         SlottedUnionFind, TransportMaps, match_transport_slot, transport_applied, transport_slot,
+    },
+    table_undo::{
+        MapUndoLog, TableSnapshots, VecUndoLog, iter_since_rows, restore_new_at_ts,
+        rollback_all_log,
     },
     uf::UnionFind,
 };
