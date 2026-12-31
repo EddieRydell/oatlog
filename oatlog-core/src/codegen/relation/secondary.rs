@@ -725,186 +725,133 @@ pub(crate) fn codegen_slotted_secondary_index(
         .map(|ty| ident::type_ty(&theory.types[ty]))
         .collect();
 
-    let deferred_method = if sym_single_col {
-        quote! {
-            #[allow(dead_code)]
-            #[inline]
-            pub(crate) fn #fn_ident(&mut self) {
-                if self.#flag != self.all.len() {
-                    self.#slow_fn_ident();
-                }
-            }
-            #[allow(dead_code)]
-            #[inline(never)]
-            fn #slow_fn_ident(&mut self) {
-                let start = if self.#flag == usize::MAX {
-                    self.#field.clear();
-                    0
-                } else {
-                    self.#flag
-                };
-                self.#flag = self.all.len();
-                for &(x0, x1, x2, timestamp,) in &self.all[start..] {
-                    self.#field.push((#(#idx_key_exprs,)*), (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,));
+    let kv_push = quote! {
+        self.#field.push((#(#idx_key_exprs,)*), (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,));
+    };
+    let kv_remove = quote! {
+        self.#field.remove((#(#idx_key_exprs,)*), (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,));
+    };
+    let push_ts_slice = |slice: TokenStream| {
+        if sym_single_col {
+            quote! {
+                for &(x0, x1, x2, timestamp,) in #slice {
+                    #kv_push
                     if x0 != x1 {
                         let (x0, x1) = (x1, x0);
-                        self.#field.push((#(#idx_key_exprs,)*), (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,));
+                        #kv_push
                     }
                 }
             }
-            #[allow(dead_code)]
-            #[inline]
-            fn #catchup_fn(&mut self, old_all_len: usize) -> bool {
-                if self.#flag == old_all_len {
-                    return true;
-                }
-                if self.#flag != 0
-                    && self.#flag < old_all_len
-                    && (old_all_len - self.#flag).saturating_mul(16) < old_all_len
-                {
-                    let start = self.#flag;
-                    self.#flag = old_all_len;
-                    for &(x0, x1, x2, timestamp,) in &self.all[start..old_all_len] {
-                        self.#field.push((#(#idx_key_exprs,)*), (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,));
-                        if x0 != x1 {
-                            let (x0, x1) = (x1, x0);
-                            self.#field.push((#(#idx_key_exprs,)*), (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,));
-                        }
-                    }
-                    return true;
-                }
-                false
+        } else {
+            quote! {
+                self.#field.extend_rows(
+                    #slice,
+                    |(#(#columns,)* _timestamp,)| (#(#idx_key_exprs,)*),
+                    |(#(#columns,)* timestamp,)| (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,),
+                );
             }
-            #[allow(dead_code)]
-            #[inline]
-            fn #apply_diff_fn(
-                &mut self,
-                removed: &[(#(#col_tys_all,)* TimeStamp,)],
-                readded: &[(#(#col_tys_all,)* TimeStamp,)],
-                latest_timestamp: TimeStamp,
-                old_all_len: usize,
-                new_all_len: usize,
-            ) {
-                if self.#flag == old_all_len
-                    && (removed.len() + readded.len()).saturating_mul(16) < old_all_len
-                {
-                    for &(x0, x1, x2, timestamp,) in removed {
-                        self.#field.remove((#(#idx_key_exprs,)*), (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,));
-                        if x0 != x1 {
-                            let (x0, x1) = (x1, x0);
-                            self.#field.remove((#(#idx_key_exprs,)*), (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,));
-                        }
-                    }
-                    for &(x0, x1, x2, timestamp,) in readded {
-                        self.#field.push((#(#idx_key_exprs,)*), (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,));
-                        if x0 != x1 {
-                            let (x0, x1) = (x1, x0);
-                            self.#field.push((#(#idx_key_exprs,)*), (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,));
-                        }
-                    }
-                    let timestamp = latest_timestamp;
-                    for &(x0, x1, x2,) in &self.new {
-                        self.#field.push((#(#idx_key_exprs,)*), (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,));
-                        if x0 != x1 {
-                            let (x0, x1) = (x1, x0);
-                            self.#field.push((#(#idx_key_exprs,)*), (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,));
-                        }
-                    }
-                    self.#flag = if self.#field.needs_compact() {
-                        usize::MAX
-                    } else {
-                        new_all_len
-                    };
-                } else {
-                    self.#flag = usize::MAX;
+        }
+    };
+    let remove_ts_slice = if sym_single_col {
+        quote! {
+            for &(x0, x1, x2, timestamp,) in removed {
+                #kv_remove
+                if x0 != x1 {
+                    let (x0, x1) = (x1, x0);
+                    #kv_remove
                 }
             }
         }
     } else {
         quote! {
-            #[allow(dead_code)]
-            #[inline]
-            pub(crate) fn #fn_ident(&mut self) {
-                if self.#flag != self.all.len() {
-                    self.#slow_fn_ident();
+            for &(#(#columns,)* timestamp,) in removed {
+                #kv_remove
+            }
+        }
+    };
+    let push_new_rows = if sym_single_col {
+        quote! {
+            for &(x0, x1, x2,) in &self.new {
+                #kv_push
+                if x0 != x1 {
+                    let (x0, x1) = (x1, x0);
+                    #kv_push
                 }
             }
-            #[allow(dead_code)]
-            #[inline(never)]
-            fn #slow_fn_ident(&mut self) {
-                let start = if self.#flag == usize::MAX {
-                    self.#field.clear();
-                    0
+        }
+    } else {
+        quote! {
+            for &(#(#columns,)*) in &self.new {
+                #kv_push
+            }
+        }
+    };
+
+    let push_all_tail = push_ts_slice(quote! { &self.all[start..] });
+    let push_all_catchup = push_ts_slice(quote! { &self.all[start..old_all_len] });
+    let push_readded = push_ts_slice(quote! { readded });
+
+    let deferred_method = quote! {
+        #[allow(dead_code)]
+        #[inline]
+        pub(crate) fn #fn_ident(&mut self) {
+            if self.#flag != self.all.len() {
+                self.#slow_fn_ident();
+            }
+        }
+        #[allow(dead_code)]
+        #[inline(never)]
+        fn #slow_fn_ident(&mut self) {
+            let start = if self.#flag == usize::MAX {
+                self.#field.clear();
+                0
+            } else {
+                self.#flag
+            };
+            self.#flag = self.all.len();
+            #push_all_tail
+        }
+        #[allow(dead_code)]
+        #[inline]
+        fn #catchup_fn(&mut self, old_all_len: usize) -> bool {
+            if self.#flag == old_all_len {
+                return true;
+            }
+            if self.#flag != 0
+                && self.#flag < old_all_len
+                && (old_all_len - self.#flag).saturating_mul(16) < old_all_len
+            {
+                let start = self.#flag;
+                self.#flag = old_all_len;
+                #push_all_catchup
+                return true;
+            }
+            false
+        }
+        #[allow(dead_code)]
+        #[inline]
+        fn #apply_diff_fn(
+            &mut self,
+            removed: &[(#(#col_tys_all,)* TimeStamp,)],
+            readded: &[(#(#col_tys_all,)* TimeStamp,)],
+            latest_timestamp: TimeStamp,
+            old_all_len: usize,
+            new_all_len: usize,
+        ) {
+            if self.#flag == old_all_len
+                && (removed.len() + readded.len()).saturating_mul(16) < old_all_len
+            {
+                #remove_ts_slice
+                #push_readded
+                let timestamp = latest_timestamp;
+                #push_new_rows
+                self.#flag = if self.#field.needs_compact() {
+                    usize::MAX
                 } else {
-                    self.#flag
+                    new_all_len
                 };
-                self.#flag = self.all.len();
-                self.#field.extend_rows(
-                    &self.all[start..],
-                    |(#(#columns,)* _timestamp,)| (#(#idx_key_exprs,)*),
-                    |(#(#columns,)* timestamp,)| (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,),
-                );
-            }
-            #[allow(dead_code)]
-            #[inline]
-            fn #catchup_fn(&mut self, old_all_len: usize) -> bool {
-                if self.#flag == old_all_len {
-                    return true;
-                }
-                if self.#flag != 0
-                    && self.#flag < old_all_len
-                    && (old_all_len - self.#flag).saturating_mul(16) < old_all_len
-                {
-                    let start = self.#flag;
-                    self.#flag = old_all_len;
-                    self.#field.extend_rows(
-                        &self.all[start..old_all_len],
-                        |(#(#columns,)* _timestamp,)| (#(#idx_key_exprs,)*),
-                        |(#(#columns,)* timestamp,)| (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,),
-                    );
-                    return true;
-                }
-                false
-            }
-            #[allow(dead_code)]
-            #[inline]
-            fn #apply_diff_fn(
-                &mut self,
-                removed: &[(#(#col_tys_all,)* TimeStamp,)],
-                readded: &[(#(#col_tys_all,)* TimeStamp,)],
-                latest_timestamp: TimeStamp,
-                old_all_len: usize,
-                new_all_len: usize,
-            ) {
-                if self.#flag == old_all_len
-                    && (removed.len() + readded.len()).saturating_mul(16) < old_all_len
-                {
-                    for &(#(#columns,)* timestamp,) in removed {
-                        self.#field.remove(
-                            (#(#idx_key_exprs,)*),
-                            (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,),
-                        );
-                    }
-                    self.#field.extend_rows(
-                        readded,
-                        |(#(#columns,)* _timestamp,)| (#(#idx_key_exprs,)*),
-                        |(#(#columns,)* timestamp,)| (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,),
-                    );
-                    let timestamp = latest_timestamp;
-                    for &(#(#columns,)*) in &self.new {
-                        self.#field.push(
-                            (#(#idx_key_exprs,)*),
-                            (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,),
-                        );
-                    }
-                    self.#flag = if self.#field.needs_compact() {
-                        usize::MAX
-                    } else {
-                        new_all_len
-                    };
-                } else {
-                    self.#flag = usize::MAX;
-                }
+            } else {
+                self.#flag = usize::MAX;
             }
         }
     };

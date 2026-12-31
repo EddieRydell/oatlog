@@ -343,6 +343,16 @@ pub(crate) fn codegen_merge_stmt(
     merge: &MergeTy,
     sym_key_tagged: &[TokenStream],
 ) -> TokenStream {
+    codegen_merge_stmt_inner(rel, theory, val_col, merge, Some(sym_key_tagged))
+}
+
+pub(crate) fn codegen_merge_stmt_inner(
+    rel: &RelationData,
+    theory: &Theory,
+    val_col: ColumnId,
+    merge: &MergeTy,
+    explain_key_tagged: Option<&[TokenStream]>,
+) -> TokenStream {
     let x = ident::column(val_col);
     let y = ident::column_alt(val_col);
     let type_ = &theory.types[rel.columns[val_col]];
@@ -351,22 +361,27 @@ pub(crate) fn codegen_merge_stmt(
         MergeTy::Union => {
             let uf = ident::type_uf(type_);
             let sort_name = type_.name;
-            quote! {
-                let old_val = *#y;
-                if let Some(__ex) = &mut uf.explain {
-                    let __x_find = uf.#uf.find(#x);
-                    if old_val != __x_find {
-                        let __key_hash = runtime::explain::hash_key(&__canon_key);
-                        __ex.record_congruence(
-                            #table_name,
-                            #sort_name,
-                            __key_hash,
-                            vec![#(#sym_key_tagged,)*],
-                            __x_find.inner(),
-                            old_val.inner(),
-                        );
+            let explain_hook = explain_key_tagged.map(|sym_key_tagged| {
+                quote! {
+                    if let Some(__ex) = &mut uf.explain {
+                        let __x_find = uf.#uf.find(#x);
+                        if old_val != __x_find {
+                            let __key_hash = runtime::explain::hash_key(&__canon_key);
+                            __ex.record_congruence(
+                                #table_name,
+                                #sort_name,
+                                __key_hash,
+                                vec![#(#sym_key_tagged,)*],
+                                __x_find.inner(),
+                                old_val.inner(),
+                            );
+                        }
                     }
                 }
+            });
+            quote! {
+                let old_val = *#y;
+                #explain_hook
                 let changed = changed | (old_val != uf.#uf.union_mut(&mut #x, #y));
             }
         }

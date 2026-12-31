@@ -229,106 +229,86 @@ pub(crate) fn codegen_update(
             let has_sym_keys = !sym_key_ufs.is_empty();
             let val_ignore = value_columns.keys().map(|_| quote!(_)).collect_vec();
 
-            let update_begin = if can_subsume && has_sym_keys {
-                let key_has_fresh_uproots = quote! {
-                    (false #(|| uf.#sym_key_ufs.num_uprooted() > 0)*)
-                };
-                quote! {
-                    for &(#(mut #columns,)*) in insertions {
-                        let __raw_key = {
-                            #canon_comm_keys
-                            (#(#key_ident,)*)
-                        };
-                        let (#(#key_ident,)*) = (#(#find_keys,)*);
-                        #canon_comm_keys
-                        let __canon_key = (#(#key_ident,)*);
-                        let mut __check_revive = false;
-                        match self.#field_ident.entry(__canon_key) {
-                            runtime::HashMapEntry::Occupied(mut entry) => {
-                                let (#(#val_y,)* timestamp, subsumed,) = entry.get_mut();
-                                let changed = false;
-                                #merge_stmts
-                                if changed {
-                                    #bump_occupied_vals
-                                    #hm_push_child_parents_occ
-                                    *timestamp = latest_timestamp;
-                                    self.dirty = true;
-                                    self.all_needs_rebuild = true;
-                                    if !*subsumed {
+            let (raw_key_init, occ_pat_begin, occ_push_source, occ_check_revive, revive_block) =
+                if can_subsume && has_sym_keys {
+                    let key_has_fresh_uproots = quote! {
+                        (false #(|| uf.#sym_key_ufs.num_uprooted() > 0)*)
+                    };
+                    (
+                        quote! {
+                            let __raw_key = {
+                                #canon_comm_keys
+                                (#(#key_ident,)*)
+                            };
+                            let mut __check_revive = false;
+                        },
+                        quote! { (#(#val_y,)* timestamp, subsumed,) },
+                        quote! { if !*subsumed { #push_source_occupied } },
+                        quote! {
+                            if *subsumed && __raw_key != __canon_key && #key_has_fresh_uproots {
+                                __check_revive = true;
+                            }
+                        },
+                        quote! {
+                            if __check_revive {
+                                let __raw_subsumed = self
+                                    .#field_ident
+                                    .get(&__raw_key)
+                                    .is_some_and(|&(#(#val_ignore,)* _ts, s,)| s);
+                                if !__raw_subsumed {
+                                    if let Some((#(#val_y,)* timestamp, subsumed,)) =
+                                        self.#field_ident.get_mut(&__canon_key)
+                                    {
+                                        *subsumed = false;
+                                        *timestamp = latest_timestamp;
+                                        self.dirty = true;
+                                        self.all_needs_rebuild = true;
+                                        let (#(#value_ident,)*) = (#(*#val_y,)*);
                                         #push_source_occupied
                                     }
                                 }
-                                if *subsumed && __raw_key != __canon_key && #key_has_fresh_uproots {
-                                    __check_revive = true;
-                                }
                             }
-                            runtime::HashMapEntry::Vacant(entry) => {
-                                let (#(#value_ident,)*) = (#(#find_values,)*);
-                                #register_vacant_explain
-                                entry.insert((#(#value_ident,)* latest_timestamp, false,));
-                                #bump_vacant_all
-                                #hm_push_child_parents_vacant
-                                if !self.all_needs_rebuild {
-                                    self.new.push((#(#columns,)*));
-                                }
-                                #push_source_vacant
+                        },
+                    )
+                } else {
+                    (quote! {}, entry_pat.clone(), push_source_occupied.clone(), quote! {}, quote! {})
+                };
+
+            let update_begin = quote! {
+                for &(#(mut #columns,)*) in insertions {
+                    #raw_key_init
+                    let (#(#key_ident,)*) = (#(#find_keys,)*);
+                    #canon_comm_keys
+                    let __canon_key = (#(#key_ident,)*);
+                    match self.#field_ident.entry(__canon_key) {
+                        runtime::HashMapEntry::Occupied(mut entry) => {
+                            let #occ_pat_begin = entry.get_mut();
+                            let changed = false;
+                            #merge_stmts
+                            if changed {
+                                #bump_occupied_vals
+                                #hm_push_child_parents_occ
+                                *timestamp = latest_timestamp;
                                 self.dirty = true;
+                                self.all_needs_rebuild = true;
+                                #occ_push_source
                             }
+                            #occ_check_revive
                         }
-                        if __check_revive {
-                            let __raw_subsumed = self
-                                .#field_ident
-                                .get(&__raw_key)
-                                .is_some_and(|&(#(#val_ignore,)* _ts, s,)| s);
-                            if !__raw_subsumed {
-                                if let Some((#(#val_y,)* timestamp, subsumed,)) =
-                                    self.#field_ident.get_mut(&__canon_key)
-                                {
-                                    *subsumed = false;
-                                    *timestamp = latest_timestamp;
-                                    self.dirty = true;
-                                    self.all_needs_rebuild = true;
-                                    let (#(#value_ident,)*) = (#(*#val_y,)*);
-                                    #push_source_occupied
-                                }
+                        runtime::HashMapEntry::Vacant(entry) => {
+                            let (#(#value_ident,)*) = (#(#find_values,)*);
+                            #register_vacant_explain
+                            entry.insert(#vacant_val);
+                            #bump_vacant_all
+                            #hm_push_child_parents_vacant
+                            if !self.all_needs_rebuild {
+                                self.new.push((#(#columns,)*));
                             }
+                            #push_source_vacant
+                            self.dirty = true;
                         }
                     }
-                }
-            } else {
-                quote! {
-                    for &(#(mut #columns,)*) in insertions {
-                        let (#(#key_ident,)*) = (#(#find_keys,)*);
-                        #canon_comm_keys
-                        let __canon_key = (#(#key_ident,)*);
-                        match self.#field_ident.entry(__canon_key) {
-                            runtime::HashMapEntry::Occupied(mut entry) => {
-                                let #entry_pat = entry.get_mut();
-                                let changed = false;
-                                #merge_stmts
-                                if changed {
-                                    #bump_occupied_vals
-                                    #hm_push_child_parents_occ
-                                    *timestamp = latest_timestamp;
-                                    self.dirty = true;
-                                    self.all_needs_rebuild = true;
-                                    #push_source_occupied
-                                }
-                            }
-                            runtime::HashMapEntry::Vacant(entry) => {
-                                let (#(#value_ident,)*) = (#(#find_values,)*);
-                                #register_vacant_explain
-                                entry.insert(#vacant_val);
-                                #bump_vacant_all
-                                #hm_push_child_parents_vacant
-                                if !self.all_needs_rebuild {
-                                    self.new.push((#(#columns,)*));
-                                }
-                                #push_source_vacant
-                                self.dirty = true;
-                            }
-                        }
-                    }
+                    #revive_block
                 }
             };
 
@@ -731,89 +711,55 @@ pub(crate) fn codegen_update(
                         .collect();
                     quote! { (false #(|| #checks)*) }
                 };
-                if can_subsume {
-                    extras.extend(quote! {
-                        #[allow(dead_code)]
-                        #[inline]
-                        pub(crate) fn is_key_live(&self, key: &(#(#key_ty,)*)) -> bool {
-                            self.#field_ident
-                                .get(key)
-                                .is_some_and(|&(_, _ts, subsumed,)| !subsumed)
-                        }
-                        #[allow(dead_code)]
-                        pub(crate) fn for_each_live_enode_of_root(
-                            &self,
-                            root: #out_ty,
-                            uf: &Unification,
-                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
-                        ) {
-                            for __key in self.child_parents.iter(root.0) {
-                                if let Some(&(value, _ts, false,)) = self.#field_ident.get(&__key) {
-                                    if uf.#out_uf.find_imm(value) == root {
-                                        let (#(#key_ident,)*) = __key;
-                                        f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
-                                    }
-                                }
-                            }
-                        }
-                        #[allow(dead_code, unused_variables)]
-                        pub(crate) fn for_each_parent_root_of(
-                            &self,
-                            child_raw: u32,
-                            uf: &Unification,
-                            mut f: impl FnMut(#out_ty),
-                        ) {
-                            for __key in self.child_parents.iter(child_raw) {
-                                let (#(#key_ident,)*) = __key;
-                                if #key_touches_child {
-                                    if let Some(&(value, _ts, false,)) = self.#field_ident.get(&__key) {
-                                        f(uf.#out_uf.find_imm(value));
-                                    }
-                                }
-                            }
-                        }
-                    });
+                let live_pat = if can_subsume {
+                    quote! { (value, _ts, false,) }
                 } else {
-                    extras.extend(quote! {
-                        #[allow(dead_code)]
-                        #[inline]
-                        pub(crate) fn is_key_live(&self, key: &(#(#key_ty,)*)) -> bool {
-                            self.#field_ident.contains_key(key)
-                        }
-                        #[allow(dead_code)]
-                        pub(crate) fn for_each_live_enode_of_root(
-                            &self,
-                            root: #out_ty,
-                            uf: &Unification,
-                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
-                        ) {
-                            for __key in self.child_parents.iter(root.0) {
-                                if let Some(&(value, _ts,)) = self.#field_ident.get(&__key) {
-                                    if uf.#out_uf.find_imm(value) == root {
-                                        let (#(#key_ident,)*) = __key;
-                                        f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
-                                    }
+                    quote! { (value, _ts,) }
+                };
+                let is_key_live_body = if can_subsume {
+                    quote! { self.#field_ident.get(key).is_some_and(|&(_, _ts, subsumed,)| !subsumed) }
+                } else {
+                    quote! { self.#field_ident.contains_key(key) }
+                };
+                extras.extend(quote! {
+                    #[allow(dead_code)]
+                    #[inline]
+                    pub(crate) fn is_key_live(&self, key: &(#(#key_ty,)*)) -> bool {
+                        #is_key_live_body
+                    }
+                    #[allow(dead_code)]
+                    pub(crate) fn for_each_live_enode_of_root(
+                        &self,
+                        root: #out_ty,
+                        uf: &Unification,
+                        mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                    ) {
+                        for __key in self.child_parents.iter(root.0) {
+                            if let Some(&#live_pat) = self.#field_ident.get(&__key) {
+                                if uf.#out_uf.find_imm(value) == root {
+                                    let (#(#key_ident,)*) = __key;
+                                    f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
                                 }
                             }
                         }
-                        #[allow(dead_code, unused_variables)]
-                        pub(crate) fn for_each_parent_root_of(
-                            &self,
-                            child_raw: u32,
-                            uf: &Unification,
-                            mut f: impl FnMut(#out_ty),
-                        ) {
-                            for __key in self.child_parents.iter(child_raw) {
-                                let (#(#key_ident,)*) = __key;
-                                if #key_touches_child {
-                                    if let Some(&(value, _ts,)) = self.#field_ident.get(&__key) {
-                                        f(uf.#out_uf.find_imm(value));
-                                    }
+                    }
+                    #[allow(dead_code, unused_variables)]
+                    pub(crate) fn for_each_parent_root_of(
+                        &self,
+                        child_raw: u32,
+                        uf: &Unification,
+                        mut f: impl FnMut(#out_ty),
+                    ) {
+                        for __key in self.child_parents.iter(child_raw) {
+                            let (#(#key_ident,)*) = __key;
+                            if #key_touches_child {
+                                if let Some(&#live_pat) = self.#field_ident.get(&__key) {
+                                    f(uf.#out_uf.find_imm(value));
                                 }
                             }
                         }
-                    });
-                }
+                    }
+                });
             }
 
     StdUpdateOut {

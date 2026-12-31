@@ -992,6 +992,12 @@ fn codegen_serialize(
     let is_symbolic = |x: ColumnId| theory.types[rel.columns[x]].kind == TypeKind::Symbolic;
     let rel_ty = ident::rel_enode_ty(rel);
 
+    let (entry_pat, skip_subsumed) = if can_subsume {
+        (quote! { (value, _timestamp, subsumed,) }, quote! { if subsumed { continue; } })
+    } else {
+        (quote! { (value, _timestamp,) }, quote! {})
+    };
+
     match primary {
         PrimaryKind::UnaryFd {
             val_is_symbolic: true,
@@ -1000,77 +1006,40 @@ fn codegen_serialize(
             let out_type = &theory.types[rel.columns[ColumnId(1)]];
             let out_ty = ident::type_ty(out_type);
             let sort_enode_ty = ident::sort_enode_ty(out_type);
-            if can_subsume {
-                (
-                    quote! {
-                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
-                            for &x0 in &self.live_keys {
-                                if let Some((value, _timestamp, subsumed,)) = self.fd_vec[x0.0 as usize] {
-                                    if !subsumed {
-                                        out.push((Enode::#rel_ty(x0.into()), value.into()));
-                                    }
-                                }
+            (
+                quote! {
+                    fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
+                        for &x0 in &self.live_keys {
+                            if let Some(#entry_pat) = self.fd_vec[x0.0 as usize] {
+                                #skip_subsumed
+                                out.push((Enode::#rel_ty(x0.into()), value.into()));
                             }
                         }
-                    },
-                    quote! {
-                        #[allow(dead_code)]
-                        pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
-                            for &x0 in &self.live_keys {
-                                if let Some((value, _timestamp, subsumed,)) = self.fd_vec[x0.0 as usize] {
-                                    if !subsumed {
-                                        f(value, #sort_enode_ty::#rel_ty(x0));
-                                    }
-                                }
-                            }
-                        }
-                        #[allow(dead_code)]
-                        pub fn for_each_enode_since(
-                            &self,
-                            since: TimeStamp,
-                            latest_timestamp: TimeStamp,
-                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
-                        ) {
-                            for (x0, value,) in self.iter_since(since, latest_timestamp) {
+                    }
+                },
+                quote! {
+                    #[allow(dead_code)]
+                    pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
+                        for &x0 in &self.live_keys {
+                            if let Some(#entry_pat) = self.fd_vec[x0.0 as usize] {
+                                #skip_subsumed
                                 f(value, #sort_enode_ty::#rel_ty(x0));
                             }
                         }
-                    },
-                )
-            } else {
-                (
-                    quote! {
-                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
-                            for &x0 in &self.live_keys {
-                                if let Some((value, _timestamp,)) = self.fd_vec[x0.0 as usize] {
-                                    out.push((Enode::#rel_ty(x0.into()), value.into()));
-                                }
-                            }
+                    }
+                    #[allow(dead_code)]
+                    pub fn for_each_enode_since(
+                        &self,
+                        since: TimeStamp,
+                        latest_timestamp: TimeStamp,
+                        mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                    ) {
+                        for (x0, value,) in self.iter_since(since, latest_timestamp) {
+                            f(value, #sort_enode_ty::#rel_ty(x0));
                         }
-                    },
-                    quote! {
-                        #[allow(dead_code)]
-                        pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
-                            for &x0 in &self.live_keys {
-                                if let Some((value, _timestamp,)) = self.fd_vec[x0.0 as usize] {
-                                    f(value, #sort_enode_ty::#rel_ty(x0));
-                                }
-                            }
-                        }
-                        #[allow(dead_code)]
-                        pub fn for_each_enode_since(
-                            &self,
-                            since: TimeStamp,
-                            latest_timestamp: TimeStamp,
-                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
-                        ) {
-                            for (x0, value,) in self.iter_since(since, latest_timestamp) {
-                                f(value, #sort_enode_ty::#rel_ty(x0));
-                            }
-                        }
-                    },
-                )
-            }
+                    }
+                },
+            )
         }
         PrimaryKind::HashMapFd {
             primary_index,
@@ -1087,69 +1056,36 @@ fn codegen_serialize(
             let sort_enode_ty = ident::sort_enode_ty(out_type);
             let index_ident = ident::index_field(&index_to_info[primary_index]);
             let key_idents = key_columns.iter().copied().map(ident::column).collect_vec();
-            if can_subsume {
-                (
-                    quote! {
-                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
-                            for (&(#(#key_idents,)*), &(value, _timestamp, subsumed,)) in self.#index_ident.iter() {
-                                if !subsumed {
-                                    out.push((Enode::#rel_ty(#(#key_idents.into(),)*), value.into()));
-                                }
-                            }
+            (
+                quote! {
+                    fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
+                        for (&(#(#key_idents,)*), &#entry_pat) in self.#index_ident.iter() {
+                            #skip_subsumed
+                            out.push((Enode::#rel_ty(#(#key_idents.into(),)*), value.into()));
                         }
-                    },
-                    quote! {
-                        #[allow(dead_code)]
-                        pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
-                            for (&(#(#key_idents,)*), &(value, _timestamp, subsumed,)) in self.#index_ident.iter() {
-                                if !subsumed {
-                                    f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
-                                }
-                            }
+                    }
+                },
+                quote! {
+                    #[allow(dead_code)]
+                    pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
+                        for (&(#(#key_idents,)*), &#entry_pat) in self.#index_ident.iter() {
+                            #skip_subsumed
+                            f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
                         }
-                        #[allow(dead_code)]
-                        pub fn for_each_enode_since(
-                            &self,
-                            since: TimeStamp,
-                            latest_timestamp: TimeStamp,
-                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
-                        ) {
-                            for (#(#key_idents,)* value,) in self.iter_since(since, latest_timestamp) {
-                                f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
-                            }
+                    }
+                    #[allow(dead_code)]
+                    pub fn for_each_enode_since(
+                        &self,
+                        since: TimeStamp,
+                        latest_timestamp: TimeStamp,
+                        mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                    ) {
+                        for (#(#key_idents,)* value,) in self.iter_since(since, latest_timestamp) {
+                            f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
                         }
-                    },
-                )
-            } else {
-                (
-                    quote! {
-                        fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
-                            for (&(#(#key_idents,)*), &(value, _timestamp,)) in self.#index_ident.iter() {
-                                out.push((Enode::#rel_ty(#(#key_idents.into(),)*), value.into()));
-                            }
-                        }
-                    },
-                    quote! {
-                        #[allow(dead_code)]
-                        pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
-                            for (&(#(#key_idents,)*), &(value, _timestamp,)) in self.#index_ident.iter() {
-                                f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
-                            }
-                        }
-                        #[allow(dead_code)]
-                        pub fn for_each_enode_since(
-                            &self,
-                            since: TimeStamp,
-                            latest_timestamp: TimeStamp,
-                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
-                        ) {
-                            for (#(#key_idents,)* value,) in self.iter_since(since, latest_timestamp) {
-                                f(value, #sort_enode_ty::#rel_ty(#(#key_idents,)*));
-                            }
-                        }
-                    },
-                )
-            }
+                    }
+                },
+            )
         }
         _ => (quote!(), quote!()),
     }

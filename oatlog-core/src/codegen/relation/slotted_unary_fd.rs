@@ -1,14 +1,13 @@
 use crate::{
     codegen::{
-        ident, query,
+        ident,
         relation::{TableConfig, slotted_common::SlottedShared},
     },
-    frontend::primitive::PrimReturnKind,
     ids::{ColumnId, IndexId},
-    lir::{MergeTy, RelationKind},
+    lir::MergeTy,
 };
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::quote;
 use std::collections::BTreeSet;
 
 #[allow(unused_variables)]
@@ -18,56 +17,13 @@ pub(crate) fn codegen(
     merge: &MergeTy,
     val_is_symbolic: bool,
 ) -> TokenStream {
-    let rel = cfg.rel;
-    let theory = cfg.theory;
-    let index_to_info = cfg.index_to_info;
-    let can_subsume = cfg.can_subsume;
-    let can_delete = cfg.can_delete;
-    let extractable = cfg.extractable;
-    let is_analysis_target = cfg.is_analysis_target;
-    let is_analysis_source = cfg.is_analysis_source;
-    let is_aggregate_target = cfg.is_aggregate_target;
-    let is_aggregate_source = cfg.is_aggregate_source;
-    let is_best_source = cfg.is_best_source;
-    let commutative = cfg.commutative;
-    let bound_slots = cfg.bound_slots;
-    let rel_ty = &cfg.rel_ty;
-    let cost = cfg.cost;
-    let ctx_ty = &cfg.ctx_ty;
-    let col_ty = &cfg.col_ty;
-    let all_cols = &cfg.all_cols;
+    let TableConfig { rel, theory, index_to_info, can_subsume, can_delete, is_analysis_target, is_analysis_source, is_aggregate_target, rel_ty, cost, ctx_ty, col_ty, all_cols, .. } = cfg;
+    let (can_subsume, can_delete, is_analysis_target, is_analysis_source, is_aggregate_target, cost) = (*can_subsume, *can_delete, *is_analysis_target, *is_analysis_source, *is_aggregate_target, *cost);
     let sh = SlottedShared::new(cfg);
-    let serde_attr = &sh.serde_attr;
-    let serde_skip = &sh.serde_skip;
-    let secondary_fields = &sh.secondary_fields;
-    let secondary_field_idents = &sh.secondary_field_idents;
-    let secondary_deferred_flags = &sh.secondary_deferred_flags;
-    let secondary_deferred_fns = &sh.secondary_deferred_fns;
-    let secondary_catchup_fns = &sh.secondary_catchup_fns;
-    let secondary_apply_diff_fns = &sh.secondary_apply_diff_fns;
+    let SlottedShared { serde_attr, serde_skip, secondary_fields, secondary_field_idents, secondary_deferred_flags, secondary_deferred_fns, secondary_catchup_fns, secondary_apply_diff_fns, secondary_query_methods, secondary_deferred_methods, uf_num_uprooted_at_latest_retain, max_sym_fields, max_sym_u32, no_fresh_uprooted, update_num_uprooted, reset_num_uprooted, aux, agg_src_reset, agg_src_mark, .. } = &sh;
+    let crate::codegen::relation::CommonAuxFields { analysis_target_field, clear_analysis_target, clone_analysis_target, analysis_source_field, clear_analysis_source, clone_analysis_source, aggregate_source_field, clear_aggregate_source, clone_aggregate_source, aggregate_source_method, set_agg_changed } = aux;
     let bump_sym = |c: ColumnId, expr: TokenStream| SlottedShared::bump_sym(cfg, c, expr);
-    let bump_raw_sym = |c: ColumnId, expr: TokenStream| SlottedShared::bump_raw_sym(cfg, c, expr);
-    let secondary_query_methods = &sh.secondary_query_methods;
-    let secondary_deferred_methods = &sh.secondary_deferred_methods;
-    let uf_num_uprooted_at_latest_retain = &sh.uf_num_uprooted_at_latest_retain;
-    let max_sym_fields = &sh.max_sym_fields;
-    let max_sym_u32 = &sh.max_sym_u32;
-    let no_fresh_uprooted = &sh.no_fresh_uprooted;
-    let update_num_uprooted = &sh.update_num_uprooted;
-    let reset_num_uprooted = &sh.reset_num_uprooted;
-    let analysis_target_field = &sh.aux.analysis_target_field;
-    let clear_analysis_target = &sh.aux.clear_analysis_target;
-    let clone_analysis_target = &sh.aux.clone_analysis_target;
-    let analysis_source_field = &sh.aux.analysis_source_field;
-    let clear_analysis_source = &sh.aux.clear_analysis_source;
-    let clone_analysis_source = &sh.aux.clone_analysis_source;
-    let aggregate_source_field = &sh.aux.aggregate_source_field;
-    let clear_aggregate_source = &sh.aux.clear_aggregate_source;
-    let clone_aggregate_source = &sh.aux.clone_aggregate_source;
-    let aggregate_source_method = &sh.aux.aggregate_source_method;
-    let set_agg_changed = &sh.aux.set_agg_changed;
-    let agg_src_reset = &sh.agg_src_reset;
-    let agg_src_mark = &sh.agg_src_mark;            let k_type = &theory.types[rel.columns[ColumnId(0)]];
+    let bump_raw_sym = |c: ColumnId, expr: TokenStream| SlottedShared::bump_raw_sym(cfg, c, expr);            let k_type = &theory.types[rel.columns[ColumnId(0)]];
             let k_raw_ty = ident::type_raw_ty(k_type);
             let k_col_ty = ident::type_ty(k_type);
             let k_uf = ident::type_uf(k_type);
@@ -85,63 +41,13 @@ pub(crate) fn codegen(
             } else {
                 quote! { x1 }
             };
-            let merge_stmt = match merge {
-                MergeTy::Union => {
-                    let v_uf = ident::type_uf(v_type);
-                    quote! {
-                        let old_val = *y1;
-                        let changed = changed | (old_val != uf.#v_uf.union_mut(&mut x1, y1));
-                    }
-                }
-                MergeTy::Panic => {
-                    if val_is_symbolic {
-                        let v_uf = ident::type_uf(v_type);
-                        quote! {
-                            if *y1 != uf.#v_uf.find(x1) {
-                                panic!("panic merge");
-                            }
-                        }
-                    } else {
-                        quote! {
-                            if *y1 != x1 {
-                                panic!("panic merge");
-                            }
-                        }
-                    }
-                }
-                MergeTy::Lattice { call } => {
-                    let prim_rel = theory.relations[*call].as_ref().unwrap();
-                    let RelationKind::Primitive {
-                        takes_uf,
-                        ctx_kind,
-                        return_kind,
-                        ..
-                    } = prim_rel.kind
-                    else {
-                        panic!("lattice function is not primitive?")
-                    };
-                    let fn_ident = format_ident!("{}", prim_rel.name);
-                    let uf_arg = takes_uf.then(|| quote!(uf));
-                    let inputs = [quote!(*y1), quote!(x1)];
-                    let call_expr = query::prim_call_expr(&fn_ident, uf_arg, ctx_kind, &inputs);
-                    let bind_new = match return_kind {
-                        PrimReturnKind::Iter => {
-                            quote! { let (new_val,) = #call_expr.next().unwrap(); }
-                        }
-                        PrimReturnKind::OptionVal => quote! { let new_val = #call_expr.unwrap(); },
-                        PrimReturnKind::DirectVal => quote! { let new_val = #call_expr; },
-                        PrimReturnKind::TupleVal => quote! { let (new_val,) = #call_expr; },
-                        PrimReturnKind::BoolPred => panic!("predicate cannot be lattice merge"),
-                    };
-                    quote! {
-                        let old_val = *y1;
-                        #bind_new
-                        *y1 = new_val;
-                        x1 = new_val;
-                        let changed = changed | (old_val != new_val);
-                    }
-                }
-            };
+            let merge_stmt = crate::codegen::relation::codegen_merge_stmt_inner(
+                rel,
+                theory,
+                ColumnId(1),
+                merge,
+                None,
+            );
 
             let push_tightened_on_merge = if is_analysis_target {
                 quote! { self.tightened_keys.push(k); }
@@ -154,80 +60,57 @@ pub(crate) fn codegen(
             } else {
                 quote! { (#v_ty, TimeStamp,) }
             };
-            let primary_fields = if can_subsume {
+            let subsume_extra_fields = can_subsume.then(|| {
                 quote! {
-                    fd_vec: Vec<Option<#fd_entry_ty>>,
-                    live_keys: Vec<#k_raw_ty>,
-                    dead_keys: usize,
                     #serde_skip
                     deferred_subsumes: Vec<(#k_col_ty,)>,
                     #serde_skip
                     uprooted_buf: Vec<(#k_raw_ty, #v_ty, bool,)>,
-                    #serde_skip
-                    cp_frames: Vec<(TimeStamp, usize, usize, usize, usize, TimeStamp, usize, usize, bool, (#(#max_sym_u32,)*))>,
-                    #serde_skip
-                    cp_undo_vec: runtime::VecUndoLog<Option<#fd_entry_ty>>,
-                    #serde_skip
-                    cp_undo_all: Vec<(#k_col_ty, #v_ty, TimeStamp,)>,
-                    #serde_skip
-                    cp_saved_live_keys: Option<Vec<#k_raw_ty>>,
-                    #serde_skip
-                    cp_all_rebuilt: bool,
                 }
-            } else {
-                quote! {
-                    fd_vec: Vec<Option<#fd_entry_ty>>,
-                    live_keys: Vec<#k_raw_ty>,
-                    dead_keys: usize,
-                    #serde_skip
-                    cp_frames: Vec<(TimeStamp, usize, usize, usize, usize, TimeStamp, usize, usize, bool, (#(#max_sym_u32,)*))>,
-                    #serde_skip
-                    cp_undo_vec: runtime::VecUndoLog<Option<#fd_entry_ty>>,
-                    #serde_skip
-                    cp_undo_all: Vec<(#k_col_ty, #v_ty, TimeStamp,)>,
-                    #serde_skip
-                    cp_saved_live_keys: Option<Vec<#k_raw_ty>>,
-                    #serde_skip
-                    cp_all_rebuilt: bool,
-                }
+            });
+            let primary_fields = quote! {
+                fd_vec: Vec<Option<#fd_entry_ty>>,
+                live_keys: Vec<#k_raw_ty>,
+                dead_keys: usize,
+                #subsume_extra_fields
+                #serde_skip
+                cp_frames: Vec<(TimeStamp, usize, usize, usize, usize, TimeStamp, usize, usize, bool, (#(#max_sym_u32,)*))>,
+                #serde_skip
+                cp_undo_vec: runtime::VecUndoLog<Option<#fd_entry_ty>>,
+                #serde_skip
+                cp_undo_all: Vec<(#k_col_ty, #v_ty, TimeStamp,)>,
+                #serde_skip
+                cp_saved_live_keys: Option<Vec<#k_raw_ty>>,
+                #serde_skip
+                cp_all_rebuilt: bool,
             };
-            let clear_subsume = if can_subsume {
+            let clear_subsume_only = can_subsume.then(|| {
                 quote! {
                     self.deferred_subsumes.clear();
                     self.uprooted_buf.clear();
-                    self.cp_frames.clear();
-                    self.cp_undo_vec.clear();
-                    self.cp_undo_all.clear();
-                    self.cp_saved_live_keys = None;
-                    self.cp_all_rebuilt = false;
                 }
-            } else {
-                quote! {
-                    self.cp_frames.clear();
-                    self.cp_undo_vec.clear();
-                    self.cp_undo_all.clear();
-                    self.cp_saved_live_keys = None;
-                    self.cp_all_rebuilt = false;
-                }
+            });
+            let clear_subsume = quote! {
+                #clear_subsume_only
+                self.cp_frames.clear();
+                self.cp_undo_vec.clear();
+                self.cp_undo_all.clear();
+                self.cp_saved_live_keys = None;
+                self.cp_all_rebuilt = false;
             };
-            let clone_subsume = if can_subsume {
+            let clone_subsume_only = can_subsume.then(|| {
                 quote! {
                     deferred_subsumes: self.deferred_subsumes.clone(),
                     uprooted_buf: self.uprooted_buf.clone(),
-                    cp_frames: Vec::new(),
-                    cp_undo_vec: runtime::VecUndoLog::default(),
-                    cp_undo_all: Vec::new(),
-                    cp_saved_live_keys: None,
-                    cp_all_rebuilt: false,
                 }
-            } else {
-                quote! {
-                    cp_frames: Vec::new(),
-                    cp_undo_vec: runtime::VecUndoLog::default(),
-                    cp_undo_all: Vec::new(),
-                    cp_saved_live_keys: None,
-                    cp_all_rebuilt: false,
-                }
+            });
+            let clone_subsume = quote! {
+                #clone_subsume_only
+                cp_frames: Vec::new(),
+                cp_undo_vec: runtime::VecUndoLog::default(),
+                cp_undo_all: Vec::new(),
+                cp_saved_live_keys: None,
+                cp_all_rebuilt: false,
             };
 
             let occ_pat = if can_subsume {

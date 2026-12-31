@@ -124,103 +124,79 @@ pub(crate) fn codegen_update(
                 quote! {}
             };
 
-            let update_begin = if can_subsume {
-                quote! {
-                    for &(x0, mut x1) in insertions {
-                        let k = uf.#k_uf.find(x0);
-                        let __canon_key = (k,);
-                        let k_idx = k.0 as usize;
-                        if k_idx >= self.fd_vec.len() {
-                            self.fd_vec.resize(k_idx + 1, None);
-                        }
-                        let mut __check_revive = false;
-                        if let Some((y1, timestamp, subsumed,)) = &mut self.fd_vec[k_idx] {
-                            let changed = false;
-                            #merge_stmt
-                            if changed {
-                                #bump_y1
-                                #push_best_parent_occ
-                                *timestamp = latest_timestamp;
-                                self.dirty = true;
-                                self.all_needs_rebuild = true;
-                                #push_tightened_on_merge
-                                if !*subsumed {
-                                    #push_source_occupied
-                                }
-                            }
+            let (revive_init, occ_pat_begin, occ_push_source, occ_check_revive, revive_block) =
+                if can_subsume {
+                    (
+                        quote! { let mut __check_revive = false; },
+                        quote! { (y1, timestamp, subsumed,) },
+                        quote! { if !*subsumed { #push_source_occupied } },
+                        quote! {
                             if *subsumed && x0 != k && uf.#k_uf.num_uprooted() > 0 {
                                 __check_revive = true;
                             }
-                        } else {
-                            let v = #find_v;
-                            #register_vacant_explain
-                            #bump_k
-                            #bump_v
-                            self.fd_vec[k_idx] = Some((v, latest_timestamp, false,));
-                            self.live_keys.push(k);
-                            #push_best_parent_vacant
-                            if !self.all_needs_rebuild {
-                                self.new.push((k, v));
-                            }
-                            #push_source_vacant
-                            self.dirty = true;
-                        }
-                        if __check_revive {
-                            let __raw_subsumed = self
-                                .fd_vec
-                                .get(x0.0 as usize)
-                                .copied()
-                                .flatten()
-                                .is_some_and(|(_, _, s,)| s);
-                            if !__raw_subsumed {
-                                if let Some((y1, timestamp, subsumed,)) = &mut self.fd_vec[k_idx] {
-                                    *subsumed = false;
-                                    *timestamp = latest_timestamp;
-                                    self.dirty = true;
-                                    self.all_needs_rebuild = true;
-                                    let __revived_val = *y1;
-                                    #push_source_revived
+                        },
+                        quote! {
+                            if __check_revive {
+                                let __raw_subsumed = self
+                                    .fd_vec
+                                    .get(x0.0 as usize)
+                                    .copied()
+                                    .flatten()
+                                    .is_some_and(|(_, _, s,)| s);
+                                if !__raw_subsumed {
+                                    if let Some((y1, timestamp, subsumed,)) = &mut self.fd_vec[k_idx] {
+                                        *subsumed = false;
+                                        *timestamp = latest_timestamp;
+                                        self.dirty = true;
+                                        self.all_needs_rebuild = true;
+                                        let __revived_val = *y1;
+                                        #push_source_revived
+                                    }
                                 }
                             }
-                        }
+                        },
+                    )
+                } else {
+                    (quote! {}, occ_pat.clone(), push_source_occupied.clone(), quote! {}, quote! {})
+                };
+
+            let update_begin = quote! {
+                for &(x0, mut x1) in insertions {
+                    let k = uf.#k_uf.find(x0);
+                    let __canon_key = (k,);
+                    let k_idx = k.0 as usize;
+                    if k_idx >= self.fd_vec.len() {
+                        self.fd_vec.resize(k_idx + 1, None);
                     }
-                }
-            } else {
-                quote! {
-                    for &(x0, mut x1) in insertions {
-                        let k = uf.#k_uf.find(x0);
-                        let __canon_key = (k,);
-                        let k_idx = k.0 as usize;
-                        if k_idx >= self.fd_vec.len() {
-                            self.fd_vec.resize(k_idx + 1, None);
-                        }
-                        if let Some(#occ_pat) = &mut self.fd_vec[k_idx] {
-                            let changed = false;
-                            #merge_stmt
-                            if changed {
-                                #bump_y1
-                                #push_best_parent_occ
-                                *timestamp = latest_timestamp;
-                                self.dirty = true;
-                                self.all_needs_rebuild = true;
-                                #push_tightened_on_merge
-                                #push_source_occupied
-                            }
-                        } else {
-                            let v = #find_v;
-                            #register_vacant_explain
-                            #bump_k
-                            #bump_v
-                            self.fd_vec[k_idx] = Some(#vac_val);
-                            self.live_keys.push(k);
-                            #push_best_parent_vacant
-                            if !self.all_needs_rebuild {
-                                self.new.push((k, v));
-                            }
-                            #push_source_vacant
+                    #revive_init
+                    if let Some(#occ_pat_begin) = &mut self.fd_vec[k_idx] {
+                        let changed = false;
+                        #merge_stmt
+                        if changed {
+                            #bump_y1
+                            #push_best_parent_occ
+                            *timestamp = latest_timestamp;
                             self.dirty = true;
+                            self.all_needs_rebuild = true;
+                            #push_tightened_on_merge
+                            #occ_push_source
                         }
+                        #occ_check_revive
+                    } else {
+                        let v = #find_v;
+                        #register_vacant_explain
+                        #bump_k
+                        #bump_v
+                        self.fd_vec[k_idx] = Some(#vac_val);
+                        self.live_keys.push(k);
+                        #push_best_parent_vacant
+                        if !self.all_needs_rebuild {
+                            self.new.push((k, v));
+                        }
+                        #push_source_vacant
+                        self.dirty = true;
                     }
+                    #revive_block
                 }
             };
 
@@ -647,39 +623,24 @@ pub(crate) fn codegen_update(
                             .is_some()
                     }
                 };
-                let enode_of_root = if can_subsume {
-                    quote! {
-                        for (x0,) in self.child_parents.iter(root.0) {
-                            if let Some((value, _ts, false,)) = self.fd_vec.get(x0.0 as usize).copied().flatten() {
-                                if uf.#v_uf.find_imm(value) == root {
-                                    f(value, #sort_enode_ty::#rel_enode_ty(x0));
-                                }
-                            }
-                        }
-                    }
+                let live_pat = if can_subsume {
+                    quote! { (value, _ts, false,) }
                 } else {
-                    quote! {
-                        for (x0,) in self.child_parents.iter(root.0) {
-                            if let Some((value, _ts,)) = self.fd_vec.get(x0.0 as usize).copied().flatten() {
-                                if uf.#v_uf.find_imm(value) == root {
-                                    f(value, #sort_enode_ty::#rel_enode_ty(x0));
-                                }
+                    quote! { (value, _ts,) }
+                };
+                let enode_of_root = quote! {
+                    for (x0,) in self.child_parents.iter(root.0) {
+                        if let Some(#live_pat) = self.fd_vec.get(x0.0 as usize).copied().flatten() {
+                            if uf.#v_uf.find_imm(value) == root {
+                                f(value, #sort_enode_ty::#rel_enode_ty(x0));
                             }
                         }
                     }
                 };
                 let parent_of_child = if same_sort {
-                    if can_subsume {
-                        quote! {
-                            if let Some((value, _ts, false,)) = self.fd_vec.get(child_raw as usize).copied().flatten() {
-                                f(uf.#v_uf.find_imm(value));
-                            }
-                        }
-                    } else {
-                        quote! {
-                            if let Some((value, _ts,)) = self.fd_vec.get(child_raw as usize).copied().flatten() {
-                                f(uf.#v_uf.find_imm(value));
-                            }
+                    quote! {
+                        if let Some(#live_pat) = self.fd_vec.get(child_raw as usize).copied().flatten() {
+                            f(uf.#v_uf.find_imm(value));
                         }
                     }
                 } else {

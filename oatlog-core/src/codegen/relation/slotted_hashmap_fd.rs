@@ -23,57 +23,12 @@ pub(crate) fn codegen(
     key_columns: &BTreeSet<ColumnId>,
     value_columns: &BTreeMap<ColumnId, MergeTy>,
 ) -> TokenStream {
-    let rel = cfg.rel;
-    let theory = cfg.theory;
-    let index_to_info = cfg.index_to_info;
-    let can_subsume = cfg.can_subsume;
-    let can_delete = cfg.can_delete;
-    let extractable = cfg.extractable;
-    let is_analysis_target = cfg.is_analysis_target;
-    let is_analysis_source = cfg.is_analysis_source;
-    let is_aggregate_target = cfg.is_aggregate_target;
-    let is_aggregate_source = cfg.is_aggregate_source;
-    let is_best_source = cfg.is_best_source;
-    let commutative = cfg.commutative;
-    let bound_slots = cfg.bound_slots;
-    let rel_ty = &cfg.rel_ty;
-    let cost = cfg.cost;
-    let ctx_ty = &cfg.ctx_ty;
-    let col_ty = &cfg.col_ty;
-    let all_cols = &cfg.all_cols;
+    let TableConfig { rel, theory, index_to_info, can_subsume, can_delete, extractable, is_analysis_source, is_aggregate_target, is_best_source, commutative, bound_slots, rel_ty, cost, ctx_ty, col_ty, all_cols, .. } = cfg;
+    let (can_subsume, can_delete, extractable, is_analysis_source, is_aggregate_target, is_best_source, commutative, cost) = (*can_subsume, *can_delete, *extractable, *is_analysis_source, *is_aggregate_target, *is_best_source, *commutative, *cost);
     let sh = SlottedShared::new(cfg);
-    let serde_attr = &sh.serde_attr;
-    let serde_skip = &sh.serde_skip;
-    let serde_map = &sh.serde_map;
-    let rel_enode_ty = &sh.rel_enode_ty;
-    let secondary_fields = &sh.secondary_fields;
-    let secondary_field_idents = &sh.secondary_field_idents;
-    let secondary_deferred_flags = &sh.secondary_deferred_flags;
-    let secondary_deferred_fns = &sh.secondary_deferred_fns;
-    let secondary_catchup_fns = &sh.secondary_catchup_fns;
-    let secondary_apply_diff_fns = &sh.secondary_apply_diff_fns;
-    let bump_sym = |c: ColumnId, expr: TokenStream| SlottedShared::bump_sym(cfg, c, expr);
-    let secondary_query_methods = &sh.secondary_query_methods;
-    let secondary_deferred_methods = &sh.secondary_deferred_methods;
-    let uf_num_uprooted_at_latest_retain = &sh.uf_num_uprooted_at_latest_retain;
-    let max_sym_fields = &sh.max_sym_fields;
-    let max_sym_u32 = &sh.max_sym_u32;
-    let no_fresh_uprooted = &sh.no_fresh_uprooted;
-    let update_num_uprooted = &sh.update_num_uprooted;
-    let reset_num_uprooted = &sh.reset_num_uprooted;
-    let analysis_target_field = &sh.aux.analysis_target_field;
-    let clear_analysis_target = &sh.aux.clear_analysis_target;
-    let clone_analysis_target = &sh.aux.clone_analysis_target;
-    let analysis_source_field = &sh.aux.analysis_source_field;
-    let clear_analysis_source = &sh.aux.clear_analysis_source;
-    let clone_analysis_source = &sh.aux.clone_analysis_source;
-    let aggregate_source_field = &sh.aux.aggregate_source_field;
-    let clear_aggregate_source = &sh.aux.clear_aggregate_source;
-    let clone_aggregate_source = &sh.aux.clone_aggregate_source;
-    let aggregate_source_method = &sh.aux.aggregate_source_method;
-    let set_agg_changed = &sh.aux.set_agg_changed;
-    let agg_src_reset = &sh.agg_src_reset;
-    let agg_src_mark = &sh.agg_src_mark;            let field_ident = ident::index_field(&index_to_info[primary_index]);
+    let SlottedShared { serde_attr, serde_skip, serde_map, rel_enode_ty, secondary_fields, secondary_field_idents, secondary_deferred_flags, secondary_deferred_fns, secondary_catchup_fns, secondary_apply_diff_fns, secondary_query_methods, secondary_deferred_methods, uf_num_uprooted_at_latest_retain, max_sym_fields, max_sym_u32, no_fresh_uprooted, update_num_uprooted, reset_num_uprooted, aux, agg_src_reset, agg_src_mark } = &sh;
+    let crate::codegen::relation::CommonAuxFields { analysis_target_field, clear_analysis_target, clone_analysis_target, analysis_source_field, clear_analysis_source, clone_analysis_source, aggregate_source_field, clear_aggregate_source, clone_aggregate_source, aggregate_source_method, set_agg_changed } = aux;
+    let bump_sym = |c: ColumnId, expr: TokenStream| SlottedShared::bump_sym(cfg, c, expr);            let field_ident = ident::index_field(&index_to_info[primary_index]);
             let key_ident = key_columns.iter().copied().map(ident::column).collect_vec();
             let key_ty = key_columns
                 .iter()
@@ -444,80 +399,57 @@ pub(crate) fn codegen(
                 } else {
                     (quote! {}, quote! {}, quote! {})
                 };
-            let primary_fields = if can_subsume {
+            let subsume_extra_fields = can_subsume.then(|| {
                 quote! {
-                    #serde_map
-                    #field_ident: runtime::HashMap<(#(#key_ty,)*), #hm_entry_ty>,
-                    #child_parents_field
                     #serde_skip
                     deferred_subsumes: Vec<(#(#key_ty,)*)>,
                     #serde_skip
                     uprooted_buf: Vec<(<Self as Relation>::Row, bool,)>,
-                    #serde_skip
-                    cp_frames: Vec<(TimeStamp, usize, TimeStamp, usize, usize, usize, bool, (#(#max_sym_u32,)*))>,
-                    #serde_skip
-                    cp_undo_map: runtime::MapUndoLog<(#(#key_ty,)*), #hm_entry_ty>,
-                    #serde_skip
-                    cp_undo_all: Vec<(#(#col_ty,)* TimeStamp,)>,
-                    #serde_skip
-                    cp_undo_replaced: Vec<((#(#col_ty,)* TimeStamp,), (#(#col_ty,)* TimeStamp,))>,
-                    #serde_skip
-                    cp_all_rebuilt: bool,
                 }
-            } else {
-                quote! {
-                    #serde_map
-                    #field_ident: runtime::HashMap<(#(#key_ty,)*), #hm_entry_ty>,
-                    #child_parents_field
-                    #serde_skip
-                    cp_frames: Vec<(TimeStamp, usize, TimeStamp, usize, usize, usize, bool, (#(#max_sym_u32,)*))>,
-                    #serde_skip
-                    cp_undo_map: runtime::MapUndoLog<(#(#key_ty,)*), #hm_entry_ty>,
-                    #serde_skip
-                    cp_undo_all: Vec<(#(#col_ty,)* TimeStamp,)>,
-                    #serde_skip
-                    cp_undo_replaced: Vec<((#(#col_ty,)* TimeStamp,), (#(#col_ty,)* TimeStamp,))>,
-                    #serde_skip
-                    cp_all_rebuilt: bool,
-                }
+            });
+            let primary_fields = quote! {
+                #serde_map
+                #field_ident: runtime::HashMap<(#(#key_ty,)*), #hm_entry_ty>,
+                #child_parents_field
+                #subsume_extra_fields
+                #serde_skip
+                cp_frames: Vec<(TimeStamp, usize, TimeStamp, usize, usize, usize, bool, (#(#max_sym_u32,)*))>,
+                #serde_skip
+                cp_undo_map: runtime::MapUndoLog<(#(#key_ty,)*), #hm_entry_ty>,
+                #serde_skip
+                cp_undo_all: Vec<(#(#col_ty,)* TimeStamp,)>,
+                #serde_skip
+                cp_undo_replaced: Vec<((#(#col_ty,)* TimeStamp,), (#(#col_ty,)* TimeStamp,))>,
+                #serde_skip
+                cp_all_rebuilt: bool,
             };
-            let clear_subsume = if can_subsume {
+            let clear_subsume_only = can_subsume.then(|| {
                 quote! {
                     self.deferred_subsumes.clear();
                     self.uprooted_buf.clear();
-                    self.cp_frames.clear();
-                    self.cp_undo_map.clear();
-                    self.cp_undo_all.clear();
-                    self.cp_undo_replaced.clear();
-                    self.cp_all_rebuilt = false;
                 }
-            } else {
-                quote! {
-                    self.cp_frames.clear();
-                    self.cp_undo_map.clear();
-                    self.cp_undo_all.clear();
-                    self.cp_undo_replaced.clear();
-                    self.cp_all_rebuilt = false;
-                }
+            });
+            let clear_subsume = quote! {
+                #clear_subsume_only
+                self.cp_frames.clear();
+                self.cp_undo_map.clear();
+                self.cp_undo_all.clear();
+                self.cp_undo_replaced.clear();
+                self.cp_all_rebuilt = false;
             };
-            let clone_subsume = if can_subsume {
+            let clone_subsume_only = can_subsume.then(|| {
                 quote! {
                     deferred_subsumes: self.deferred_subsumes.clone(),
                     uprooted_buf: self.uprooted_buf.clone(),
-                    cp_frames: Vec::new(),
-                    cp_undo_map: runtime::MapUndoLog::default(),
-                    cp_undo_all: Vec::new(),
-                    cp_undo_replaced: Vec::new(),
-                    cp_all_rebuilt: false,
                 }
-            } else {
-                quote! {
-                    cp_frames: Vec::new(),
-                    cp_undo_map: runtime::MapUndoLog::default(),
-                    cp_undo_all: Vec::new(),
-                    cp_undo_replaced: Vec::new(),
-                    cp_all_rebuilt: false,
-                }
+            });
+            let clone_subsume = quote! {
+                #clone_subsume_only
+                cp_frames: Vec::new(),
+                cp_undo_map: runtime::MapUndoLog::default(),
+                cp_undo_all: Vec::new(),
+                cp_undo_replaced: Vec::new(),
+                cp_all_rebuilt: false,
             };
 
             let key_has_fresh_uproots = {
@@ -533,55 +465,30 @@ pub(crate) fn codegen(
                 quote! { (false #(|| uf.#ufs.num_uprooted() > 0)*) }
             };
 
-            let update_begin_impl = if can_subsume {
-                quote! {
-                    for &(#(mut #columns,)*) in insertions {
-                        let __raw_key = (#(#key_ident,)*);
-                        let (_num_pub, __shape_map, __canon_key) = Self::normalize_keys(__raw_key, uf);
-                        let (#(#key_ident,)*) = __canon_key;
-                        let mut __check_revive = false;
-                        match self.#field_ident.entry(__canon_key) {
-                            runtime::HashMapEntry::Occupied(mut entry) => {
-                                let __cp_old = *entry.get();
-                                let (#(#val_y,)* timestamp, subsumed,) = entry.get_mut();
-                                let changed = false;
-                                #merge_stmts
-                                if changed {
-                                    if !self.cp_frames.is_empty() {
-                                        self.cp_undo_map.push((__canon_key, Some(__cp_old)));
-                                    }
-                                    #bump_occupied_vals
-                                    let __old_ts = *timestamp;
-                                    if self.dirty_since_ts.0 == 0 || __old_ts.0 < self.dirty_since_ts.0 {
-                                        self.dirty_since_ts = __old_ts;
-                                    }
-                                    *timestamp = latest_timestamp;
-                                    self.dirty = true;
-                                    self.all_needs_rebuild = true;
-                                    let (#(#value_ident,)*) = (#(*#val_y,)*);
-                                    #push_out_parent_occupied
-                                    if !*subsumed {
-                                        self.new.push((#(#columns,)*));
-                                        #push_source_occupied
-                                    }
-                                }
-                                if *subsumed && __raw_key != __canon_key && #key_has_fresh_uproots {
-                                    __check_revive = true;
-                                }
-                            }
-                            runtime::HashMapEntry::Vacant(entry) => {
-                                #(#project_vacant_vals)*
-                                entry.insert((#(#value_ident,)* latest_timestamp, false,));
-                                if !self.cp_frames.is_empty() {
-                                    self.cp_undo_map.push((__canon_key, None));
-                                }
-                                #push_child_parents
-                                #bump_vacant_all
-                                self.new.push((#(#columns,)*));
-                                #push_source_vacant
-                                self.dirty = true;
-                            }
+            let (
+                revive_init,
+                occ_pat_begin,
+                occ_push_new,
+                occ_check_revive,
+                vacant_entry,
+                revive_block,
+            ) = if can_subsume {
+                (
+                    quote! { let mut __check_revive = false; },
+                    quote! { (#(#val_y,)* timestamp, subsumed,) },
+                    quote! {
+                        if !*subsumed {
+                            self.new.push((#(#columns,)*));
+                            #push_source_occupied
                         }
+                    },
+                    quote! {
+                        if *subsumed && __raw_key != __canon_key && #key_has_fresh_uproots {
+                            __check_revive = true;
+                        }
+                    },
+                    quote! { (#(#value_ident,)* latest_timestamp, false,) },
+                    quote! {
                         if __check_revive {
                             let __raw_subsumed = self
                                 .#field_ident
@@ -608,51 +515,66 @@ pub(crate) fn codegen(
                                 }
                             }
                         }
-                    }
-                }
+                    },
+                )
             } else {
-                quote! {
-                    for &(#(mut #columns,)*) in insertions {
-                        let (_num_pub, __shape_map, __canon_key) = Self::normalize_keys((#(#key_ident,)*), uf);
-                        let (#(#key_ident,)*) = __canon_key;
-                        match self.#field_ident.entry(__canon_key) {
-                            runtime::HashMapEntry::Occupied(mut entry) => {
-                                let __cp_old = *entry.get();
-                                let (#(#val_y,)* timestamp,) = entry.get_mut();
-                                let changed = false;
-                                #merge_stmts
-                                if changed {
-                                    if !self.cp_frames.is_empty() {
-                                        self.cp_undo_map.push((__canon_key, Some(__cp_old)));
-                                    }
-                                    #bump_occupied_vals
-                                    let __old_ts = *timestamp;
-                                    if self.dirty_since_ts.0 == 0 || __old_ts.0 < self.dirty_since_ts.0 {
-                                        self.dirty_since_ts = __old_ts;
-                                    }
-                                    *timestamp = latest_timestamp;
-                                    self.dirty = true;
-                                    self.all_needs_rebuild = true;
-                                    let (#(#value_ident,)*) = (#(*#val_y,)*);
-                                    #push_out_parent_occupied
-                                    self.new.push((#(#columns,)*));
-                                    #push_source_occupied
-                                }
-                            }
-                            runtime::HashMapEntry::Vacant(entry) => {
-                                #(#project_vacant_vals)*
-                                entry.insert((#(#value_ident,)* latest_timestamp,));
+                (
+                    quote! {},
+                    quote! { (#(#val_y,)* timestamp,) },
+                    quote! {
+                        self.new.push((#(#columns,)*));
+                        #push_source_occupied
+                    },
+                    quote! {},
+                    quote! { (#(#value_ident,)* latest_timestamp,) },
+                    quote! {},
+                )
+            };
+
+            let update_begin_impl = quote! {
+                for &(#(mut #columns,)*) in insertions {
+                    let __raw_key = (#(#key_ident,)*);
+                    let (_num_pub, __shape_map, __canon_key) = Self::normalize_keys(__raw_key, uf);
+                    let (#(#key_ident,)*) = __canon_key;
+                    #revive_init
+                    match self.#field_ident.entry(__canon_key) {
+                        runtime::HashMapEntry::Occupied(mut entry) => {
+                            let __cp_old = *entry.get();
+                            let #occ_pat_begin = entry.get_mut();
+                            let changed = false;
+                            #merge_stmts
+                            if changed {
                                 if !self.cp_frames.is_empty() {
-                                    self.cp_undo_map.push((__canon_key, None));
+                                    self.cp_undo_map.push((__canon_key, Some(__cp_old)));
                                 }
-                                #push_child_parents
-                                #bump_vacant_all
-                                self.new.push((#(#columns,)*));
-                                #push_source_vacant
+                                #bump_occupied_vals
+                                let __old_ts = *timestamp;
+                                if self.dirty_since_ts.0 == 0 || __old_ts.0 < self.dirty_since_ts.0 {
+                                    self.dirty_since_ts = __old_ts;
+                                }
+                                *timestamp = latest_timestamp;
                                 self.dirty = true;
+                                self.all_needs_rebuild = true;
+                                let (#(#value_ident,)*) = (#(*#val_y,)*);
+                                #push_out_parent_occupied
+                                #occ_push_new
                             }
+                            #occ_check_revive
+                        }
+                        runtime::HashMapEntry::Vacant(entry) => {
+                            #(#project_vacant_vals)*
+                            entry.insert(#vacant_entry);
+                            if !self.cp_frames.is_empty() {
+                                self.cp_undo_map.push((__canon_key, None));
+                            }
+                            #push_child_parents
+                            #bump_vacant_all
+                            self.new.push((#(#columns,)*));
+                            #push_source_vacant
+                            self.dirty = true;
                         }
                     }
+                    #revive_block
                 }
             };
 
@@ -708,6 +630,64 @@ pub(crate) fn codegen(
                 .reduce(|a, b| quote! { #a & #b })
                 .unwrap_or(quote! { true });
 
+            let (
+                uproot_entry_pat,
+                uproot_removed_pat,
+                uproot_push_source,
+                uproot_record_removed,
+                uproot_record_retained,
+            ) = if can_subsume {
+                (
+                    quote! { (#(#val_y,)* __row_ts, subsumed,) },
+                    quote! { (#(#value_ident,)* __row_ts, subsumed,) },
+                    quote! { if !*subsumed { #push_source_occupied } },
+                    quote! { self.uprooted_buf.push(((#(#columns,)*), subsumed,)); },
+                    quote! { self.uprooted_buf.push(((#(#columns,)*), *subsumed,)); },
+                )
+            } else {
+                (
+                    quote! { (#(#val_y,)* __row_ts,) },
+                    quote! { (#(#value_ident,)* __row_ts,) },
+                    push_source_occupied.clone(),
+                    quote! { insertions.push((#(#columns,)*)); },
+                    quote! { insertions.push((#(#columns,)*)); },
+                )
+            };
+
+            let slow_uproot_scan = quote! {
+                let __cp_active = !self.cp_frames.is_empty();
+                let __cp_undo_map = &mut self.cp_undo_map;
+                self.#field_ident.retain(|&(#(#key_ident,)*), __entry_ref| {
+                    let __cp_old = *__entry_ref;
+                    let #uproot_entry_pat = __entry_ref;
+                    if #keys_are_canon {
+                        if !(#vals_canon_check) {
+                            if __cp_active {
+                                __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
+                            }
+                            __any_val_uprooted = true;
+                            if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
+                                __min_dirty_ts = *__row_ts;
+                            }
+                            let (#(#value_ident,)*) = (#(*#val_y,)*);
+                            #record_val_uproot_parent
+                            #uproot_push_source
+                        }
+                        true
+                    } else {
+                        if __cp_active {
+                            __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
+                        }
+                        if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
+                            __min_dirty_ts = *__row_ts;
+                        }
+                        let (#(#value_ident,)*) = (#(*#val_y,)*);
+                        #uproot_record_retained
+                        false
+                    }
+                });
+            };
+
             let fast_uproot_scan = if let Some((out_col, true)) = parent_index_out_col {
                 let out_ty_id = rel.columns[out_col];
                 let out_uf = ident::type_uf(&theory.types[out_ty_id]);
@@ -718,234 +698,50 @@ pub(crate) fn codegen(
                     .filter(|&&ty| ty != out_ty_id && theory.types[ty].is_eclass())
                     .map(|&ty| ident::type_uf(&theory.types[ty]))
                     .collect();
-                let (fast_body, slow_body) = if can_subsume {
-                    (
-                        quote! {
-                            let __tick_len = uf.#out_uf.tick_uprooted().len();
-                            for __ti in 0..__tick_len {
-                                let __raw_u = uf.#out_uf.tick_uprooted()[__ti];
-                                for __key in self.child_parents.iter(__raw_u) {
-                                    let (#(#key_ident,)*) = __key;
-                                    if #keys_are_canon {
-                                        if let Some(__entry_ref) = self.#field_ident.get_mut(&__key) {
-                                            let __cp_old = *__entry_ref;
-                                            let (#(#val_y,)* __row_ts, subsumed,) = __entry_ref;
-                                            if !(#vals_canon_check) {
-                                                if !self.cp_frames.is_empty() {
-                                                    self.cp_undo_map.push((__key, Some(__cp_old)));
-                                                }
-                                                __any_val_uprooted = true;
-                                                if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
-                                                    __min_dirty_ts = *__row_ts;
-                                                }
-                                                let (#(#value_ident,)*) = (#(*#val_y,)*);
-                                                #record_val_uproot_parent
-                                                if !*subsumed {
-                                                    #push_source_occupied
-                                                }
-                                            }
-                                        }
-                                    } else if let Some(__removed_val) = self.#field_ident.remove(&__key) {
-                                        if !self.cp_frames.is_empty() {
-                                            self.cp_undo_map.push((__key, Some(__removed_val)));
-                                        }
-                                        let (#(#value_ident,)* __row_ts, subsumed,) = __removed_val;
-                                        if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
-                                            __min_dirty_ts = __row_ts;
-                                        }
-                                        self.uprooted_buf.push(((#(#columns,)*), subsumed,));
-                                    }
-                                }
-                            }
-                        },
-                        quote! {
-                            let __cp_active = !self.cp_frames.is_empty();
-                            let __cp_undo_map = &mut self.cp_undo_map;
-                            self.#field_ident.retain(|&(#(#key_ident,)*), __entry_ref| {
-                                let __cp_old = *__entry_ref;
-                                let (#(#val_y,)* __row_ts, subsumed,) = __entry_ref;
-                                if #keys_are_canon {
-                                    if !(#vals_canon_check) {
-                                        if __cp_active {
-                                            __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
-                                        }
-                                        __any_val_uprooted = true;
-                                        if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
-                                            __min_dirty_ts = *__row_ts;
-                                        }
-                                        let (#(#value_ident,)*) = (#(*#val_y,)*);
-                                        #record_val_uproot_parent
-                                        if !*subsumed {
-                                            #push_source_occupied
-                                        }
-                                    }
-                                    true
-                                } else {
-                                    if __cp_active {
-                                        __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
-                                    }
-                                    if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
-                                        __min_dirty_ts = *__row_ts;
-                                    }
-                                    let (#(#value_ident,)*) = (#(*#val_y,)*);
-                                    self.uprooted_buf.push(((#(#columns,)*), *subsumed,));
-                                    false
-                                }
-                            });
-                        },
-                    )
-                } else {
-                    (
-                        quote! {
-                            let __tick_len = uf.#out_uf.tick_uprooted().len();
-                            for __ti in 0..__tick_len {
-                                let __raw_u = uf.#out_uf.tick_uprooted()[__ti];
-                                for __key in self.child_parents.iter(__raw_u) {
-                                    let (#(#key_ident,)*) = __key;
-                                    if #keys_are_canon {
-                                        if let Some(__entry_ref) = self.#field_ident.get_mut(&__key) {
-                                            let __cp_old = *__entry_ref;
-                                            let (#(#val_y,)* __row_ts,) = __entry_ref;
-                                            if !(#vals_canon_check) {
-                                                if !self.cp_frames.is_empty() {
-                                                    self.cp_undo_map.push((__key, Some(__cp_old)));
-                                                }
-                                                __any_val_uprooted = true;
-                                                if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
-                                                    __min_dirty_ts = *__row_ts;
-                                                }
-                                                let (#(#value_ident,)*) = (#(*#val_y,)*);
-                                                #record_val_uproot_parent
-                                                #push_source_occupied
-                                            }
-                                        }
-                                    } else if let Some(__removed_val) = self.#field_ident.remove(&__key) {
-                                        if !self.cp_frames.is_empty() {
-                                            self.cp_undo_map.push((__key, Some(__removed_val)));
-                                        }
-                                        let (#(#value_ident,)* __row_ts,) = __removed_val;
-                                        if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
-                                            __min_dirty_ts = __row_ts;
-                                        }
-                                        insertions.push((#(#columns,)*));
-                                    }
-                                }
-                            }
-                        },
-                        quote! {
-                            let __cp_active = !self.cp_frames.is_empty();
-                            let __cp_undo_map = &mut self.cp_undo_map;
-                            self.#field_ident.retain(|&(#(#key_ident,)*), __entry_ref| {
-                                let __cp_old = *__entry_ref;
-                                let (#(#val_y,)* __row_ts,) = __entry_ref;
-                                if #keys_are_canon {
-                                    if !(#vals_canon_check) {
-                                        if __cp_active {
-                                            __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
-                                        }
-                                        __any_val_uprooted = true;
-                                        if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
-                                            __min_dirty_ts = *__row_ts;
-                                        }
-                                        let (#(#value_ident,)*) = (#(*#val_y,)*);
-                                        #record_val_uproot_parent
-                                        #push_source_occupied
-                                    }
-                                    true
-                                } else {
-                                    if __cp_active {
-                                        __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
-                                    }
-                                    if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
-                                        __min_dirty_ts = *__row_ts;
-                                    }
-                                    let (#(#value_ident,)*) = (#(*#val_y,)*);
-                                    insertions.push((#(#columns,)*));
-                                    false
-                                }
-                            });
-                        },
-                    )
-                };
                 quote! {
                     if (true #(&& uf.#other_ufs.num_uprooted() == 0)*)
                         && uf.#out_uf.tick_uprooted().len().saturating_mul(8) < self.#field_ident.len()
                     {
-                        #fast_body
+                        let __tick_len = uf.#out_uf.tick_uprooted().len();
+                        for __ti in 0..__tick_len {
+                            let __raw_u = uf.#out_uf.tick_uprooted()[__ti];
+                            for __key in self.child_parents.iter(__raw_u) {
+                                let (#(#key_ident,)*) = __key;
+                                if #keys_are_canon {
+                                    if let Some(__entry_ref) = self.#field_ident.get_mut(&__key) {
+                                        let __cp_old = *__entry_ref;
+                                        let #uproot_entry_pat = __entry_ref;
+                                        if !(#vals_canon_check) {
+                                            if !self.cp_frames.is_empty() {
+                                                self.cp_undo_map.push((__key, Some(__cp_old)));
+                                            }
+                                            __any_val_uprooted = true;
+                                            if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
+                                                __min_dirty_ts = *__row_ts;
+                                            }
+                                            let (#(#value_ident,)*) = (#(*#val_y,)*);
+                                            #record_val_uproot_parent
+                                            #uproot_push_source
+                                        }
+                                    }
+                                } else if let Some(__removed_val) = self.#field_ident.remove(&__key) {
+                                    if !self.cp_frames.is_empty() {
+                                        self.cp_undo_map.push((__key, Some(__removed_val)));
+                                    }
+                                    let #uproot_removed_pat = __removed_val;
+                                    if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
+                                        __min_dirty_ts = __row_ts;
+                                    }
+                                    #uproot_record_removed
+                                }
+                            }
+                        }
                     } else {
-                        #slow_body
+                        #slow_uproot_scan
                     }
                 }
-            } else if can_subsume {
-                quote! {
-                    let __cp_active = !self.cp_frames.is_empty();
-                    let __cp_undo_map = &mut self.cp_undo_map;
-                    self.#field_ident.retain(|&(#(#key_ident,)*), __entry_ref| {
-                        let __cp_old = *__entry_ref;
-                        let (#(#val_y,)* __row_ts, subsumed,) = __entry_ref;
-                        if #keys_are_canon {
-                            if !(#vals_canon_check) {
-                                if __cp_active {
-                                    __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
-                                }
-                                __any_val_uprooted = true;
-                                if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
-                                    __min_dirty_ts = *__row_ts;
-                                }
-                                let (#(#value_ident,)*) = (#(*#val_y,)*);
-                                #record_val_uproot_parent
-                                if !*subsumed {
-                                    #push_source_occupied
-                                }
-                            }
-                            true
-                        } else {
-                            if __cp_active {
-                                __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
-                            }
-                            if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
-                                __min_dirty_ts = *__row_ts;
-                            }
-                            let (#(#value_ident,)*) = (#(*#val_y,)*);
-                            self.uprooted_buf.push(((#(#columns,)*), *subsumed,));
-                            false
-                        }
-                    });
-                }
             } else {
-                quote! {
-                    let __cp_active = !self.cp_frames.is_empty();
-                    let __cp_undo_map = &mut self.cp_undo_map;
-                    self.#field_ident.retain(|&(#(#key_ident,)*), __entry_ref| {
-                        let __cp_old = *__entry_ref;
-                        let (#(#val_y,)* __row_ts,) = __entry_ref;
-                        if #keys_are_canon {
-                            if !(#vals_canon_check) {
-                                if __cp_active {
-                                    __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
-                                }
-                                __any_val_uprooted = true;
-                                if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
-                                    __min_dirty_ts = *__row_ts;
-                                }
-                                let (#(#value_ident,)*) = (#(*#val_y,)*);
-                                #record_val_uproot_parent
-                                #push_source_occupied
-                            }
-                            true
-                        } else {
-                            if __cp_active {
-                                __cp_undo_map.push(((#(#key_ident,)*), Some(__cp_old)));
-                            }
-                            if __min_dirty_ts.0 == 0 || __row_ts.0 < __min_dirty_ts.0 {
-                                __min_dirty_ts = *__row_ts;
-                            }
-                            let (#(#value_ident,)*) = (#(*#val_y,)*);
-                            insertions.push((#(#columns,)*));
-                            false
-                        }
-                    });
-                }
+                slow_uproot_scan
             };
 
             let update_impl = if can_subsume {
@@ -1312,87 +1108,56 @@ pub(crate) fn codegen(
                             }
                         }
                     };
-                    if can_subsume {
-                        quote! {
-                            #[allow(dead_code)]
-                            #[inline]
-                            pub(crate) fn is_key_live(&self, key: &(#(#key_ty,)*)) -> bool {
-                                self.#field_ident
-                                    .get(key)
-                                    .is_some_and(|&(_, _ts, subsumed,)| !subsumed)
+                    let (is_key_live_body, live_val_pat, parent_root_body) = if can_subsume {
+                        (
+                            quote! { self.#field_ident.get(key).is_some_and(|&(_, _ts, subsumed,)| !subsumed) },
+                            quote! { (value, _ts, false,) },
+                            parent_root_body_sub,
+                        )
+                    } else {
+                        (
+                            quote! { self.#field_ident.contains_key(key) },
+                            quote! { (value, _ts,) },
+                            parent_root_body_plain,
+                        )
+                    };
+                    quote! {
+                        #[allow(dead_code)]
+                        #[inline]
+                        pub(crate) fn is_key_live(&self, key: &(#(#key_ty,)*)) -> bool {
+                            #is_key_live_body
+                        }
+                        #[allow(dead_code)]
+                        pub(crate) fn for_each_live_enode_of_root(
+                            &self,
+                            root: #out_raw_ty,
+                            uf: &Unification,
+                            mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                        ) {
+                            if self.#field_ident.is_empty() {
+                                return;
                             }
-                            #[allow(dead_code)]
-                            pub(crate) fn for_each_live_enode_of_root(
-                                &self,
-                                root: #out_raw_ty,
-                                uf: &Unification,
-                                mut f: impl FnMut(#out_ty, #sort_enode_ty),
-                            ) {
-                                if self.#field_ident.is_empty() {
-                                    return;
+                            let child_raw = root.0;
+                            for __key in self.child_parents.iter(child_raw) {
+                                let (#(#key_ident,)*) = __key;
+                                if #key_touches_child {
+                                    continue;
                                 }
-                                let child_raw = root.0;
-                                for __key in self.child_parents.iter(child_raw) {
-                                    let (#(#key_ident,)*) = __key;
-                                    if #key_touches_child {
-                                        continue;
-                                    }
-                                    if let Some(&(value, _ts, false,)) = self.#field_ident.get(&__key) {
-                                        if #find_val_root == root {
-                                            f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
-                                        }
+                                if let Some(&#live_val_pat) = self.#field_ident.get(&__key) {
+                                    if #find_val_root == root {
+                                        f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
                                     }
                                 }
-                            }
-                            #[allow(dead_code, unused_variables)]
-                            pub(crate) fn for_each_parent_root_of(
-                                &self,
-                                child_raw: u32,
-                                uf: &Unification,
-                                mut f: impl FnMut(#out_raw_ty),
-                            ) {
-                                #parent_root_body_sub
                             }
                         }
-                    } else {
-                        quote! {
-                            #[allow(dead_code)]
-                            #[inline]
-                            pub(crate) fn is_key_live(&self, key: &(#(#key_ty,)*)) -> bool {
-                                self.#field_ident.contains_key(key)
-                            }
-                            #[allow(dead_code)]
-                            pub(crate) fn for_each_live_enode_of_root(
-                                &self,
-                                root: #out_raw_ty,
-                                uf: &Unification,
-                                mut f: impl FnMut(#out_ty, #sort_enode_ty),
-                            ) {
-                                if self.#field_ident.is_empty() {
-                                    return;
-                                }
-                                let child_raw = root.0;
-                                for __key in self.child_parents.iter(child_raw) {
-                                    let (#(#key_ident,)*) = __key;
-                                    if #key_touches_child {
-                                        continue;
-                                    }
-                                    if let Some(&(value, _ts,)) = self.#field_ident.get(&__key) {
-                                        if #find_val_root == root {
-                                            f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
-                                        }
-                                    }
-                                }
-                            }
-                            #[allow(dead_code, unused_variables)]
-                            pub(crate) fn for_each_parent_root_of(
-                                &self,
-                                child_raw: u32,
-                                uf: &Unification,
-                                mut f: impl FnMut(#out_raw_ty),
-                            ) {
-                                #parent_root_body_plain
-                            }
+                        #[allow(dead_code, unused_variables)]
+                        pub(crate) fn for_each_parent_root_of(
+                            &self,
+                            child_raw: u32,
+                            uf: &Unification,
+                            mut f: impl FnMut(#out_raw_ty),
+                        ) {
+                            #parent_root_body
                         }
                     }
                 } else {
@@ -1434,69 +1199,41 @@ pub(crate) fn codegen(
                 if out_type.is_eclass() {
                     let out_ty = ident::type_ty(out_type);
                     let sort_enode_ty = ident::sort_enode_ty(out_type);
-                    if can_subsume {
-                        (
-                            quote! {
-                                fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
-                                    for (&(#(#key_ident,)*), &(value, _timestamp, subsumed,)) in self.#field_ident.iter() {
-                                        if !subsumed {
-                                            out.push((Enode::#rel_enode_ty(#(#key_ident.into(),)*), value.into()));
-                                        }
-                                    }
-                                }
-                            },
-                            quote! {
-                                #[allow(dead_code)]
-                                pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
-                                    for (&(#(#key_ident,)*), &(value, _timestamp, subsumed,)) in self.#field_ident.iter() {
-                                        if !subsumed {
-                                            f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
-                                        }
-                                    }
-                                }
-                                #[allow(dead_code)]
-                                pub fn for_each_enode_since(
-                                    &self,
-                                    since: TimeStamp,
-                                    latest_timestamp: TimeStamp,
-                                    mut f: impl FnMut(#out_ty, #sort_enode_ty),
-                                ) {
-                                    for (#(#columns,)*) in self.iter_since(since, latest_timestamp) {
-                                        f(#(#value_ident,)* #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
-                                    }
-                                }
-                            },
-                        )
+                    let (entry_pat, skip_subsumed) = if can_subsume {
+                        (quote! { (value, _timestamp, subsumed,) }, quote! { if subsumed { continue; } })
                     } else {
-                        (
-                            quote! {
-                                fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
-                                    for (&(#(#key_ident,)*), &(value, _timestamp,)) in self.#field_ident.iter() {
-                                        out.push((Enode::#rel_enode_ty(#(#key_ident.into(),)*), value.into()));
-                                    }
+                        (quote! { (value, _timestamp,) }, quote! {})
+                    };
+                    (
+                        quote! {
+                            fn serialize(&self, out: &mut Vec<(Self::Enode, Self::Eclass)>) {
+                                for (&(#(#key_ident,)*), &#entry_pat) in self.#field_ident.iter() {
+                                    #skip_subsumed
+                                    out.push((Enode::#rel_enode_ty(#(#key_ident.into(),)*), value.into()));
                                 }
-                            },
-                            quote! {
-                                #[allow(dead_code)]
-                                pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
-                                    for (&(#(#key_ident,)*), &(value, _timestamp,)) in self.#field_ident.iter() {
-                                        f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
-                                    }
+                            }
+                        },
+                        quote! {
+                            #[allow(dead_code)]
+                            pub fn for_each_enode(&self, mut f: impl FnMut(#out_ty, #sort_enode_ty)) {
+                                for (&(#(#key_ident,)*), &#entry_pat) in self.#field_ident.iter() {
+                                    #skip_subsumed
+                                    f(value, #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
                                 }
-                                #[allow(dead_code)]
-                                pub fn for_each_enode_since(
-                                    &self,
-                                    since: TimeStamp,
-                                    latest_timestamp: TimeStamp,
-                                    mut f: impl FnMut(#out_ty, #sort_enode_ty),
-                                ) {
-                                    for (#(#columns,)*) in self.iter_since(since, latest_timestamp) {
-                                        f(#(#value_ident,)* #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
-                                    }
+                            }
+                            #[allow(dead_code)]
+                            pub fn for_each_enode_since(
+                                &self,
+                                since: TimeStamp,
+                                latest_timestamp: TimeStamp,
+                                mut f: impl FnMut(#out_ty, #sort_enode_ty),
+                            ) {
+                                for (#(#columns,)*) in self.iter_since(since, latest_timestamp) {
+                                    f(#(#value_ident,)* #sort_enode_ty::#rel_enode_ty(#(#key_ident,)*));
                                 }
-                            },
-                        )
-                    }
+                            }
+                        },
+                    )
                 } else {
                     (quote!(), quote!())
                 }
