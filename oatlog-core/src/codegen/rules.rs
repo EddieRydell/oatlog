@@ -1,7 +1,7 @@
 use crate::{
     codegen::{CodegenCtx, ident, query},
     ids::{ColumnId, GlobalId, IndexId, RelationId, TypeId, VariableId},
-    lir::{CustomRule, IndexInfo, Premise, PremiseKind, RelationData, RelationKind, RuleTrie, Theory, VariableData},
+    lir::{IndexInfo, Premise, PremiseKind, RelationData, RelationKind, RuleTrie, Theory, VariableData},
     typed_vec::TVec,
 };
 use proc_macro2::{Group, Ident, TokenStream, TokenTree};
@@ -376,9 +376,7 @@ pub(crate) fn trigger_condition(
                 let idx = global_idx[*id];
                 checks.push(quote! { self.#g_field.last_modified(#idx) > since });
             }
-            RelationKind::ExternConst { .. }
-            | RelationKind::SubstBest { .. }
-            | RelationKind::Primitive { .. } => {}
+            RelationKind::ExternConst { .. } | RelationKind::Primitive { .. } => {}
         }
     }
     for ty_id in set.uf_types {
@@ -386,64 +384,6 @@ pub(crate) fn trigger_condition(
         checks.push(quote! { self.uf.#uf.has_new() });
     }
     Some(quote! { false #(|| #checks)* })
-}
-
-pub(crate) fn codegen_custom_rule_calls(
-    custom_rules: &[CustomRule],
-    theory: &Theory,
-    ctx_arg_pass: &TokenStream,
-) -> Vec<TokenStream> {
-    custom_rules
-        .iter()
-        .map(|cr| {
-            let fn_tok: TokenStream = cr
-                .fn_path
-                .parse()
-                .expect("valid custom-rule Rust function path");
-            if cr.triggers.is_empty() {
-                quote! { #fn_tok(self, since #ctx_arg_pass); }
-            } else {
-                let trig_vars: Vec<Ident> = cr
-                    .triggers
-                    .iter()
-                    .map(|&rid| ident::rel_var(theory.relations[rid].as_ref().unwrap()))
-                    .collect();
-                quote! {
-                    if false #(|| self.#trig_vars.last_modified() > since)* {
-                        #fn_tok(self, since #ctx_arg_pass);
-                    }
-                }
-            }
-        })
-        .collect()
-}
-
-pub(crate) fn combine_trigger_with_custom(
-    base_cond: Option<TokenStream>,
-    rule_tries_empty: bool,
-    custom_rules: &[CustomRule],
-    theory: &Theory,
-) -> Option<TokenStream> {
-    if custom_rules.is_empty() {
-        return base_cond;
-    }
-    if custom_rules.iter().any(|cr| cr.triggers.is_empty()) {
-        return None;
-    }
-    let mut trig_set: BTreeSet<RelationId> = BTreeSet::new();
-    for cr in custom_rules {
-        trig_set.extend(cr.triggers.iter().copied());
-    }
-    let trig_vars: Vec<Ident> = trig_set
-        .iter()
-        .map(|&rid| ident::rel_var(theory.relations[rid].as_ref().unwrap()))
-        .collect();
-    let custom_cond = quote! { (false #(|| self.#trig_vars.last_modified() > since)*) };
-    if rule_tries_empty {
-        Some(custom_cond)
-    } else {
-        base_cond.map(|bc| quote! { (#bc) || #custom_cond })
-    }
 }
 
 /// Emit `step`, `step_capped`, `apply`, optional `sync`, and optional budgeted/stats methods
@@ -455,10 +395,8 @@ pub(crate) fn codegen_ruleset_methods(
     rule_tries: &[RuleTrie],
     split_tries: &[RuleTrie],
     rule_variables: &TVec<VariableId, VariableData>,
-    custom_rules: &[CustomRule],
     global_idx: &TVec<GlobalId, usize>,
     best_direct: &BTreeMap<RelationId, query::BestRelDirectInfo>,
-    subst_best_info: &BTreeMap<TypeId, query::SubstBestCodegenInfo>,
     shards: &mut CguShards<'_>,
 ) -> TokenStream {
     let theory = ctx.theory;
@@ -496,13 +434,7 @@ pub(crate) fn codegen_ruleset_methods(
         }
     };
 
-    let custom_calls = codegen_custom_rule_calls(custom_rules, theory, ctx_arg_pass);
-    let early_skip_cond = combine_trigger_with_custom(
-        trigger_condition(rule_tries, rule_variables, theory, global_idx, best_direct),
-        rule_tries.is_empty(),
-        custom_rules,
-        theory,
-    );
+    let early_skip_cond = trigger_condition(rule_tries, rule_variables, theory, global_idx, best_direct);
     let early_skip = early_skip_cond.as_ref().map_or_else(
         || quote! {},
         |cond| {
@@ -536,12 +468,12 @@ pub(crate) fn codegen_ruleset_methods(
                 variables: rule_variables,
                 variables_bound: &mut rule_variables.new_same_size(),
                 variable_bindings: Vec::new(),
+                slot_commit_vars: Vec::new(),
                 global_variable_types: &theory.global_variable_types,
                 global_idx,
                 best_direct,
-                subst_best: subst_best_info,
                 budgeted: false,
-                check_cap: true,
+                check_cap: theory.features.match_cap,
             }
             .codegen(trie);
             let helper = format_ident!("{apply_fn}_branch_{idx}");
@@ -562,11 +494,13 @@ pub(crate) fn codegen_ruleset_methods(
             } else {
                 quote! { self.#helper(since #ctx_arg_pass); }
             };
-            let cap_guard = quote! {
-                if self.match_cap != 0 && self.match_count > self.match_cap {
-                    return;
+            let cap_guard = theory.features.match_cap.then(|| {
+                quote! {
+                    if self.match_cap != 0 && self.match_count > self.match_cap {
+                        return;
+                    }
                 }
-            };
+            });
             match trigger_condition(
                 std::slice::from_ref(trie),
                 rule_variables,
@@ -590,7 +524,7 @@ pub(crate) fn codegen_ruleset_methods(
         })
         .collect();
 
-    let budgeted_methods = if theory.emit_budget {
+    let budgeted_methods = if theory.features.budgets {
         let (step_stats_fn, run_budget_fn, apply_budgeted_fn, deferred_stmts) = match name {
             None => (
                 format_ident!("step_with_stats"),
@@ -618,10 +552,10 @@ pub(crate) fn codegen_ruleset_methods(
                     variables: rule_variables,
                     variables_bound: &mut rule_variables.new_same_size(),
                     variable_bindings: Vec::new(),
+                    slot_commit_vars: Vec::new(),
                     global_variable_types: &theory.global_variable_types,
                     global_idx,
                     best_direct,
-                    subst_best: subst_best_info,
                     budgeted: true,
                     check_cap: false,
                 }
@@ -668,10 +602,10 @@ pub(crate) fn codegen_ruleset_methods(
                 self.#last_run_field = self.latest_timestamp;
                 #deferred_stmts
                 let mut budget = MatchBudget::unlimited();
-                let t0 = std::time::Instant::now();
+                let t0 = runtime::MonotonicTimer::now();
                 self.#apply_budgeted_fn(since, &mut budget, Some(stats) #ctx_arg_pass);
                 stats.apply_time += t0.elapsed();
-                let t1 = std::time::Instant::now();
+                let t1 = runtime::MonotonicTimer::now();
                 let changed = self.canonicalize(#ctx_arg_sole);
                 stats.canonicalize_time += t1.elapsed();
                 stats.steps += 1;
@@ -680,8 +614,8 @@ pub(crate) fn codegen_ruleset_methods(
             #[allow(unreachable_pub)]
             #[inline(never)]
             pub fn #run_budget_fn(&mut self, budget: &RunBudget #ctx_param_decl) -> RunReport {
-                let start = std::time::Instant::now();
-                let mut match_budget = MatchBudget::from_budget(budget, start);
+                let start = runtime::MonotonicTimer::now();
+                let mut match_budget = MatchBudget::from_timer(budget, start);
                 let mut stats = TheoryStats::new();
                 loop {
                     if let Some(max_steps) = budget.max_steps {
@@ -702,10 +636,10 @@ pub(crate) fn codegen_ruleset_methods(
                     let since = self.#last_run_field;
                     self.#last_run_field = self.latest_timestamp;
                     #deferred_stmts
-                    let t0 = std::time::Instant::now();
+                    let t0 = runtime::MonotonicTimer::now();
                     self.#apply_budgeted_fn(since, &mut match_budget, Some(&mut stats) #ctx_arg_pass);
                     stats.apply_time += t0.elapsed();
-                    let t1 = std::time::Instant::now();
+                    let t1 = runtime::MonotonicTimer::now();
                     let changed = self.canonicalize(#ctx_arg_sole);
                     stats.canonicalize_time += t1.elapsed();
                     stats.steps += 1;
@@ -727,16 +661,22 @@ pub(crate) fn codegen_ruleset_methods(
                 #ctx_param_decl
             ) {
                 #(#b_calls)*
-                #(#custom_calls)*
             }
         }
     } else {
         quote! {}
     };
 
-    let record_apply_stats = if name.is_some() {
+    let record_step_stats = theory.features.stats.then(|| {
         quote! {
-            let __t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
+            if runtime::STATS_ENABLED {
+                *self.stats.ruleset_steps.entry(#stats_key).or_insert(0) += 1;
+            }
+        }
+    });
+    let record_apply_stats = if theory.features.stats && name.is_some() {
+        quote! {
+            let __t0 = runtime::STATS_ENABLED.then(runtime::MonotonicTimer::now);
             self.#apply_fn(since #ctx_arg_pass);
             if let Some(__t0) = __t0 {
                 let __dt = __t0.elapsed();
@@ -748,41 +688,42 @@ pub(crate) fn codegen_ruleset_methods(
         quote! { self.#apply_fn(since #ctx_arg_pass); }
     };
 
+    let step_capped_method = theory.features.match_cap.then(|| {
+        quote! {
+            #[allow(dead_code, unreachable_pub)]
+            pub fn #step_capped_fn(&mut self, max_matches: usize #ctx_param_decl) -> (bool, bool) {
+                #record_step_stats
+                let since = self.#last_run_field;
+                #capped_early_skip
+                self.#last_run_field = self.latest_timestamp;
+                self.match_cap = max_matches;
+                self.match_count = 0;
+                #record_apply_stats
+                let hit_cap = max_matches != 0 && self.match_count > max_matches;
+                self.match_cap = 0;
+                self.match_count = 0;
+                let changed = self.canonicalize(#ctx_arg_sole);
+                (changed, hit_cap)
+            }
+        }
+    });
+
     quote! {
         #sync_method
         #[allow(unreachable_pub)]
         pub fn #step_fn(&mut self #ctx_param_decl) -> bool {
-            if runtime::STATS_ENABLED {
-                *self.stats.ruleset_steps.entry(#stats_key).or_insert(0) += 1;
-            }
+            #record_step_stats
             let since = self.#last_run_field;
             #early_skip
             self.#last_run_field = self.latest_timestamp;
             #record_apply_stats
             self.canonicalize(#ctx_arg_sole)
         }
-        #[allow(dead_code, unreachable_pub)]
-        pub fn #step_capped_fn(&mut self, max_matches: usize #ctx_param_decl) -> (bool, bool) {
-            if runtime::STATS_ENABLED {
-                *self.stats.ruleset_steps.entry(#stats_key).or_insert(0) += 1;
-            }
-            let since = self.#last_run_field;
-            #capped_early_skip
-            self.#last_run_field = self.latest_timestamp;
-            self.match_cap = max_matches;
-            self.match_count = 0;
-            #record_apply_stats
-            let hit_cap = max_matches != 0 && self.match_count > max_matches;
-            self.match_cap = 0;
-            self.match_count = 0;
-            let changed = self.canonicalize(#ctx_arg_sole);
-            (changed, hit_cap)
-        }
+        #step_capped_method
         #[allow(unreachable_pub, unused_variables, irrefutable_let_patterns, clippy::unwrap_used, clippy::panic)]
         #[inline(never)]
         pub fn #apply_fn(&mut self, since: TimeStamp #ctx_param_decl) {
             #(#branch_calls)*
-            #(#custom_calls)*
         }
         #budgeted_methods
     }
@@ -792,7 +733,6 @@ pub(crate) fn codegen_check_methods(
     ctx: &CodegenCtx<'_>,
     global_idx: &TVec<GlobalId, usize>,
     best_direct: &BTreeMap<RelationId, query::BestRelDirectInfo>,
-    subst_best_info: &BTreeMap<TypeId, query::SubstBestCodegenInfo>,
 ) -> Vec<TokenStream> {
     let theory = ctx.theory;
     let ctx_param_decl = &ctx.ctx_param_decl;
@@ -820,10 +760,10 @@ pub(crate) fn codegen_check_methods(
                         variables: &plan.rule_variables,
                         variables_bound: &mut plan.rule_variables.new_same_size(),
                         variable_bindings: Vec::new(),
+                        slot_commit_vars: Vec::new(),
                         global_variable_types: &theory.global_variable_types,
                         global_idx,
                         best_direct,
-                        subst_best: subst_best_info,
                         budgeted: false,
                         check_cap: false,
                     }

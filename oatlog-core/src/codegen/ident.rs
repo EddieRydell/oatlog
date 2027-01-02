@@ -162,19 +162,6 @@ pub(crate) fn index_check_old(key_columns: &BTreeSet<ColumnId>) -> Ident {
             .join("_")
     )
 }
-/// `deferred_nofd_0_1`
-pub(crate) fn deferred_flag_index(index: &IndexInfo) -> Ident {
-    let IndexInfo::NonFd { key_columns, .. } = index else {
-        panic!("expected NonFd index for deferred flag");
-    };
-    format_ident!(
-        "deferred_nofd_{}",
-        key_columns
-            .iter()
-            .map(|ColumnId(x)| format!("{x}"))
-            .join("_")
-    )
-}
 /// `deferred_update_nofd_0_1`
 pub(crate) fn deferred_update_index(index: &IndexInfo) -> Ident {
     let IndexInfo::NonFd { key_columns, .. } = index else {

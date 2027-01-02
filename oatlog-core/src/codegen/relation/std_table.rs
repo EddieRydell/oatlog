@@ -27,7 +27,7 @@ pub(crate) struct StdUpdateCtx<'a> {
     pub(crate) debug_invariants: TokenStream,
     pub(crate) no_fresh_uprooted: TokenStream,
     pub(crate) update_num_uprooted: Vec<TokenStream>,
-    pub(crate) secondary_deferred_flags: &'a [Ident],
+    pub(crate) secondary_field_idents: &'a [Ident],
     pub(crate) secondary_catchup_fns: &'a [Ident],
     pub(crate) secondary_apply_diff_fns: &'a [Ident],
 }
@@ -100,10 +100,8 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                 .iter()
                 .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]));
             let field = ident::index_field(info);
-            let flag = ident::deferred_flag_index(info);
             quote! {
-                #field: runtime::IndexedSortedList<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp,)>,
-                #flag: usize,
+                #field: runtime::DeferredSecondaryIndex<(#(#key_ty,)*), (#(#val_ty,)* TimeStamp,)>,
             }
         })
         .collect();
@@ -111,10 +109,6 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
     let secondary_field_idents: Vec<_> = secondary_non_fds
         .iter()
         .map(|(_, _, _, info)| ident::index_field(info))
-        .collect();
-    let secondary_deferred_flags: Vec<_> = secondary_non_fds
-        .iter()
-        .map(|(_, _, _, info)| ident::deferred_flag_index(info))
         .collect();
     let secondary_deferred_fns: Vec<_> = secondary_non_fds
         .iter()
@@ -280,6 +274,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
         .collect();
 
     let serde_skip = serde_skip();
+    let emit_cp = theory.features.checkpoints;
     let (
         best_child_parents_field,
         best_child_parents_clone,
@@ -288,6 +283,15 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
         best_child_parents_commit,
         best_child_parents_rollback,
     ) = if is_best_source {
+        let (cp, commit, rollback) = if emit_cp {
+            (
+                quote! { self.child_parents.checkpoint(); },
+                quote! { self.child_parents.commit_checkpoint(); },
+                quote! { self.child_parents.rollback(); },
+            )
+        } else {
+            (quote! {}, quote! {}, quote! {})
+        };
         match primary {
             PrimaryKind::UnaryFd {
                 val_is_symbolic: true,
@@ -300,9 +304,9 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                     },
                     quote! { child_parents: self.child_parents.clone(), },
                     quote! { self.child_parents.clear(); },
-                    quote! { self.child_parents.checkpoint(); },
-                    quote! { self.child_parents.commit_checkpoint(); },
-                    quote! { self.child_parents.rollback(); },
+                    cp,
+                    commit,
+                    rollback,
                 )
             }
             PrimaryKind::HashMapFd {
@@ -322,9 +326,9 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                     },
                     quote! { child_parents: self.child_parents.clone(), },
                     quote! { self.child_parents.clear(); },
-                    quote! { self.child_parents.checkpoint(); },
-                    quote! { self.child_parents.commit_checkpoint(); },
-                    quote! { self.child_parents.rollback(); },
+                    cp,
+                    commit,
+                    rollback,
                 )
             }
             _ => (quote! {}, quote! {}, quote! {}, quote! {}, quote! {}, quote! {}),
@@ -376,7 +380,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
         codegen_update_dispatch(
             cfg,
             primary,
-            &secondary_deferred_flags,
+            &secondary_field_idents,
             &secondary_deferred_fns,
             &secondary_catchup_fns,
             &secondary_apply_diff_fns,
@@ -433,6 +437,31 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
 
     let aggregate_target_method = if is_aggregate_target {
         let set_agg_changed = &aux.set_agg_changed;
+        let cp_init = if emit_cp {
+            quote! { let __cp_active = !self.cp_frames.is_empty(); }
+        } else {
+            quote! {}
+        };
+        let cp_snapshot_live = if emit_cp {
+            quote! {
+                if __cp_active {
+                    if let Some(__frame) = self.cp_frames.last_mut() {
+                        __frame.snapshot_live_keys(&self.live_keys);
+                    }
+                }
+            }
+        } else {
+            quote! {}
+        };
+        let cp_mark_rebuilt = if emit_cp {
+            quote! {
+                if __cp_active {
+                    self.cp_all_rebuilt = true;
+                }
+            }
+        } else {
+            quote! {}
+        };
         match primary {
             PrimaryKind::UnaryFd { .. } => {
                 let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
@@ -456,6 +485,29 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                 } else {
                     quote! { let (v, ts) = self.fd_vec[k.0 as usize].unwrap(); }
                 };
+                let cp_cap_old = if emit_cp {
+                    quote! { let __old_slot = self.fd_vec[k.0 as usize]; }
+                } else {
+                    quote! {}
+                };
+                let cp_rec_old = if emit_cp {
+                    quote! {
+                        if __cp_active {
+                            self.cp_undo_vec.record(k.0, __old_slot);
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
+                let cp_rec_none = if emit_cp {
+                    quote! {
+                        if __cp_active {
+                            self.cp_undo_vec.record(k.0, None);
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
                 quote! {
                     #[allow(dead_code, clippy::unwrap_used)]
                     #[inline(never)]
@@ -464,23 +516,15 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                         rows: Vec<(<Self as Relation>::Row)>,
                         latest_timestamp: TimeStamp,
                     ) -> bool {
-                        let __cp_active = !self.cp_frames.is_empty();
-                        if __cp_active {
-                            if let Some(__frame) = self.cp_frames.last_mut() {
-                                if __frame.11.is_none() {
-                                    __frame.11 = Some(self.live_keys.clone());
-                                }
-                            }
-                        }
+                        #cp_init
+                        #cp_snapshot_live
                         let old_live = std::mem::take(&mut self.live_keys);
                         let mut old_map: runtime::HashMap<#k_ty, (#v_ty, TimeStamp)> =
                             runtime::HashMap::with_capacity_and_hasher(old_live.len(), Default::default());
                         for k in old_live {
-                            let __old_slot = self.fd_vec[k.0 as usize];
+                            #cp_cap_old
                             if let Some((v, ts)) = #read_old {
-                                if __cp_active {
-                                    self.cp_undo_vec.record(k.0, __old_slot);
-                                }
+                                #cp_rec_old
                                 old_map.insert(k, (v, ts));
                             }
                         }
@@ -497,9 +541,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                                 self.fd_vec[idx] = #old_entry;
                             } else {
                                 __changed = true;
-                                if __cp_active {
-                                    self.cp_undo_vec.record(k.0, None);
-                                }
+                                #cp_rec_none
                                 self.fd_vec[idx] = #new_entry;
                                 self.new.push((k, v));
                             }
@@ -509,9 +551,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                             __changed = true;
                         }
                         if __changed {
-                            if __cp_active {
-                                self.cp_all_rebuilt = true;
-                            }
+                            #cp_mark_rebuilt
                             self.all.clear();
                             for &k in &self.live_keys {
                                 #read_rebuild
@@ -520,7 +560,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                             self.new.sort_unstable();
                             runtime::sort_by_ts(&mut self.all);
                             self.last_modified = latest_timestamp;
-                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                            #(self.#secondary_field_idents.invalidate();)*
                         }
                         #set_agg_changed
                         __changed
@@ -564,6 +604,35 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                 } else {
                     quote! { (#(#val_idents,)* ts,) }
                 };
+                let cp_rec_some = if emit_cp {
+                    quote! {
+                        if __cp_active {
+                            self.cp_undo_map.record(key, Some(__old_full));
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
+                let cp_rec_none = if emit_cp {
+                    quote! {
+                        if __cp_active {
+                            self.cp_undo_map.record(key, None);
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
+                let cp_rec_removed = if emit_cp {
+                    quote! {
+                        if __cp_active {
+                            for (k, v) in old_map {
+                                self.cp_undo_map.record(k, Some(v));
+                            }
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
                 quote! {
                     #[allow(dead_code)]
                     #[inline(never)]
@@ -572,7 +641,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                         rows: Vec<(<Self as Relation>::Row)>,
                         latest_timestamp: TimeStamp,
                     ) -> bool {
-                        let __cp_active = !self.cp_frames.is_empty();
+                        #cp_init
                         let mut old_map = std::mem::take(&mut self.#field_ident);
                         self.new.clear();
                         let mut __changed = false;
@@ -584,33 +653,23 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                                     self.#field_ident.insert(key, #old_entry);
                                 } else {
                                     __changed = true;
-                                    if __cp_active {
-                                        self.cp_undo_map.record(key, Some(__old_full));
-                                    }
+                                    #cp_rec_some
                                     self.#field_ident.insert(key, #new_entry);
                                     self.new.push((#(#all_cols,)*));
                                 }
                             } else {
                                 __changed = true;
-                                if __cp_active {
-                                    self.cp_undo_map.record(key, None);
-                                }
+                                #cp_rec_none
                                 self.#field_ident.insert(key, #new_entry);
                                 self.new.push((#(#all_cols,)*));
                             }
                         }
                         if !old_map.is_empty() {
                             __changed = true;
-                            if __cp_active {
-                                for (k, v) in old_map {
-                                    self.cp_undo_map.record(k, Some(v));
-                                }
-                            }
+                            #cp_rec_removed
                         }
                         if __changed {
-                            if __cp_active {
-                                self.cp_all_rebuilt = true;
-                            }
+                            #cp_mark_rebuilt
                             self.all.clear();
                             for (&(#(#key_idents,)*), &#rebuild_pat) in self.#field_ident.iter() {
                                 self.all.push((#(#all_cols,)* ts,));
@@ -618,7 +677,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                             self.new.sort_unstable();
                             runtime::sort_by_ts(&mut self.all);
                             self.last_modified = latest_timestamp;
-                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                            #(self.#secondary_field_idents.invalidate();)*
                         }
                         #set_agg_changed
                         __changed
@@ -626,9 +685,50 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                 }
             }
             PrimaryKind::UnaryRel { .. } => {
-                let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
                 let k_uf = ident::type_uf(&theory.types[rel.columns[ColumnId(0)]]);
                 let k_max_sym = format_ident!("max_sym_{}_plus1", k_uf);
+                let cp_rec_zero = if emit_cp {
+                    quote! {
+                        if __cp_active {
+                            self.cp_undo_vec.record(k.0, TimeStamp(0));
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
+                let cp_rec_slot_k = if emit_cp {
+                    quote! {
+                        if __cp_active {
+                            self.cp_undo_vec.record(k.0, *slot);
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
+                let cp_rec_slot_kr = if emit_cp {
+                    quote! {
+                        if __cp_active {
+                            self.cp_undo_vec.record(kr.0, *slot);
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
+                let cp_rec_uproot = if emit_cp {
+                    quote! {
+                        let __old_ts = self.present[x0.0 as usize];
+                        if __cp_active {
+                            self.cp_undo_vec.record(x0.0, __old_ts);
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
+                let cp_undo_opt = if emit_cp {
+                    quote! { (!self.cp_frames.is_empty()).then_some(&mut self.cp_undo_vec) }
+                } else {
+                    quote! { None }
+                };
                 quote! {
                     #[allow(dead_code)]
                     #[inline(never)]
@@ -637,62 +737,21 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                         rows: Vec<(<Self as Relation>::Row)>,
                         latest_timestamp: TimeStamp,
                     ) -> bool {
-                        let __cp_active = !self.cp_frames.is_empty();
-                        if __cp_active {
-                            if let Some(__frame) = self.cp_frames.last_mut() {
-                                if __frame.8.is_none() {
-                                    __frame.8 = Some(self.live_keys.clone());
-                                }
-                            }
-                        }
-                        let old_live = std::mem::take(&mut self.live_keys);
-                        let mut old_map: runtime::HashMap<#k_ty, TimeStamp> =
-                            runtime::HashMap::with_capacity_and_hasher(old_live.len(), Default::default());
-                        for k in old_live {
-                            let ts = self.present[k.0 as usize];
-                            self.present[k.0 as usize] = TimeStamp(0);
-                            if ts.0 != 0 {
-                                if __cp_active {
-                                    self.cp_undo_vec.record(k.0, ts);
-                                }
-                                old_map.insert(k, ts);
-                            }
-                        }
-                        self.new.clear();
-                        let mut __changed = false;
-                        for (k,) in rows {
-                            let idx = k.0 as usize;
-                            if idx >= self.present.len() {
-                                self.present.resize(idx + 1, TimeStamp(0));
-                            }
-                            if let Some(old_ts) = old_map.remove(&k) {
-                                self.present[idx] = old_ts;
-                            } else {
-                                __changed = true;
-                                if __cp_active {
-                                    self.cp_undo_vec.record(k.0, TimeStamp(0));
-                                }
-                                self.present[idx] = latest_timestamp;
-                                self.new.push((k,));
-                            }
-                            self.live_keys.push(k);
-                        }
-                        if !old_map.is_empty() {
-                            __changed = true;
-                        }
+                        #cp_init
+                        #cp_snapshot_live
+                        let __changed = runtime::sync_unary_rel_rows(
+                            &mut self.present,
+                            &mut self.live_keys,
+                            &mut self.all,
+                            &mut self.new,
+                            &mut self.last_modified,
+                            rows,
+                            latest_timestamp,
+                            #cp_undo_opt,
+                        );
                         if __changed {
-                            if __cp_active {
-                                self.cp_all_rebuilt = true;
-                            }
-                            self.all.clear();
-                            for &k in &self.live_keys {
-                                let ts = self.present[k.0 as usize];
-                                self.all.push((k, ts,));
-                            }
-                            self.new.sort_unstable();
-                            runtime::sort_by_ts(&mut self.all);
-                            self.last_modified = latest_timestamp;
-                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                            #cp_mark_rebuilt
+                            #(self.#secondary_field_idents.invalidate();)*
                         }
                         #set_agg_changed
                         __changed
@@ -710,23 +769,19 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                         if removed.is_empty() && added.is_empty() && !has_uproots {
                             return false;
                         }
-                        let __cp_active = !self.cp_frames.is_empty();
+                        #cp_init
                         self.new.clear();
                         let mut __any_removed = false;
                         for &(x0,) in removed {
                             let k = x0;
                             if let Some(slot) = self.present.get_mut(k.0 as usize) && slot.0 != 0 {
-                                if __cp_active {
-                                    self.cp_undo_vec.record(k.0, *slot);
-                                }
+                                #cp_rec_slot_k
                                 *slot = TimeStamp(0);
                                 __any_removed = true;
                             } else {
                                 let kr = uf.#k_uf.find(x0);
                                 if let Some(slot) = self.present.get_mut(kr.0 as usize) && slot.0 != 0 {
-                                    if __cp_active {
-                                        self.cp_undo_vec.record(kr.0, *slot);
-                                    }
+                                    #cp_rec_slot_kr
                                     *slot = TimeStamp(0);
                                     __any_removed = true;
                                 }
@@ -734,13 +789,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                         }
                         let mut __uprooted = Vec::new();
                         if has_uproots {
-                            if __cp_active {
-                                if let Some(__frame) = self.cp_frames.last_mut() {
-                                    if __frame.8.is_none() {
-                                        __frame.8 = Some(self.live_keys.clone());
-                                    }
-                                }
-                            }
+                            #cp_snapshot_live
                             self.live_keys.retain(|&x0| {
                                 if self.present[x0.0 as usize].0 == 0 {
                                     return false;
@@ -749,10 +798,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                                 if uf.#k_uf.is_root_mut(&mut x0_cur) {
                                     true
                                 } else {
-                                    let __old_ts = self.present[x0.0 as usize];
-                                    if __cp_active {
-                                        self.cp_undo_vec.record(x0.0, __old_ts);
-                                    }
+                                    #cp_rec_uproot
                                     self.present[x0.0 as usize] = TimeStamp(0);
                                     __uprooted.push((x0_cur,));
                                     __any_removed = true;
@@ -760,13 +806,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                                 }
                             });
                         } else if __any_removed {
-                            if __cp_active {
-                                if let Some(__frame) = self.cp_frames.last_mut() {
-                                    if __frame.8.is_none() {
-                                        __frame.8 = Some(self.live_keys.clone());
-                                    }
-                                }
-                            }
+                            #cp_snapshot_live
                             self.live_keys.retain(|&k| self.present[k.0 as usize].0 != 0);
                         }
                         for (x0,) in __uprooted.into_iter().chain(added.iter().copied()) {
@@ -776,9 +816,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                                 self.present.resize(idx + 1, TimeStamp(0));
                             }
                             if self.present[idx].0 == 0 {
-                                if __cp_active {
-                                    self.cp_undo_vec.record(k.0, TimeStamp(0));
-                                }
+                                #cp_rec_zero
                                 self.present[idx] = latest_timestamp;
                                 self.live_keys.push(k);
                                 self.new.push((k,));
@@ -792,17 +830,13 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                         self.new.sort_unstable();
                         self.new.dedup();
                         if __any_removed {
-                            if __cp_active {
-                                self.cp_all_rebuilt = true;
-                            }
-                            self.all.clear();
-                            for &k in &self.live_keys {
-                                let ts = self.present[k.0 as usize];
-                                self.all.push((k, ts,));
-                            }
-                            runtime::sort_by_ts(&mut self.all);
-                            self.last_modified = self.all.last().map_or(TimeStamp(0), |&(_, ts,)| ts);
-                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                            #cp_mark_rebuilt
+                            self.last_modified = runtime::rebuild_unary_rel_all(
+                                &self.present,
+                                &self.live_keys,
+                                &mut self.all,
+                            );
+                            #(self.#secondary_field_idents.invalidate();)*
                         } else {
                             self.all.extend(self.new.iter().copied().map(|(k,)| (k, latest_timestamp,)));
                             self.last_modified = latest_timestamp;
@@ -852,6 +886,38 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                 } else {
                     quote! { false }
                 };
+                let cp_rec_rm_raw = if emit_cp {
+                    quote! {
+                        if __cp_active {
+                            self.cp_undo_map.record((#(#all_cols,)*), Some(__old_ts));
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
+                let cp_rec_rm_canon = if emit_cp {
+                    quote! {
+                        if __cp_active {
+                            self.cp_undo_map.record(canon, Some(__old_ts));
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
+                let cp_rec_add_canon = if emit_cp {
+                    quote! {
+                        if __cp_active {
+                            self.cp_undo_map.record(canon, None);
+                        }
+                    }
+                } else {
+                    quote! {}
+                };
+                let cp_undo_opt = if emit_cp {
+                    quote! { (!self.cp_frames.is_empty()).then_some(&mut self.cp_undo_map) }
+                } else {
+                    quote! { None }
+                };
                 quote! {
                     #[allow(dead_code)]
                     #[inline(never)]
@@ -860,42 +926,20 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                         rows: Vec<(<Self as Relation>::Row)>,
                         latest_timestamp: TimeStamp,
                     ) -> bool {
-                        let __cp_active = !self.cp_frames.is_empty();
-                        let mut old_set = std::mem::take(&mut self.primary_set);
-                        self.new.clear();
-                        let mut __changed = false;
-                        for row in rows {
-                            if let Some(old_ts) = old_set.remove(&row) {
-                                self.primary_set.insert(row, old_ts);
-                            } else {
-                                __changed = true;
-                                if __cp_active {
-                                    self.cp_undo_map.record(row, None);
-                                }
-                                self.primary_set.insert(row, latest_timestamp);
-                                self.new.push(row);
-                            }
-                        }
-                        if !old_set.is_empty() {
-                            __changed = true;
-                            if __cp_active {
-                                for (row, old_ts) in old_set {
-                                    self.cp_undo_map.record(row, Some(old_ts));
-                                }
-                            }
-                        }
+                        #cp_init
+                        let __changed = runtime::sync_hashmap_rel_rows(
+                            &mut self.primary_set,
+                            &mut self.all,
+                            &mut self.new,
+                            &mut self.last_modified,
+                            rows,
+                            latest_timestamp,
+                            #cp_undo_opt,
+                            |(#(#all_cols,)*), ts| (#(#all_cols,)* ts,),
+                        );
                         if __changed {
-                            if __cp_active {
-                                self.cp_all_rebuilt = true;
-                            }
-                            self.all.clear();
-                            for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
-                                self.all.push((#(#all_cols,)* ts,));
-                            }
-                            self.new.sort_unstable();
-                            runtime::sort_by_ts(&mut self.all);
-                            self.last_modified = latest_timestamp;
-                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                            #cp_mark_rebuilt
+                            #(self.#secondary_field_idents.invalidate();)*
                         }
                         #set_agg_changed
                         __changed
@@ -913,21 +957,17 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                         if removed.is_empty() && added.is_empty() && !has_uproots {
                             return false;
                         }
-                        let __cp_active = !self.cp_frames.is_empty();
+                        #cp_init
                         self.new.clear();
                         let mut __any_removed = false;
                         for &(#(#all_cols,)*) in removed {
                             if let Some(__old_ts) = self.primary_set.remove(&(#(#all_cols,)*)) {
-                                if __cp_active {
-                                    self.cp_undo_map.record((#(#all_cols,)*), Some(__old_ts));
-                                }
+                                #cp_rec_rm_raw
                                 __any_removed = true;
                             } else {
                                 let canon = (#(#cols_find_best,)*);
                                 if let Some(__old_ts) = self.primary_set.remove(&canon) {
-                                    if __cp_active {
-                                        self.cp_undo_map.record(canon, Some(__old_ts));
-                                    }
+                                    #cp_rec_rm_canon
                                     __any_removed = true;
                                 }
                             }
@@ -939,9 +979,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                                 if canon == (#(#all_cols,)*) {
                                     true
                                 } else {
-                                    if __cp_active {
-                                        self.cp_undo_map.record((#(#all_cols,)*), Some(__old_ts));
-                                    }
+                                    #cp_rec_rm_raw
                                     __uprooted.push(canon);
                                     __any_removed = true;
                                     false
@@ -951,9 +989,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                         for (#(#all_cols,)*) in __uprooted.into_iter().chain(added.iter().copied()) {
                             let canon = (#(#cols_find_best,)*);
                             if let runtime::HashMapEntry::Vacant(entry) = self.primary_set.entry(canon) {
-                                if __cp_active {
-                                    self.cp_undo_map.record(canon, None);
-                                }
+                                #cp_rec_add_canon
                                 entry.insert(latest_timestamp);
                                 self.new.push(canon);
                                 let (#(#all_cols,)*) = canon;
@@ -967,16 +1003,13 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                         self.new.sort_unstable();
                         self.new.dedup();
                         if __any_removed {
-                            if __cp_active {
-                                self.cp_all_rebuilt = true;
-                            }
-                            self.all.clear();
-                            for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
-                                self.all.push((#(#all_cols,)* ts,));
-                            }
-                            runtime::sort_by_ts(&mut self.all);
-                            self.last_modified = self.all.last().map_or(TimeStamp(0), |&(#(#all_cols,)* ts,)| ts);
-                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                            #cp_mark_rebuilt
+                            self.last_modified = runtime::rebuild_hashmap_rel_all(
+                                &self.primary_set,
+                                &mut self.all,
+                                |(#(#all_cols,)*), ts| (#(#all_cols,)* ts,),
+                            );
+                            #(self.#secondary_field_idents.invalidate();)*
                         } else {
                             self.all.extend(self.new.iter().copied().map(|(#(#all_cols,)*)| (#(#all_cols,)* latest_timestamp,)));
                             self.last_modified = latest_timestamp;
@@ -991,7 +1024,8 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
         quote! {}
     };
 
-    let (cp_fields, cp_methods, cp_clear, cp_clone) = match primary {
+    let (cp_fields, cp_methods, cp_clear, cp_clone) = if emit_cp {
+        match primary {
         PrimaryKind::UnaryFd { .. } => {
             let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
             let v_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(1)]]);
@@ -1022,7 +1056,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
             (
                 quote! {
                     #serde_skip
-                    cp_frames: Vec<(TimeStamp, usize, usize, usize, usize, TimeStamp, usize, usize, usize, bool, (#(#max_sym_u32,)*), Option<Vec<#k_ty>>,)>,
+                    cp_frames: Vec<runtime::StdFdCheckpointFrame<#k_ty, (#(#max_sym_u32,)*)>>,
                     #serde_skip
                     cp_undo_vec: runtime::VecUndoLog<Option<#fd_entry_ty>>,
                     #serde_skip
@@ -1036,20 +1070,20 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                     #[allow(dead_code, unused_variables)]
                     #[inline(never)]
                     pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
-                        self.cp_frames.push((
+                        self.cp_frames.push(runtime::StdFdCheckpointFrame {
                             cp_ts,
-                            self.fd_vec.len(),
-                            self.live_keys.len(),
-                            self.dead_keys,
-                            self.all.len(),
-                            self.last_modified,
-                            self.cp_undo_vec.len(),
-                            self.cp_undo_all.len(),
-                            self.cp_undo_replaced.len(),
-                            self.cp_all_rebuilt,
-                            (#(self.#max_sym_fields,)*),
-                            None,
-                        ));
+                            saved_fd_len: self.fd_vec.len(),
+                            saved_live_len: self.live_keys.len(),
+                            saved_dead: self.dead_keys,
+                            saved_all_len: self.all.len(),
+                            saved_last_mod: self.last_modified,
+                            undo_vec_pos: self.cp_undo_vec.len(),
+                            undo_all_pos: self.cp_undo_all.len(),
+                            undo_rep_pos: self.cp_undo_replaced.len(),
+                            prev_all_rebuilt: self.cp_all_rebuilt,
+                            max_sym: (#(self.#max_sym_fields,)*),
+                            saved_live_keys: None,
+                        });
                         #best_child_parents_cp
                     }
                     #[allow(dead_code)]
@@ -1068,7 +1102,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                     #[cold]
                     #[inline(never)]
                     pub(crate) fn rollback(&mut self, _uf: &Unification) {
-                        let Some((
+                        let Some(runtime::StdFdCheckpointFrame {
                             cp_ts,
                             saved_fd_len,
                             saved_live_len,
@@ -1079,9 +1113,9 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                             undo_all_pos,
                             undo_rep_pos,
                             prev_all_rebuilt,
-                            (#(#max_sym_fields,)*),
+                            max_sym: (#(#max_sym_fields,)*),
                             saved_live_keys,
-                        )) = self.cp_frames.pop()
+                        }) = self.cp_frames.pop()
                         else {
                             return;
                         };
@@ -1132,7 +1166,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                         #clear_analysis_source
                         #best_dirty_clear
                         if touched {
-                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                            #(self.#secondary_field_idents.invalidate();)*
                         }
                     }
                 },
@@ -1192,7 +1226,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
             (
                 quote! {
                     #serde_skip
-                    cp_frames: Vec<(TimeStamp, usize, TimeStamp, usize, usize, usize, bool, (#(#max_sym_u32,)*),)>,
+                    cp_frames: Vec<runtime::HashMapFdCheckpointFrame<(#(#max_sym_u32,)*)>>,
                     #serde_skip
                     cp_undo_map: runtime::MapUndoLog<(#(#key_ty,)*), #hm_val_ty>,
                     #serde_skip
@@ -1206,16 +1240,16 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                     #[allow(dead_code, unused_variables)]
                     #[inline(never)]
                     pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
-                        self.cp_frames.push((
+                        self.cp_frames.push(runtime::HashMapFdCheckpointFrame {
                             cp_ts,
-                            self.all.len(),
-                            self.last_modified,
-                            self.cp_undo_map.len(),
-                            self.cp_undo_all.len(),
-                            self.cp_undo_replaced.len(),
-                            self.cp_all_rebuilt,
-                            (#(self.#max_sym_fields,)*),
-                        ));
+                            saved_all_len: self.all.len(),
+                            saved_last_mod: self.last_modified,
+                            undo_map_pos: self.cp_undo_map.len(),
+                            undo_all_pos: self.cp_undo_all.len(),
+                            undo_rep_pos: self.cp_undo_replaced.len(),
+                            prev_all_rebuilt: self.cp_all_rebuilt,
+                            max_sym: (#(self.#max_sym_fields,)*),
+                        });
                         #best_child_parents_cp
                     }
                     #[allow(dead_code)]
@@ -1234,7 +1268,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                     #[cold]
                     #[inline(never)]
                     pub(crate) fn rollback(&mut self, _uf: &Unification) {
-                        let Some((
+                        let Some(runtime::HashMapFdCheckpointFrame {
                             cp_ts,
                             saved_all_len,
                             saved_last_mod,
@@ -1242,8 +1276,8 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                             undo_all_pos,
                             undo_rep_pos,
                             prev_all_rebuilt,
-                            (#(#max_sym_fields,)*),
-                        )) = self.cp_frames.pop()
+                            max_sym: (#(#max_sym_fields,)*),
+                        }) = self.cp_frames.pop()
                         else {
                             return;
                         };
@@ -1288,7 +1322,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                         #clear_analysis_source
                         #best_dirty_clear
                         if touched {
-                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                            #(self.#secondary_field_idents.invalidate();)*
                         }
                     }
                 },
@@ -1313,7 +1347,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
             (
                 quote! {
                     #serde_skip
-                    cp_frames: Vec<(TimeStamp, usize, usize, usize, TimeStamp, usize, bool, (#(#max_sym_u32,)*), Option<Vec<#k_ty>>,)>,
+                    cp_frames: Vec<runtime::UnaryRelCheckpointFrame<#k_ty, (#(#max_sym_u32,)*)>>,
                     #serde_skip
                     cp_undo_vec: runtime::VecUndoLog<TimeStamp>,
                     #serde_skip
@@ -1323,17 +1357,17 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                     #[allow(dead_code, unused_variables)]
                     #[inline(never)]
                     pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
-                        self.cp_frames.push((
+                        self.cp_frames.push(runtime::UnaryRelCheckpointFrame {
                             cp_ts,
-                            self.present.len(),
-                            self.live_keys.len(),
-                            self.all.len(),
-                            self.last_modified,
-                            self.cp_undo_vec.len(),
-                            self.cp_all_rebuilt,
-                            (#(self.#max_sym_fields,)*),
-                            None,
-                        ));
+                            saved_present_len: self.present.len(),
+                            saved_live_len: self.live_keys.len(),
+                            saved_all_len: self.all.len(),
+                            saved_last_mod: self.last_modified,
+                            undo_vec_pos: self.cp_undo_vec.len(),
+                            prev_all_rebuilt: self.cp_all_rebuilt,
+                            max_sym: (#(self.#max_sym_fields,)*),
+                            saved_live_keys: None,
+                        });
                     }
                     #[allow(dead_code)]
                     #[inline(never)]
@@ -1348,7 +1382,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                     #[cold]
                     #[inline(never)]
                     pub(crate) fn rollback(&mut self, _uf: &Unification) {
-                        let Some((
+                        let Some(runtime::UnaryRelCheckpointFrame {
                             cp_ts,
                             saved_present_len,
                             saved_live_len,
@@ -1356,9 +1390,9 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                             saved_last_mod,
                             undo_vec_pos,
                             prev_all_rebuilt,
-                            (#(#max_sym_fields,)*),
+                            max_sym: (#(#max_sym_fields,)*),
                             saved_live_keys,
-                        )) = self.cp_frames.pop()
+                        }) = self.cp_frames.pop()
                         else {
                             return;
                         };
@@ -1398,7 +1432,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                         self.dirty_since_ts = TimeStamp(0);
                         #clear_pending_deletes
                         if touched {
-                            #(self.#secondary_deferred_flags = usize::MAX;)*
+                            #(self.#secondary_field_idents.invalidate();)*
                         }
                     }
                 },
@@ -1417,7 +1451,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
         PrimaryKind::HashMapRel { .. } => (
             quote! {
                 #serde_skip
-                cp_frames: Vec<(TimeStamp, usize, TimeStamp, usize, bool, (#(#max_sym_u32,)*),)>,
+                cp_frames: Vec<runtime::HashMapRelCheckpointFrame<(#(#max_sym_u32,)*)>>,
                 #serde_skip
                 cp_undo_map: runtime::MapUndoLog<(#(#col_ty,)*), TimeStamp>,
                 #serde_skip
@@ -1427,14 +1461,14 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                 #[allow(dead_code, unused_variables)]
                 #[inline(never)]
                 pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
-                    self.cp_frames.push((
+                    self.cp_frames.push(runtime::HashMapRelCheckpointFrame {
                         cp_ts,
-                        self.all.len(),
-                        self.last_modified,
-                        self.cp_undo_map.len(),
-                        self.cp_all_rebuilt,
-                        (#(self.#max_sym_fields,)*),
-                    ));
+                        saved_all_len: self.all.len(),
+                        saved_last_mod: self.last_modified,
+                        undo_map_pos: self.cp_undo_map.len(),
+                        prev_all_rebuilt: self.cp_all_rebuilt,
+                        max_sym: (#(self.#max_sym_fields,)*),
+                    });
                 }
                 #[allow(dead_code)]
                 #[inline(never)]
@@ -1449,14 +1483,14 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                 #[cold]
                 #[inline(never)]
                 pub(crate) fn rollback(&mut self, _uf: &Unification) {
-                    let Some((
+                    let Some(runtime::HashMapRelCheckpointFrame {
                         cp_ts,
                         saved_all_len,
                         saved_last_mod,
                         undo_map_pos,
                         prev_all_rebuilt,
-                        (#(#max_sym_fields,)*),
-                    )) = self.cp_frames.pop()
+                        max_sym: (#(#max_sym_fields,)*),
+                    }) = self.cp_frames.pop()
                     else {
                         return;
                     };
@@ -1488,7 +1522,7 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                     self.dirty_since_ts = TimeStamp(0);
                     #clear_pending_deletes
                     if touched {
-                        #(self.#secondary_deferred_flags = usize::MAX;)*
+                        #(self.#secondary_field_idents.invalidate();)*
                     }
                 }
             },
@@ -1503,6 +1537,9 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                 cp_all_rebuilt: false,
             },
         ),
+        }
+    } else {
+        (quote! {}, quote! {}, quote! {}, quote! {})
     };
 
     let primary_def = quote! {
@@ -1548,7 +1585,6 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
             #primary_clear
             #best_child_parents_clear
             #(self.#secondary_field_idents.clear();)*
-            #(self.#secondary_deferred_flags = 0;)*
             #clear_pending_subsumes
             #clear_pending_deletes
             #clear_analysis_target
@@ -1583,7 +1619,6 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                     #primary_clone
                     #best_child_parents_clone
                     #(#secondary_field_idents: self.#secondary_field_idents.clone(),)*
-                    #(#secondary_deferred_flags: self.#secondary_deferred_flags,)*
                     #clone_pending_subsumes
                     #clone_pending_deletes
                     #clone_analysis_target
@@ -1730,7 +1765,7 @@ fn codegen_serialize(
 fn codegen_update_dispatch(
     cfg: &TableConfig<'_>,
     primary: PrimaryKind<'_>,
-    secondary_deferred_flags: &[Ident],
+    secondary_field_idents: &[Ident],
     secondary_deferred_fns: &[Ident],
     secondary_catchup_fns: &[Ident],
     secondary_apply_diff_fns: &[Ident],
@@ -1813,7 +1848,7 @@ fn codegen_update_dispatch(
         debug_invariants,
         no_fresh_uprooted: no_fresh_uprooted.clone(),
         update_num_uprooted,
-        secondary_deferred_flags,
+        secondary_field_idents,
         secondary_catchup_fns,
         secondary_apply_diff_fns,
     };

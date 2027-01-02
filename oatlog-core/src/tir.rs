@@ -730,7 +730,7 @@ mod construction {
                                 return !matching;
                             }
 
-                            if this.relation != other.relation && this.incl == other.incl {
+                            if this.relation != other.relation || this.incl != other.incl {
                                 matching = false;
                                 return !matching;
                             }
@@ -915,9 +915,6 @@ mod construction {
                         score = score.max(Primitive);
                     }
                     hir::RelationTy::Forall { ty: _ } => panic!("forall unimplemented"),
-                    hir::RelationTy::SubstBest { .. } => {
-                        panic!("subst-best is action-only and cannot be queried in a premise")
-                    }
                 }
                 for im in &relation.implicit_rules {
                     if im
@@ -1133,6 +1130,7 @@ mod construction {
 
 mod lowering {
     use super::*;
+
     fn action_topo_resolve(
         actions: &[Atom],
         bound_premise: &BTreeSet<VariableId>,
@@ -1173,8 +1171,8 @@ mod lowering {
                 break;
             }
 
-            // Arbitrary atom that through `.entry()` binds a missing variable.
-            let atom_entry = remaining_atoms
+            // Pick an atom that binds missing variables via `.entry()`.
+            if let Some(atom_entry) = remaining_atoms
                 .iter()
                 .filter(|atom| {
                     atom.entry_inputs(relations)
@@ -1182,12 +1180,16 @@ mod lowering {
                         .all(|col| bound_variables.contains(&col))
                 })
                 .max_by_key(|atom| atom.entry_outputs(relations).len())
-                .unwrap_or_else(|| panic!("must exist some atom for which all input columns are bound {actions:#?} {bound_premise:?}"))
-                .clone();
-
-            bound_variables.extend(&atom_entry.columns);
-            remaining_atoms.remove(&atom_entry);
-            schedule.push(atom_entry);
+                .cloned()
+            {
+                bound_variables.extend(&atom_entry.columns);
+                remaining_atoms.remove(&atom_entry);
+                schedule.push(atom_entry);
+            } else {
+                panic!(
+                    "must exist some action for which all input columns are bound {actions:#?} {bound_premise:?}"
+                );
+            }
         }
 
         schedule
@@ -1295,7 +1297,6 @@ mod lowering {
                         hir::RelationTy::Table
                         | hir::RelationTy::Global { .. }
                         | hir::RelationTy::ExternConst { .. }
-                        | hir::RelationTy::SubstBest { .. }
                         | hir::RelationTy::Primitive { .. } => {}
                     }
 
@@ -1389,11 +1390,6 @@ mod lowering {
                             hir::RelationTy::Alias {} => panic!("primary join on alias"),
                             hir::RelationTy::Forall { .. } => {
                                 panic!("primary join on forall")
-                            }
-                            hir::RelationTy::SubstBest { .. } => {
-                                panic!(
-                                    "subst-best is action-only and cannot be joined in a premise"
-                                )
                             }
                             hir::RelationTy::Primitive { .. } => {
                                 // as log as the *input* columns are bound, we can still perform
@@ -1524,9 +1520,6 @@ mod lowering {
                     },
                     hir::RelationTy::Forall { .. } => panic!("semi-join forall"),
                     hir::RelationTy::Alias {} => panic!("semi-join alias"),
-                    hir::RelationTy::SubstBest { .. } => {
-                        panic!("subst-best is action-only and cannot be semi-joined in a premise")
-                    }
                     hir::RelationTy::Table => {
                         let (args, index) = register_columns_to_index(
                             table_uses,

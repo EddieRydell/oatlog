@@ -41,19 +41,25 @@ pub(crate) fn codegen_containers(theory: &Theory) -> ContainerCodegen {
             });
         }
 
-        let find_self_const = if is_symbolic {
-            quote! { let id = self.uf.#field.find_const(id); }
+        let find_self_imm = if is_symbolic {
+            quote! { let id = self.uf.#field.find_imm(id); }
         } else {
             quote! {}
         };
 
         match spec.kind {
-            ContainerKind::Vec(elem_ty) => {
+            ContainerKind::Vec(elem_ty) | ContainerKind::Set(elem_ty) => {
+                let is_set = matches!(spec.kind, ContainerKind::Set(_));
+                let arena_ty = if is_set {
+                    quote! { SetArena }
+                } else {
+                    quote! { VecArena }
+                };
                 let elem_data = &theory.types[elem_ty];
                 let elem_rust = ident::type_ty(elem_data);
                 let elem_is_sym = matches!(elem_data.kind, TypeKind::Symbolic);
                 struct_fields.push(quote! {
-                    pub #field: VecArena<#sort_ty, #elem_rust>,
+                    pub #field: #arena_ty<#sort_ty, #elem_rust>,
                 });
 
                 if is_symbolic {
@@ -84,56 +90,11 @@ pub(crate) fn codegen_containers(theory: &Theory) -> ContainerCodegen {
                 api_methods.extend(quote! {
                     #[must_use]
                     pub fn #get_fn(&self, id: #sort_ty) -> &[#elem_rust] {
-                        #find_self_const
+                        #find_self_imm
                         self.uf.containers.#field.get(id)
                     }
                     pub fn #intern_fn(&mut self, items: impl IntoIterator<Item = #elem_rust>) -> #sort_ty {
                         let val: Vec<#elem_rust> = #map_elem;
-                        #intern_call
-                    }
-                });
-            }
-            ContainerKind::Set(elem_ty) => {
-                let elem_data = &theory.types[elem_ty];
-                let elem_rust = ident::type_ty(elem_data);
-                let elem_is_sym = matches!(elem_data.kind, TypeKind::Symbolic);
-                struct_fields.push(quote! {
-                    pub #field: SetArena<#sort_ty, #elem_rust>,
-                });
-
-                if is_symbolic {
-                    let elem_uf = ident::type_uf(elem_data);
-                    canonicalize_body.extend(quote! {
-                        progress |= self.containers.#field.canonicalize_sym(
-                            &mut self.#field,
-                            self.#elem_uf.num_uprooted(),
-                            |x| self.#elem_uf.find(x),
-                        );
-                    });
-                    reset_body.extend(quote! {
-                        self.containers.#field.reset_uprooted();
-                    });
-                }
-
-                let map_elem = if elem_is_sym {
-                    let elem_uf = ident::type_uf(elem_data);
-                    quote! { items.into_iter().map(|x| self.uf.#elem_uf.find(x)).collect() }
-                } else {
-                    quote! { items.into_iter().collect() }
-                };
-                let intern_call = if is_symbolic {
-                    quote! { self.uf.containers.#field.intern_sym(&mut self.uf.#field, val) }
-                } else {
-                    quote! { self.uf.containers.#field.intern_prim(val) }
-                };
-                api_methods.extend(quote! {
-                    #[must_use]
-                    pub fn #get_fn(&self, id: #sort_ty) -> &std::collections::BTreeSet<#elem_rust> {
-                        #find_self_const
-                        self.uf.containers.#field.get(id)
-                    }
-                    pub fn #intern_fn(&mut self, items: impl IntoIterator<Item = #elem_rust>) -> #sort_ty {
-                        let val: std::collections::BTreeSet<#elem_rust> = #map_elem;
                         #intern_call
                     }
                 });
@@ -231,12 +192,12 @@ pub(crate) fn codegen_containers(theory: &Theory) -> ContainerCodegen {
                 };
                 api_methods.extend(quote! {
                     #[must_use]
-                    pub fn #get_fn(&self, id: #sort_ty) -> &std::collections::BTreeMap<#key_rust, #val_rust> {
-                        #find_self_const
+                    pub fn #get_fn(&self, id: #sort_ty) -> &[(#key_rust, #val_rust)] {
+                        #find_self_imm
                         self.uf.containers.#field.get(id)
                     }
                     pub fn #intern_fn(&mut self, items: impl IntoIterator<Item = (#key_rust, #val_rust)>) -> #sort_ty {
-                        let val: std::collections::BTreeMap<#key_rust, #val_rust> = items
+                        let val: Vec<(#key_rust, #val_rust)> = items
                             .into_iter()
                             .map(|(k, v)| (#map_k, #map_v))
                             .collect();

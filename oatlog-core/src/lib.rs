@@ -62,6 +62,56 @@ pub fn format_program(program: String) -> String {
     from_egglog_ast(to_egglog_ast(&program).unwrap())
 }
 
+/// Optional codegen features omitted by default to minimize generated code size
+/// and compile time.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodegenFeatures {
+    pub budgets: bool,
+    pub checkpoints: bool,
+    pub explanations: bool,
+    pub match_cap: bool,
+    pub stats: bool,
+}
+
+impl CodegenFeatures {
+    /// All optional codegen features disabled.
+    #[must_use]
+    pub const fn minimal() -> Self {
+        Self {
+            budgets: false,
+            checkpoints: false,
+            explanations: false,
+            match_cap: false,
+            stats: false,
+        }
+    }
+
+    /// All optional codegen features enabled.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            budgets: true,
+            checkpoints: true,
+            explanations: true,
+            match_cap: true,
+            stats: true,
+        }
+    }
+
+    /// Resolve optional codegen features from Cargo feature flags.
+    #[must_use]
+    pub const fn from_cargo_features() -> Self {
+        Self {
+            budgets: cfg!(feature = "budgets"),
+            checkpoints: cfg!(feature = "checkpoints"),
+            explanations: cfg!(feature = "explanations"),
+            match_cap: cfg!(feature = "match-cap"),
+            stats: cfg!(feature = "stats"),
+        }
+    }
+}
+
 /// Try to compile egglog program into a string
 ///
 /// # Errors
@@ -75,31 +125,56 @@ pub fn try_compile(input: &str) -> Result<(), String> {
     let input = Input::String(input.to_string().leak());
     let config = Configuration {
         file_not_found: FileNotFoundAction::EmitError,
-        panic_backtrace: BackTraceAction::ForceBacktraceErr,
+        panic_action: PanicAction::CatchAsErr,
         egglog_compat: EgglogCompatibility::PostStep,
+        features: CodegenFeatures::minimal(),
     };
 
     match universal(input, config) {
         Ok(_) => Ok(()),
         Err(CompileError::Err(err)) => Err(err.to_error_message()),
-        Err(CompileError::Panic {
-            message,
-            backtrace: _,
-        }) => Err(format!("PANIC: {message}")),
+        Err(CompileError::Panic { message }) => Err(format!("PANIC: {message}")),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn try_compile_tokens(input: proc_macro2::TokenStream) -> Result<(), String> {
+    let input = Input::Tokens(input);
+    let config = Configuration {
+        file_not_found: FileNotFoundAction::EmitError,
+        panic_action: PanicAction::CatchAsErr,
+        egglog_compat: EgglogCompatibility::PostStep,
+        features: CodegenFeatures::minimal(),
+    };
+
+    match universal(input, config) {
+        Ok(_) => Ok(()),
+        Err(CompileError::Err(err)) => Err(err.to_error_message()),
+        Err(CompileError::Panic { message }) => Err(format!("PANIC: {message}")),
     }
 }
 
 #[must_use]
 pub fn compile_str(input: &str, strict_egglog_compat: bool) -> String {
+    compile_str_with_features(input, strict_egglog_compat, CodegenFeatures::minimal())
+}
+
+#[must_use]
+pub fn compile_str_with_features(
+    input: &str,
+    strict_egglog_compat: bool,
+    features: CodegenFeatures,
+) -> String {
     let input = Input::String(input.to_string().leak());
     let config = Configuration {
         file_not_found: FileNotFoundAction::EmitError,
-        panic_backtrace: BackTraceAction::Passthrough,
+        panic_action: PanicAction::Passthrough,
         egglog_compat: if strict_egglog_compat {
             EgglogCompatibility::PostStep
         } else {
             EgglogCompatibility::PostSaturation
         },
+        features,
     };
 
     match universal(input, config) {
@@ -116,15 +191,29 @@ pub fn compile(
     input: proc_macro2::TokenStream,
     strict_egglog_compat: bool,
 ) -> proc_macro2::TokenStream {
+    compile_with_features(
+        input,
+        strict_egglog_compat,
+        CodegenFeatures::from_cargo_features(),
+    )
+}
+
+#[must_use]
+pub fn compile_with_features(
+    input: proc_macro2::TokenStream,
+    strict_egglog_compat: bool,
+    features: CodegenFeatures,
+) -> proc_macro2::TokenStream {
     let input = Input::Tokens(input);
     let config = Configuration {
         file_not_found: FileNotFoundAction::EmitError,
-        panic_backtrace: BackTraceAction::ForceBacktracePanic,
+        panic_action: PanicAction::Passthrough,
         egglog_compat: if strict_egglog_compat {
             EgglogCompatibility::PostStep
         } else {
             EgglogCompatibility::PostSaturation
         },
+        features,
     };
 
     match universal(input, config) {
@@ -141,8 +230,9 @@ pub fn compile_rustdoc(input: proc_macro2::TokenStream) -> proc_macro2::TokenStr
     let input = Input::Tokens(input);
     let config = Configuration {
         file_not_found: FileNotFoundAction::ImmediatePanic,
-        panic_backtrace: BackTraceAction::Passthrough,
+        panic_action: PanicAction::Passthrough,
         egglog_compat: EgglogCompatibility::PostStep,
+        features: CodegenFeatures::from_cargo_features(),
     };
 
     match universal(input, config) {
@@ -185,11 +275,9 @@ enum FileNotFoundAction {
 }
 
 #[derive(Copy, Clone, Default)]
-enum BackTraceAction {
-    /// Catch panic and re-emit panic that contains the backtrace as a message
-    ForceBacktracePanic,
-    /// Catch panic and emit it as an error
-    ForceBacktraceErr,
+enum PanicAction {
+    /// Catch panic via `catch_unwind` and return it as a `CompileError::Panic`
+    CatchAsErr,
     /// Do nothing with panics
     #[default]
     Passthrough,
@@ -222,16 +310,14 @@ impl EgglogCompatibility {
 #[derive(Copy, Clone, Default)]
 struct Configuration {
     file_not_found: FileNotFoundAction,
-    panic_backtrace: BackTraceAction,
+    panic_action: PanicAction,
     egglog_compat: EgglogCompatibility,
+    features: CodegenFeatures,
 }
 
 enum CompileError {
     #[allow(unused)]
-    Panic {
-        message: String,
-        backtrace: String,
-    },
+    Panic { message: String },
     Err(frontend::span::MError),
 }
 
@@ -248,18 +334,12 @@ fn universal(input: Input, config: Configuration) -> Result<Output, CompileError
 
     return tracing::info_span!("oatlog", digest = input.digest()).in_scope(|| {
         let compile = || compile_impl(input.into_sexp()?, config);
-        let output = match config.panic_backtrace {
-            BackTraceAction::ForceBacktracePanic => match panic_to_err(compile) {
+        let output = match config.panic_action {
+            PanicAction::CatchAsErr => match panic_to_err(compile) {
                 Ok(output) => output.map_err(CompileError::Err),
-                Err((msg, backtrace)) => {
-                    panic!("{msg}\n{backtrace}");
-                }
+                Err(message) => Err(CompileError::Panic { message }),
             },
-            BackTraceAction::ForceBacktraceErr => match panic_to_err(compile) {
-                Ok(output) => output.map_err(CompileError::Err),
-                Err((message, backtrace)) => Err(CompileError::Panic { message, backtrace }),
-            },
-            BackTraceAction::Passthrough => compile().map_err(CompileError::Err),
+            PanicAction::Passthrough => compile().map_err(CompileError::Err),
         };
         let ms = epoch.elapsed().as_millis();
         tracing::info!("oatlog compilation finished in {ms}ms");
@@ -286,33 +366,14 @@ fn universal(input: Input, config: Configuration) -> Result<Output, CompileError
         Ok(Output::Tokens(generated_tokens))
     }
 
-    fn panic_to_err<B>(f: impl FnOnce() -> B + UnwindSafe) -> Result<B, (String, String)> {
-        use std::sync::Mutex;
-        static BACKTRACE: Mutex<String> = Mutex::new(String::new());
-
-        let old_hook = std::panic::take_hook();
-
-        std::panic::set_hook(Box::new(|_| {
-            let capture = std::backtrace::Backtrace::force_capture().to_string();
-            let mut handle = BACKTRACE.lock().unwrap();
-            *handle = capture;
-            drop(handle);
-        }));
-        let result = std::panic::catch_unwind(f).map_err(|err| {
-            let panic_information = match err.downcast::<String>() {
-                Ok(s) => *s,
-                Err(err) => match err.downcast::<&str>() {
-                    Ok(s) => s.to_string(),
-                    Err(_err) => "unknown panic payload".to_string(),
-                },
-            };
-
-            let backtrace: String = std::mem::take(&mut *BACKTRACE.lock().unwrap());
-
-            (panic_information, backtrace)
-        });
-        std::panic::set_hook(old_hook);
-        result
+    fn panic_to_err<B>(f: impl FnOnce() -> B + UnwindSafe) -> Result<B, String> {
+        std::panic::catch_unwind(f).map_err(|err| match err.downcast::<String>() {
+            Ok(s) => *s,
+            Err(err) => match err.downcast::<&str>() {
+                Ok(s) => s.to_string(),
+                Err(_err) => "unknown panic payload".to_string(),
+            },
+        })
     }
 }
 

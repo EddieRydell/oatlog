@@ -7,6 +7,11 @@ edition = "2024"
 proc-macro = true
 
 [features]
+budgets = ["oatlog-core/budgets"]
+checkpoints = ["oatlog-core/checkpoints"]
+explanations = ["oatlog-core/explanations"]
+match-cap = ["oatlog-core/match-cap"]
+stats = ["oatlog-core/stats"]
 serde = ["oatlog-core/serde"]
 
 [dependencies]

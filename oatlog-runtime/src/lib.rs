@@ -1,38 +1,48 @@
 //! Minimal, WASM-clean runtime library used by AOT-compiled `oatlog` theories.
-#![allow(unsafe_code)]
 
+pub mod aggregate;
+pub mod best_enode;
 pub mod containers;
 pub mod explain;
 mod generic;
 mod global_vars;
 mod index;
 mod row;
+pub mod secondary;
 pub mod slotted;
+pub mod table_storage;
 pub mod table_undo;
 mod uf;
 
 pub use crate::{
-    containers::{MapArena, MapCanonOp, MapCanonOut, SetArena, VecArena},
+    aggregate::{
+        TopKControl, aggregate_count, aggregate_max, aggregate_min, aggregate_scalar,
+        aggregate_sum_f64, aggregate_sum_i64, aggregate_topk,
+    },
+    best_enode::{BestEnodeCheckpointFrame, BestEnodeState, BestEnodeUndo, BestEntry},
+    containers::{
+        MapArena, MapCanonOp, MapCanonOut, SetArena, VecArena, map_contains, map_get, map_insert,
+        map_remove, set_contains, set_diff, set_insert, set_intersect, set_remove, set_union,
+    },
     explain::{ExplainForest, Explanation, ProofStep, ProofStepReason, RawReason, TaggedId},
     generic::{EclassProvider, EclassRepr, RelationElement, ReprU32},
     global_vars::GlobalVars,
     index::dedup_suffix,
-    row::{
-        IndexRow, RadixRowKey, RadixSortable, SimdRow,
-        mk_rowsort::{
-            RowSort0001, RowSort001, RowSort01, RowSort1, RowSort0010, RowSort010, RowSort10,
-            RowSort0011, RowSort011, RowSort11, RowSort0100, RowSort100, RowSort0101, RowSort101,
-            RowSort0110, RowSort110, RowSort0111, RowSort111, RowSort1000, RowSort1001,
-            RowSort1010, RowSort1011, RowSort1100, RowSort1101, RowSort1110, RowSort1111,
-        },
-        sort_rows,
-    },
+    row::{RadixRowKey, sort_by_radix_key, sort_rows},
+    secondary::DeferredSecondaryIndex,
     slotted::{
-        Applied, MatchedExtras, Slot, SlotExtras, SlotMapArena, SlotMapId, SlotNormalizer,
-        SlottedUnionFind, TransportMaps, match_transport_slot, transport_applied, transport_slot,
+        Applied, MatchedExtras, Slot, SlotArenaMark, SlotExtras, SlotMapArena, SlotMapId,
+        SlotNormalizer, SlottedUnionFind, SymmetryGroup, TransportMaps, match_transport_slot,
+        transport_applied, transport_slot,
+    },
+    table_storage::{
+        compact_rel_all, rebuild_hashmap_rel_all, rebuild_unary_rel_all, retain_hashmap_rel_rows,
+        retain_unary_rel_rows, sync_hashmap_rel_rows, sync_unary_rel_rows,
+        sync_unary_rel_rows_mapped,
     },
     table_undo::{
-        MapUndoLog, TableSnapshots, TimestampedRow, VecUndoLog, iter_since_rows, restore_new_at_ts,
+        HashMapFdCheckpointFrame, HashMapRelCheckpointFrame, MapUndoLog, StdFdCheckpointFrame,
+        TimestampedRow, UnaryRelCheckpointFrame, VecUndoLog, iter_since_rows, restore_new_at_ts,
         restore_new_at_ts_row, rollback_all_log, rollback_all_log_ts, sort_by_ts,
     },
     uf::UnionFind,
@@ -60,16 +70,16 @@ pub const DEBUG_INVARIANTS: bool = cfg!(feature = "debug-invariants");
 /// Whether generated theories record per-ruleset step/canonicalize counters.
 pub const STATS_ENABLED: bool = cfg!(feature = "stats");
 
-/// Fast, deterministic non-cryptographic hasher (FxHash) with zero `getrandom` dependency.
+/// Fast, deterministic non-cryptographic hasher (`FxHash`) with zero `getrandom` dependency.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct FxHasher {
     hash: u64,
 }
 
-const FX_K: u64 = 0x517cc1b727220a95;
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 
 impl FxHasher {
-    #[inline(always)]
+    #[inline]
     fn add_to_hash(&mut self, i: u64) {
         self.hash = self.hash.rotate_left(5).bitxor(i).wrapping_mul(FX_K);
     }
@@ -79,14 +89,14 @@ trait BitXorExt {
     fn bitxor(self, rhs: Self) -> Self;
 }
 impl BitXorExt for u64 {
-    #[inline(always)]
+    #[inline]
     fn bitxor(self, rhs: Self) -> Self {
         self ^ rhs
     }
 }
 
 impl Hasher for FxHasher {
-    #[inline(always)]
+    #[inline]
     fn finish(&self) -> u64 {
         self.hash
     }
@@ -113,23 +123,23 @@ impl Hasher for FxHasher {
             self.add_to_hash(u64::from(b));
         }
     }
-    #[inline(always)]
+    #[inline]
     fn write_u8(&mut self, i: u8) {
         self.add_to_hash(u64::from(i));
     }
-    #[inline(always)]
+    #[inline]
     fn write_u16(&mut self, i: u16) {
         self.add_to_hash(u64::from(i));
     }
-    #[inline(always)]
+    #[inline]
     fn write_u32(&mut self, i: u32) {
         self.add_to_hash(u64::from(i));
     }
-    #[inline(always)]
+    #[inline]
     fn write_u64(&mut self, i: u64) {
         self.add_to_hash(i);
     }
-    #[inline(always)]
+    #[inline]
     fn write_usize(&mut self, i: usize) {
         self.add_to_hash(i as u64);
     }
@@ -141,7 +151,7 @@ pub struct FxBuildHasher;
 
 impl BuildHasher for FxBuildHasher {
     type Hasher = FxHasher;
-    #[inline(always)]
+    #[inline]
     fn build_hasher(&self) -> FxHasher {
         FxHasher { hash: 0 }
     }
@@ -158,6 +168,10 @@ pub mod serde_map {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::hash::Hash;
 
+    /// Serialize `map` as a sequence of `(K, V)` pairs.
+    ///
+    /// # Errors
+    /// Returns any error produced by `serializer`.
     pub fn serialize<S, K, V>(map: &HashMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -168,6 +182,10 @@ pub mod serde_map {
         entries.serialize(serializer)
     }
 
+    /// Deserialize a [`HashMap<K, V>`] from a sequence of `(K, V)` pairs.
+    ///
+    /// # Errors
+    /// Returns any error produced by `deserializer`.
     pub fn deserialize<'de, D, K, V>(deserializer: D) -> Result<HashMap<K, V>, D::Error>
     where
         D: Deserializer<'de>,
@@ -179,9 +197,15 @@ pub mod serde_map {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Default)]
+#[derive(Copy, Clone, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OrdF64(pub f64);
+impl PartialEq for OrdF64 {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
 impl Eq for OrdF64 {}
 impl PartialOrd for OrdF64 {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -210,24 +234,6 @@ impl RelationElement for OrdF64 {
     const MAX_ID: Self = OrdF64(f64::MAX);
 }
 
-#[inline]
-pub fn retain_hashmap<Key: Hash + Copy, Val: Copy, Row: Copy>(
-    map: &mut HashMap<Key, Val>,
-    out: &mut Vec<Row>,
-    pack_key_val: impl Fn(Key, Val) -> Row,
-    mut row_is_root: impl FnMut(Row) -> bool,
-) {
-    map.retain(|&key, &mut val| {
-        let row = pack_key_val(key, val);
-        if row_is_root(row) {
-            true
-        } else {
-            out.push(row);
-            false
-        }
-    });
-}
-
 /// Append-only chained hash multi-map (`Key -> [Value]`), supporting `O(1)` incremental
 /// appends (`push` / `extend_rows`) without cloning or sorting.
 #[derive(Clone, Debug, Default)]
@@ -250,6 +256,21 @@ pub struct IndexedSortedList<Key, Value> {
     #[cfg_attr(feature = "serde", serde(skip))]
     undo_push: Vec<(Key, u32)>,
 }
+impl<Key, Value> IndexedSortedList<Key, Value> {
+    /// Construct an empty [`IndexedSortedList`] without requiring `Default` on `Key` or `Value`.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::default(),
+            entries: Vec::new(),
+            dead: 0,
+            checkpoints: Vec::new(),
+            undo_push: Vec::new(),
+        }
+    }
+}
+
 impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
     #[inline]
     pub fn clear(&mut self) {
@@ -305,11 +326,11 @@ impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
     /// Append a single `(key, value)` entry in `O(1)` amortized time.
     #[inline]
     pub fn push(&mut self, key: Key, value: Value) {
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "we OOM before exhausting u32 ids"
-        )]
-        let idx = self.entries.len() as u32;
+        let idx = u32::try_from(self.entries.len()).expect("IndexedSortedList overflow");
+        assert!(
+            idx != u32::MAX,
+            "IndexedSortedList overflow: u32::MAX sentinel collision"
+        );
         let prev = match self.map.entry(key) {
             HashMapEntry::Occupied(mut e) => std::mem::replace(e.get_mut(), idx),
             HashMapEntry::Vacant(e) => {
@@ -332,8 +353,7 @@ impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
         let mut prev = u32::MAX;
         let mut cur = head;
         while cur != u32::MAX {
-            // SAFETY: every index in `map` and `entries` is `< entries.len()`.
-            let (v, next) = unsafe { *self.entries.get_unchecked(cur as usize) };
+            let (v, next) = self.entries[cur as usize];
             if v == value {
                 if prev == u32::MAX {
                     if next == u32::MAX {
@@ -342,10 +362,7 @@ impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
                         self.map.insert(key, next);
                     }
                 } else {
-                    // SAFETY: `prev < entries.len()`.
-                    unsafe {
-                        self.entries.get_unchecked_mut(prev as usize).1 = next;
-                    }
+                    self.entries[prev as usize].1 = next;
                 }
                 self.dead += 1;
                 return true;
@@ -397,8 +414,7 @@ impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
                 if cur == u32::MAX {
                     return None;
                 }
-                // SAFETY: every index inserted into `map` and `entries` is `< entries.len()`.
-                let (value, next) = unsafe { *self.entries.get_unchecked(cur as usize) };
+                let (value, next) = self.entries[cur as usize];
                 cur = next;
                 Some((key, value))
             })
@@ -411,8 +427,7 @@ impl<Key: Copy + Ord + Hash, Value: Copy + Ord> IndexedSortedList<Key, Value> {
             if cur == u32::MAX {
                 return None;
             }
-            // SAFETY: every index inserted into `map` and `entries` is `< entries.len()`.
-            let (value, next) = unsafe { *self.entries.get_unchecked(cur as usize) };
+            let (value, next) = self.entries[cur as usize];
             cur = next;
             Some(value)
         })
@@ -500,13 +515,80 @@ relation_element_wrapper_ty!(
     TimeStamp
 );
 
-/// String interner shared between compile-time literals and runtime string operations.
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct StringIntern {
-    to_id: std::collections::BTreeMap<String, IString>,
-    to_string: Vec<String>,
+#[inline]
+fn hash_str(s: &str) -> u64 {
+    let mut h = FxHasher::default();
+    s.hash(&mut h);
+    h.finish()
 }
+
+/// String interner shared between compile-time literals and runtime string operations.
+///
+/// Stores a single heap copy of each interned string in `to_string`, indexed by a
+/// `hashbrown::HashTable<IString>` using [`FxHasher`] for `O(1)` lookup.
+#[derive(Clone, Debug, Default)]
+pub struct StringIntern {
+    to_string: Vec<String>,
+    to_id: hashbrown::HashTable<IString>,
+}
+
+impl PartialEq for StringIntern {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.to_string == other.to_string
+    }
+}
+impl Eq for StringIntern {}
+impl PartialOrd for StringIntern {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for StringIntern {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.to_string.cmp(&other.to_string)
+    }
+}
+impl Hash for StringIntern {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.to_string.hash(state);
+    }
+}
+
+#[cfg(feature = "serde")]
+mod serde_string_intern {
+    use super::{IString, StringIntern, hash_str};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    impl Serialize for StringIntern {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.to_string.serialize(serializer)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for StringIntern {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let to_string = Vec::<String>::deserialize(deserializer)?;
+            let mut to_id: hashbrown::HashTable<IString> =
+                hashbrown::HashTable::with_capacity(to_string.len());
+            for (idx, s) in to_string.iter().enumerate() {
+                let h = hash_str(s);
+                let id = IString(u32::try_from(idx).map_err(serde::de::Error::custom)?);
+                if to_id
+                    .find(h, |&existing| to_string[existing.0 as usize] == *s)
+                    .is_none()
+                {
+                    to_id.insert_unique(h, id, |&existing| hash_str(&to_string[existing.0 as usize]));
+                }
+            }
+            Ok(Self { to_string, to_id })
+        }
+    }
+}
+
 impl StringIntern {
     #[inline]
     #[must_use]
@@ -515,23 +597,30 @@ impl StringIntern {
     }
     #[inline]
     pub fn intern(&mut self, s: String) -> IString {
-        if let Some(&id) = self.to_id.get(&s) {
+        let h = hash_str(&s);
+        let to_string = &self.to_string;
+        if let Some(&id) = self.to_id.find(h, |&id| to_string[id.0 as usize] == s) {
             return id;
         }
-        let next_id = IString(u32::try_from(self.to_string.len()).unwrap());
-        self.to_string.push(s.clone());
-        self.to_id.insert(s, next_id);
+        let next_id = IString(u32::try_from(self.to_string.len()).expect("StringIntern overflow"));
+        self.to_string.push(s);
+        let to_string = &self.to_string;
+        self.to_id
+            .insert_unique(h, next_id, |&existing| hash_str(&to_string[existing.0 as usize]));
         next_id
     }
     #[inline]
     pub fn intern_str(&mut self, s: &str) -> IString {
-        if let Some(&id) = self.to_id.get(s) {
+        let h = hash_str(s);
+        let to_string = &self.to_string;
+        if let Some(&id) = self.to_id.find(h, |&id| to_string[id.0 as usize] == s) {
             return id;
         }
-        let next_id = IString(u32::try_from(self.to_string.len()).unwrap());
-        let owned = s.to_owned();
-        self.to_string.push(owned.clone());
-        self.to_id.insert(owned, next_id);
+        let next_id = IString(u32::try_from(self.to_string.len()).expect("StringIntern overflow"));
+        self.to_string.push(s.to_owned());
+        let to_string = &self.to_string;
+        self.to_id
+            .insert_unique(h, next_id, |&existing| hash_str(&to_string[existing.0 as usize]));
         next_id
     }
     #[must_use]
@@ -565,9 +654,13 @@ impl StringIntern {
     #[inline]
     pub fn rollback(&mut self, saved_len: usize) {
         while self.to_string.len() > saved_len {
-            if let Some(s) = self.to_string.pop() {
-                self.to_id.remove(&s);
+            let idx = self.to_string.len() - 1;
+            let target = IString(idx as u32);
+            let h = hash_str(&self.to_string[idx]);
+            if let Ok(entry) = self.to_id.find_entry(h, |&id| id == target) {
+                entry.remove();
             }
+            self.to_string.pop();
         }
     }
 }
@@ -703,9 +796,9 @@ pub fn extract_costs_with<
     cost_fn: &mut C,
 ) -> std::collections::BTreeMap<Eclass, (C::Cost, Enode)> {
     use std::cmp::Reverse;
-    use std::collections::{BTreeMap, BinaryHeap};
+    use std::collections::BinaryHeap;
 
-    let mut eclass_to_id: BTreeMap<Eclass, usize> = BTreeMap::new();
+    let mut eclass_to_id: HashMap<Eclass, usize> = HashMap::default();
     let mut id_to_eclass: Vec<Eclass> = Vec::new();
     let mut get_ec_id = |ec: Eclass| -> usize {
         *eclass_to_id.entry(ec).or_insert_with(|| {
@@ -715,10 +808,14 @@ pub fn extract_costs_with<
         })
     };
 
-    let mut enodes: Vec<(Enode, usize, Vec<usize>)> = Vec::new();
+    let mut enodes: Vec<(Enode, usize, Vec<(Eclass, usize)>)> = Vec::new();
     for (enode, ec) in enode_to_eclass {
         let ec_id = get_ec_id(ec);
-        let inputs: Vec<usize> = enode.inputs().into_iter().map(&mut get_ec_id).collect();
+        let inputs: Vec<(Eclass, usize)> = enode
+            .inputs()
+            .into_iter()
+            .map(|c| (c, get_ec_id(c)))
+            .collect();
         enodes.push((enode, ec_id, inputs));
     }
     // Sort enodes deterministically so tie-breaking is reproducible.
@@ -731,7 +828,7 @@ pub fn extract_costs_with<
     let mut enode_unready: Vec<usize> = vec![0; num_enodes];
 
     for (en_idx, (_, _, inputs)) in enodes.iter().enumerate() {
-        let mut uniq_inputs = inputs.clone();
+        let mut uniq_inputs: Vec<usize> = inputs.iter().map(|&(_, id)| id).collect();
         uniq_inputs.sort_unstable();
         uniq_inputs.dedup();
         enode_unready[en_idx] = uniq_inputs.len();
@@ -797,11 +894,18 @@ pub fn extract_costs_with<
             if enode_unready[reader_idx] != 0 {
                 continue;
             }
-            let (reader_enode, parent_ec, _) = &enodes[reader_idx];
+            let (reader_enode, parent_ec, reader_inputs) = &enodes[reader_idx];
             let reader_enode = *reader_enode;
             let parent_ec = *parent_ec;
             let cost_opt = cost_fn.cost(reader_enode, |child_ec| {
-                let cid = eclass_to_id[&child_ec];
+                let cid = if reader_inputs.len() <= 8 {
+                    reader_inputs
+                        .iter()
+                        .find_map(|&(ec, id)| (ec == child_ec).then_some(id))
+                        .unwrap_or_else(|| eclass_to_id[&child_ec])
+                } else {
+                    eclass_to_id[&child_ec]
+                };
                 best[cid].as_ref().unwrap().0.clone()
             });
             if let Some(new_cost) = cost_opt {
@@ -999,50 +1103,126 @@ impl RunBudget {
     }
 }
 
+/// WASM-safe monotonic timer wrapper.
+///
+/// Wraps [`std::time::Instant`] on native targets and becomes a zero-cost no-op on `wasm32`
+/// so `oatlog-runtime` never panics at runtime in WebAssembly.
+#[derive(Copy, Clone, Debug)]
+pub struct MonotonicTimer {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+impl MonotonicTimer {
+    #[inline]
+    #[must_use]
+    pub fn now() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn elapsed(self) -> std::time::Duration {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start.elapsed()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            std::time::Duration::ZERO
+        }
+    }
+}
+
 /// Internal per-run match & deadline tracker passed into budgeted rule application.
 #[derive(Clone, Debug)]
 pub struct MatchBudget {
     pub matches: usize,
     pub max_matches: Option<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub deadline: Option<std::time::Instant>,
     pub stopped: Option<StopReason>,
 }
 
 impl MatchBudget {
+    /// Construct a match budget from `budget` starting now (WASM-safe).
+    #[must_use]
+    pub fn from_run_budget(budget: &RunBudget) -> Self {
+        Self {
+            matches: 0,
+            max_matches: budget.max_matches,
+            #[cfg(not(target_arch = "wasm32"))]
+            deadline: budget
+                .timeout
+                .and_then(|d| std::time::Instant::now().checked_add(d)),
+            stopped: None,
+        }
+    }
+
+    /// Construct a match budget from `budget` and a [`MonotonicTimer`] (WASM-safe).
+    #[must_use]
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    pub fn from_timer(budget: &RunBudget, start: MonotonicTimer) -> Self {
+        Self {
+            matches: 0,
+            max_matches: budget.max_matches,
+            #[cfg(not(target_arch = "wasm32"))]
+            deadline: budget.timeout.and_then(|d| start.start.checked_add(d)),
+            stopped: None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn from_budget(budget: &RunBudget, start: std::time::Instant) -> Self {
         Self {
             matches: 0,
             max_matches: budget.max_matches,
-            deadline: budget.timeout.map(|d| start + d),
+            deadline: budget.timeout.and_then(|d| start.checked_add(d)),
             stopped: None,
         }
     }
+
+    #[cfg(target_arch = "wasm32")]
+    #[must_use]
+    pub fn from_budget(budget: &RunBudget, _start: std::time::Instant) -> Self {
+        Self {
+            matches: 0,
+            max_matches: budget.max_matches,
+            stopped: None,
+        }
+    }
+
     #[must_use]
     pub fn unlimited() -> Self {
         Self {
             matches: 0,
             max_matches: None,
+            #[cfg(not(target_arch = "wasm32"))]
             deadline: None,
             stopped: None,
         }
     }
+
     #[inline]
     pub fn consume_match(&mut self) -> bool {
-        if let Some(max) = self.max_matches {
-            if self.matches >= max {
-                self.stopped = Some(StopReason::MatchLimit);
-                return false;
-            }
+        if let Some(max) = self.max_matches
+            && self.matches >= max
+        {
+            self.stopped = Some(StopReason::MatchLimit);
+            return false;
         }
         self.matches += 1;
-        if self.matches & 1023 == 0 {
-            if let Some(deadline) = self.deadline {
-                if std::time::Instant::now() >= deadline {
-                    self.stopped = Some(StopReason::Timeout);
-                    return false;
-                }
-            }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.matches.trailing_zeros() >= 10
+            && let Some(deadline) = self.deadline
+            && std::time::Instant::now() >= deadline
+        {
+            self.stopped = Some(StopReason::Timeout);
+            return false;
         }
         true
     }
@@ -1163,7 +1343,7 @@ impl BackoffScheduler {
                 times_banned: 0,
             });
         let shift = u32::try_from(entry.times_banned.min(30)).unwrap();
-        let factor = 1usize << shift;
+        let factor = 1_usize << shift;
         let threshold = entry.match_limit.saturating_mul(factor);
         if matches > threshold {
             let ban = entry.ban_length.saturating_mul(factor);
@@ -1179,10 +1359,9 @@ impl BackoffScheduler {
                 .rulesets
                 .values()
                 .all(|e| self.iteration < e.banned_until)
+            && let Some(earliest) = self.rulesets.values().map(|e| e.banned_until).min()
         {
-            if let Some(earliest) = self.rulesets.values().map(|e| e.banned_until).min() {
-                self.iteration = earliest;
-            }
+            self.iteration = earliest;
         }
     }
     #[must_use]
@@ -1190,3 +1369,577 @@ impl BackoffScheduler {
         self.iteration
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ord_f64_eq_ord_hash_laws_for_special_values() {
+        let neg_zero = OrdF64(-0.0);
+        let pos_zero = OrdF64(0.0);
+        let nan1 = OrdF64(f64::NAN);
+        let nan2 = OrdF64(f64::from_bits(f64::NAN.to_bits() | 1));
+        let neg_nan = OrdF64(-f64::NAN);
+
+        let samples = [
+            neg_nan,
+            OrdF64(f64::NEG_INFINITY),
+            OrdF64(-1.5),
+            neg_zero,
+            pos_zero,
+            OrdF64(1.5),
+            OrdF64(f64::INFINITY),
+            nan1,
+            nan2,
+        ];
+
+        let hash_of = |x: OrdF64| {
+            let mut h = FxHasher::default();
+            x.hash(&mut h);
+            h.finish()
+        };
+
+        // -0.0 != +0.0, matching total_cmp and to_bits Hash
+        assert_ne!(neg_zero, pos_zero);
+        assert_eq!(neg_zero.cmp(&pos_zero), Ordering::Less);
+        // NaN is reflexive under Eq!
+        assert_eq!(nan1, nan1);
+        assert_eq!(nan1.cmp(&nan1), Ordering::Equal);
+        assert_ne!(nan1, nan2);
+
+        for &a in &samples {
+            assert_eq!(a, a);
+            assert_eq!(a.cmp(&a), Ordering::Equal);
+            for &b in &samples {
+                let eq = a == b;
+                let ord_eq = a.cmp(&b) == Ordering::Equal;
+                assert_eq!(eq, ord_eq, "Eq/Ord mismatch for {a:?} vs {b:?}");
+                assert_eq!(a == b, b == a);
+                if eq {
+                    assert_eq!(hash_of(a), hash_of(b));
+                }
+            }
+        }
+
+        // Works cleanly as a HashMap/BTreeMap key even for NaN and +/-0.0.
+        let mut hm: HashMap<OrdF64, usize> = HashMap::default();
+        for (i, &v) in samples.iter().enumerate() {
+            hm.insert(v, i);
+        }
+        for (i, &v) in samples.iter().enumerate() {
+            assert_eq!(hm.get(&v), Some(&i));
+        }
+    }
+
+    #[test]
+    fn indexed_sorted_list_push_remove_compact_and_rollback() {
+        let mut list: IndexedSortedList<u32, u32> = IndexedSortedList::default();
+        assert!(list.is_empty());
+
+        list.push(1, 10);
+        list.push(1, 20);
+        list.push(2, 30);
+        assert_eq!(list.len(), 3);
+        let mut v1: Vec<u32> = list.iter(1).collect();
+        v1.sort_unstable();
+        assert_eq!(v1, vec![10, 20]);
+
+        // Checkpoint + push + rollback
+        list.checkpoint();
+        list.push(1, 99);
+        list.push(3, 40);
+        assert_eq!(list.len(), 5);
+        assert!(list.contains_key(&3));
+        list.rollback();
+        assert_eq!(list.len(), 3);
+        assert!(!list.contains_key(&3));
+        let mut v1_after: Vec<u32> = list.iter(1).collect();
+        v1_after.sort_unstable();
+        assert_eq!(v1_after, vec![10, 20]);
+
+        // Remove and needs_compact
+        assert!(list.remove(1, 10));
+        assert!(!list.remove(1, 10));
+        assert_eq!(list.iter(1).collect::<Vec<_>>(), vec![20]);
+        assert!(list.remove(1, 20));
+        assert!(!list.contains_key(&1));
+
+        for i in 0_u32..100 {
+            list.push(10, i);
+        }
+        assert!(!list.needs_compact());
+        for i in 0_u32..70 {
+            assert!(list.remove(10, i));
+        }
+        assert!(list.needs_compact());
+        assert_eq!(list.len(), 31);
+    }
+
+    #[test]
+    fn string_intern_basic_and_rollback() {
+        let mut intern = StringIntern::new();
+        let a = intern.intern("alpha".to_owned());
+        let b = intern.intern_str("beta");
+        assert_eq!(intern.intern_str("alpha"), a);
+        assert_eq!(intern.intern("beta".to_owned()), b);
+        assert_eq!(intern.lookup(a), "alpha");
+        assert_eq!(intern.try_lookup(b), Some("beta"));
+        assert_eq!(intern.try_lookup(IString(99)), None);
+
+        let cp = intern.checkpoint();
+        let c = intern.intern_str("gamma");
+        let d = intern.intern("delta".to_owned());
+        assert_eq!(intern.len(), 4);
+        assert_eq!(intern.lookup(c), "gamma");
+        assert_eq!(intern.lookup(d), "delta");
+
+        intern.rollback(cp);
+        assert_eq!(intern.len(), 2);
+        assert_eq!(intern.try_lookup(c), None);
+        // Re-interning "gamma" allocates cleanly after rollback
+        let c2 = intern.intern_str("gamma");
+        assert_eq!(c2, c);
+        assert_eq!(intern.lookup(c2), "gamma");
+    }
+
+    #[test]
+    fn match_budget_and_monotonic_timer() {
+        let timer = MonotonicTimer::now();
+        let _elapsed = timer.elapsed();
+
+        let rb = RunBudget::new().with_max_matches(3);
+        let mut mb = MatchBudget::from_timer(&rb, timer);
+        assert!(mb.consume_match());
+        assert!(mb.consume_match());
+        assert!(mb.consume_match());
+        assert!(!mb.consume_match());
+        assert_eq!(mb.stopped, Some(StopReason::MatchLimit));
+
+        let mut mb2 = MatchBudget::from_run_budget(&RunBudget::new().with_max_matches(1));
+        assert!(mb2.consume_match());
+        assert!(!mb2.consume_match());
+    }
+
+    #[test]
+    fn extract_costs_with_prefers_cheaper_and_handles_shared_inputs() {
+        #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+        enum Node {
+            Leaf(u32),
+            Add(u32, u32),
+        }
+        impl EnodeInputs<u32> for Node {
+            fn inputs(self) -> Vec<u32> {
+                match self {
+                    Self::Leaf(_) => Vec::new(),
+                    Self::Add(a, b) => vec![a, b],
+                }
+            }
+        }
+        impl EnodeDefaultCost for Node {
+            fn default_cost(self) -> Option<u64> {
+                match self {
+                    Self::Leaf(c) => Some(u64::from(c)),
+                    Self::Add(_, _) => Some(1),
+                }
+            }
+        }
+
+        let enodes = vec![
+            (Node::Leaf(10), 0_u32),
+            (Node::Leaf(2), 0_u32),
+            (Node::Leaf(5), 1_u32),
+            (Node::Add(0, 0), 2_u32),
+            (Node::Add(0, 1), 2_u32),
+            (Node::Add(2, 2), 3_u32),
+        ];
+        let best = extract_costs_with(enodes.into_iter(), &mut DefaultCost);
+        assert_eq!(best[&0], (2, Node::Leaf(2)));
+        assert_eq!(best[&1], (5, Node::Leaf(5)));
+        assert_eq!(best[&2], (5, Node::Add(0, 0)));
+        assert_eq!(best[&3], (11, Node::Add(2, 2)));
+    }
+
+    #[cfg(feature = "serde")]
+    mod serde_tests {
+        use super::*;
+        use crate::containers::{MapArena, SetArena, VecArena};
+        use crate::slotted::{Applied, Slot, SlotMapArena, SlottedUnionFind};
+        use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+        use serde::ser::{
+            self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+            SerializeTuple, SerializeTupleStruct, SerializeTupleVariant,
+        };
+        use serde::{Deserialize, Serialize};
+        use std::fmt;
+
+        /// Minimal in-memory serde value tree for roundtrip and malformed-input testing
+        /// without adding any external dev-dependency.
+        #[derive(Clone, Debug, PartialEq)]
+        enum Val {
+            Bool(bool),
+            I64(i64),
+            U64(u64),
+            F64(f64),
+            Str(String),
+            None,
+            Some(Box<Val>),
+            Seq(Vec<Val>),
+            Map(Vec<(Val, Val)>),
+        }
+
+        #[derive(Debug)]
+        struct ErrMsg(String);
+        impl fmt::Display for ErrMsg {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for ErrMsg {}
+        impl ser::Error for ErrMsg {
+            fn custom<T: fmt::Display>(msg: T) -> Self {
+                Self(msg.to_string())
+            }
+        }
+        impl de::Error for ErrMsg {
+            fn custom<T: fmt::Display>(msg: T) -> Self {
+                Self(msg.to_string())
+            }
+        }
+
+        struct ValSer;
+        struct SeqSer(Vec<Val>);
+        struct MapSer(Vec<(Val, Val)>, Option<Val>);
+        struct StructSer(Vec<(Val, Val)>);
+
+        impl SerializeSeq for SeqSer {
+            type Ok = Val;
+            type Error = ErrMsg;
+            fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ErrMsg> {
+                self.0.push(v.serialize(ValSer)?);
+                Ok(())
+            }
+            fn end(self) -> Result<Val, ErrMsg> {
+                Ok(Val::Seq(self.0))
+            }
+        }
+        impl SerializeTuple for SeqSer {
+            type Ok = Val;
+            type Error = ErrMsg;
+            fn serialize_element<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ErrMsg> {
+                SerializeSeq::serialize_element(self, v)
+            }
+            fn end(self) -> Result<Val, ErrMsg> {
+                SerializeSeq::end(self)
+            }
+        }
+        impl SerializeTupleStruct for SeqSer {
+            type Ok = Val;
+            type Error = ErrMsg;
+            fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ErrMsg> {
+                SerializeSeq::serialize_element(self, v)
+            }
+            fn end(self) -> Result<Val, ErrMsg> {
+                SerializeSeq::end(self)
+            }
+        }
+        impl SerializeTupleVariant for SeqSer {
+            type Ok = Val;
+            type Error = ErrMsg;
+            fn serialize_field<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ErrMsg> {
+                SerializeSeq::serialize_element(self, v)
+            }
+            fn end(self) -> Result<Val, ErrMsg> {
+                SerializeSeq::end(self)
+            }
+        }
+        impl SerializeMap for MapSer {
+            type Ok = Val;
+            type Error = ErrMsg;
+            fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), ErrMsg> {
+                self.1 = Some(k.serialize(ValSer)?);
+                Ok(())
+            }
+            fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ErrMsg> {
+                let k = self.1.take().unwrap();
+                self.0.push((k, v.serialize(ValSer)?));
+                Ok(())
+            }
+            fn end(self) -> Result<Val, ErrMsg> {
+                Ok(Val::Map(self.0))
+            }
+        }
+        impl SerializeStruct for StructSer {
+            type Ok = Val;
+            type Error = ErrMsg;
+            fn serialize_field<T: ?Sized + Serialize>(
+                &mut self,
+                key: &'static str,
+                v: &T,
+            ) -> Result<(), ErrMsg> {
+                self.0.push((Val::Str(key.to_owned()), v.serialize(ValSer)?));
+                Ok(())
+            }
+            fn end(self) -> Result<Val, ErrMsg> {
+                Ok(Val::Map(self.0))
+            }
+        }
+        impl SerializeStructVariant for StructSer {
+            type Ok = Val;
+            type Error = ErrMsg;
+            fn serialize_field<T: ?Sized + Serialize>(
+                &mut self,
+                key: &'static str,
+                v: &T,
+            ) -> Result<(), ErrMsg> {
+                SerializeStruct::serialize_field(self, key, v)
+            }
+            fn end(self) -> Result<Val, ErrMsg> {
+                SerializeStruct::end(self)
+            }
+        }
+
+        impl ser::Serializer for ValSer {
+            type Ok = Val;
+            type Error = ErrMsg;
+            type SerializeSeq = SeqSer;
+            type SerializeTuple = SeqSer;
+            type SerializeTupleStruct = SeqSer;
+            type SerializeTupleVariant = SeqSer;
+            type SerializeMap = MapSer;
+            type SerializeStruct = StructSer;
+            type SerializeStructVariant = StructSer;
+
+            fn serialize_bool(self, v: bool) -> Result<Val, ErrMsg> { Ok(Val::Bool(v)) }
+            fn serialize_i8(self, v: i8) -> Result<Val, ErrMsg> { Ok(Val::I64(i64::from(v))) }
+            fn serialize_i16(self, v: i16) -> Result<Val, ErrMsg> { Ok(Val::I64(i64::from(v))) }
+            fn serialize_i32(self, v: i32) -> Result<Val, ErrMsg> { Ok(Val::I64(i64::from(v))) }
+            fn serialize_i64(self, v: i64) -> Result<Val, ErrMsg> { Ok(Val::I64(v)) }
+            fn serialize_u8(self, v: u8) -> Result<Val, ErrMsg> { Ok(Val::U64(u64::from(v))) }
+            fn serialize_u16(self, v: u16) -> Result<Val, ErrMsg> { Ok(Val::U64(u64::from(v))) }
+            fn serialize_u32(self, v: u32) -> Result<Val, ErrMsg> { Ok(Val::U64(u64::from(v))) }
+            fn serialize_u64(self, v: u64) -> Result<Val, ErrMsg> { Ok(Val::U64(v)) }
+            fn serialize_f32(self, v: f32) -> Result<Val, ErrMsg> { Ok(Val::F64(f64::from(v))) }
+            fn serialize_f64(self, v: f64) -> Result<Val, ErrMsg> { Ok(Val::F64(v)) }
+            fn serialize_char(self, v: char) -> Result<Val, ErrMsg> { Ok(Val::Str(v.to_string())) }
+            fn serialize_str(self, v: &str) -> Result<Val, ErrMsg> { Ok(Val::Str(v.to_owned())) }
+            fn serialize_bytes(self, v: &[u8]) -> Result<Val, ErrMsg> {
+                Ok(Val::Seq(v.iter().map(|&b| Val::U64(u64::from(b))).collect()))
+            }
+            fn serialize_none(self) -> Result<Val, ErrMsg> { Ok(Val::None) }
+            fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<Val, ErrMsg> {
+                Ok(Val::Some(Box::new(v.serialize(Self)?)))
+            }
+            fn serialize_unit(self) -> Result<Val, ErrMsg> { Ok(Val::None) }
+            fn serialize_unit_struct(self, _: &'static str) -> Result<Val, ErrMsg> { Ok(Val::None) }
+            fn serialize_unit_variant(self, _: &'static str, _: u32, v: &'static str) -> Result<Val, ErrMsg> {
+                Ok(Val::Str(v.to_owned()))
+            }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, v: &T) -> Result<Val, ErrMsg> {
+                v.serialize(Self)
+            }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, _: &'static str, v: &T) -> Result<Val, ErrMsg> {
+                v.serialize(Self)
+            }
+            fn serialize_seq(self, len: Option<usize>) -> Result<SeqSer, ErrMsg> {
+                Ok(SeqSer(Vec::with_capacity(len.unwrap_or(0))))
+            }
+            fn serialize_tuple(self, len: usize) -> Result<SeqSer, ErrMsg> { Ok(SeqSer(Vec::with_capacity(len))) }
+            fn serialize_tuple_struct(self, _: &'static str, len: usize) -> Result<SeqSer, ErrMsg> {
+                Ok(SeqSer(Vec::with_capacity(len)))
+            }
+            fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, len: usize) -> Result<SeqSer, ErrMsg> {
+                Ok(SeqSer(Vec::with_capacity(len)))
+            }
+            fn serialize_map(self, len: Option<usize>) -> Result<MapSer, ErrMsg> {
+                Ok(MapSer(Vec::with_capacity(len.unwrap_or(0)), None))
+            }
+            fn serialize_struct(self, _: &'static str, len: usize) -> Result<StructSer, ErrMsg> {
+                Ok(StructSer(Vec::with_capacity(len)))
+            }
+            fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, len: usize) -> Result<StructSer, ErrMsg> {
+                Ok(StructSer(Vec::with_capacity(len)))
+            }
+        }
+
+        struct SeqDe(std::vec::IntoIter<Val>);
+        impl<'de> SeqAccess<'de> for SeqDe {
+            type Error = ErrMsg;
+            fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, ErrMsg> {
+                match self.0.next() {
+                    Some(v) => seed.deserialize(v).map(Some),
+                    None => Ok(None),
+                }
+            }
+        }
+        struct MapDe(std::vec::IntoIter<(Val, Val)>, Option<Val>);
+        impl<'de> MapAccess<'de> for MapDe {
+            type Error = ErrMsg;
+            fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, ErrMsg> {
+                match self.0.next() {
+                    Some((k, v)) => {
+                        self.1 = Some(v);
+                        seed.deserialize(k).map(Some)
+                    }
+                    None => Ok(None),
+                }
+            }
+            fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, ErrMsg> {
+                seed.deserialize(self.1.take().unwrap())
+            }
+        }
+
+        impl<'de> de::Deserializer<'de> for Val {
+            type Error = ErrMsg;
+            fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, ErrMsg> {
+                match self {
+                    Self::Bool(b) => v.visit_bool(b),
+                    Self::I64(i) => v.visit_i64(i),
+                    Self::U64(u) => v.visit_u64(u),
+                    Self::F64(f) => v.visit_f64(f),
+                    Self::Str(s) => v.visit_string(s),
+                    Self::None => v.visit_none(),
+                    Self::Some(inner) => v.visit_some(*inner),
+                    Self::Seq(s) => v.visit_seq(SeqDe(s.into_iter())),
+                    Self::Map(m) => v.visit_map(MapDe(m.into_iter(), None)),
+                }
+            }
+            fn deserialize_option<V: Visitor<'de>>(self, v: V) -> Result<V::Value, ErrMsg> {
+                match self {
+                    Self::None => v.visit_none(),
+                    Self::Some(inner) => v.visit_some(*inner),
+                    other => v.visit_some(other),
+                }
+            }
+            fn deserialize_newtype_struct<V: Visitor<'de>>(self, _: &'static str, v: V) -> Result<V::Value, ErrMsg> {
+                v.visit_newtype_struct(self)
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+                unit unit_struct seq tuple tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        fn roundtrip<T: Serialize + for<'de> Deserialize<'de>>(val: &T) -> T {
+            let encoded = val.serialize(ValSer).expect("serialize");
+            T::deserialize(encoded).expect("deserialize")
+        }
+
+        #[test]
+        fn serde_roundtrip_string_intern_containers_and_slotted() {
+            // StringIntern roundtrip
+            let mut si = StringIntern::new();
+            let a = si.intern_str("hello");
+            let b = si.intern_str("world");
+            let mut si2 = roundtrip(&si);
+            assert_eq!(si, si2);
+            assert_eq!(si2.intern_str("hello"), a);
+            assert_eq!(si2.intern_str("world"), b);
+            let c = si2.intern_str("new");
+            assert_eq!(si2.lookup(c), "new");
+
+            // Container arenas roundtrip (including empty + uprooted None slot!)
+            #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+            struct Cid(u32);
+            impl RelationElement for Cid {
+                const MIN_ID: Self = Self(0);
+                const MAX_ID: Self = Self(u32::MAX);
+            }
+            impl EclassRepr for Cid {
+                fn new(x: u32) -> Self { Self(x) }
+                fn inner(self) -> u32 { self.0 }
+            }
+
+            let mut elem_uf = UnionFind::<Cid>::new();
+            let e0 = elem_uf.add_eclass();
+            let e1 = elem_uf.add_eclass();
+            let mut c_uf = UnionFind::<Cid>::new();
+            let mut va = VecArena::<Cid, Cid>::default();
+            let v_empty = va.intern_sym(&mut c_uf, vec![]);
+            let v0 = va.intern_sym(&mut c_uf, vec![e0]);
+            let v1 = va.intern_sym(&mut c_uf, vec![e1]);
+            elem_uf.union(e0, e1);
+            va.canonicalize_sym(&mut c_uf, elem_uf.num_uprooted(), |x| elem_uf.find(x));
+            let mut va2 = roundtrip(&va);
+            assert_eq!(va2.get(v_empty), &[]);
+            assert_eq!(va2.intern_sym(&mut c_uf, vec![]), v_empty);
+            assert!(c_uf.are_equal(v0, v1));
+            assert_eq!(va2.intern_sym(&mut c_uf, vec![e0]), c_uf.find(v0));
+
+            let mut sa = SetArena::<Cid, i64>::default();
+            let s0 = sa.intern_prim(vec![3, 1, 2, 1]);
+            let mut sa2 = roundtrip(&sa);
+            assert_eq!(sa2.get(s0), &[1, 2, 3]);
+            assert_eq!(sa2.intern_prim(vec![2, 3, 1]), s0);
+
+            let mut ma = MapArena::<Cid, i64, i64>::default();
+            let m0 = ma.intern_prim(vec![(2, 20), (1, 10), (2, 25)]);
+            let mut ma2 = roundtrip(&ma);
+            assert_eq!(ma2.get(m0), &[(1, 10), (2, 25)]);
+            assert_eq!(ma2.intern_prim(vec![(1, 10), (2, 25)]), m0);
+
+            // SlottedUnionFind + SlotMapArena with S_3 symmetry roundtrip
+            let mut arena = SlotMapArena::new();
+            let mut suf = SlottedUnionFind::<Cid>::new();
+            let c = suf.add_eclass(&mut arena, 3);
+            let m_id = arena.intern_sorted(&[(Slot(0), Slot(10)), (Slot(1), Slot(20)), (Slot(2), Slot(30))]);
+            let m_sw = arena.intern_sorted(&[(Slot(0), Slot(20)), (Slot(1), Slot(10)), (Slot(2), Slot(30))]);
+            let m_cy = arena.intern_sorted(&[(Slot(0), Slot(20)), (Slot(1), Slot(30)), (Slot(2), Slot(10))]);
+            suf.union_applied(&mut arena, Applied::new(c, m_id), Applied::new(c, m_sw));
+            suf.union_applied(&mut arena, Applied::new(c, m_id), Applied::new(c, m_cy));
+
+            let mut arena2 = roundtrip(&arena);
+            let suf2 = roundtrip(&suf);
+            assert_eq!(suf2.symmetry_order(c), 6);
+            assert!(suf2.are_equal_applied(&mut arena2, Applied::new(c, m_id), Applied::new(c, m_cy)));
+        }
+
+        #[test]
+        fn indexed_sorted_list_malformed_serde_panics_safely_without_ub() {
+            // Craft a corrupt IndexedSortedList whose map points to out-of-bounds index 999.
+            let corrupt = Val::Map(vec![
+                (
+                    Val::Str("map".to_owned()),
+                    Val::Seq(vec![Val::Seq(vec![Val::U64(1), Val::U64(999)])]),
+                ),
+                (Val::Str("entries".to_owned()), Val::Seq(vec![])),
+                (Val::Str("dead".to_owned()), Val::U64(0)),
+            ]);
+            let list: IndexedSortedList<u32, u32> =
+                IndexedSortedList::deserialize(corrupt).expect("deserialize corrupt");
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _: Vec<u32> = list.iter(1).collect();
+            }));
+            assert!(res.is_err(), "corrupt OOB index must panic cleanly, never UB");
+        }
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+            #[test]
+            fn proptest_ord_f64_laws(a_bits in any::<u64>(), b_bits in any::<u64>(), c_bits in any::<u64>()) {
+                let a = OrdF64(f64::from_bits(a_bits));
+                let b = OrdF64(f64::from_bits(b_bits));
+                let c = OrdF64(f64::from_bits(c_bits));
+                prop_assert_eq!(a, a);
+                prop_assert_eq!(a == b, a.cmp(&b) == Ordering::Equal);
+                prop_assert_eq!(a.partial_cmp(&b), Some(a.cmp(&b)));
+                if a == b {
+                    let mut ha = FxHasher::default();
+                    let mut hb = FxHasher::default();
+                    a.hash(&mut ha);
+                    b.hash(&mut hb);
+                    prop_assert_eq!(ha.finish(), hb.finish());
+                }
+                if a <= b && b <= c {
+                    prop_assert!(a <= c);
+                }
+            }
+        }
+    }
+}
+

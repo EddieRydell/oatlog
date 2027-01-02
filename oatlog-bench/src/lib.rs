@@ -1,5 +1,6 @@
 macro_rules! bench_saturating {
     ($name:ident, $program:literal) => {{
+        #[allow(clippy::unit_return_expecting_ord)]
         mod $name {
             oatlog::compile_egraph_relaxed!($program);
         }
@@ -20,6 +21,7 @@ macro_rules! bench_saturating {
 #[macro_export]
 macro_rules! bench {
     ($name:ident, $limit:expr, $program:literal) => {{
+        #[allow(clippy::unit_return_expecting_ord)]
         mod $name {
             oatlog::compile_egraph_strict!($program);
         }
@@ -45,7 +47,7 @@ macro_rules! bench {
     }};
 }
 pub use bench as bench_;
-pub const SATURATING_BENCHMARKS: [(&'static str, fn() -> usize, fn()); 3] = [
+pub const SATURATING_BENCHMARKS: [(&str, fn() -> usize, fn()); 3] = [
     bench_saturating!(
         fuel1_math,
         r#"(include "oatlog-bench/input/fuel1_math.egg") (run 100)"#
@@ -59,7 +61,10 @@ pub const SATURATING_BENCHMARKS: [(&'static str, fn() -> usize, fn()); 3] = [
         r#"(include "oatlog-bench/input/fuel3_math.egg") (run 100)"#
     ),
 ];
-pub const BENCHMARKS: [(&'static str, usize, fn(usize) -> usize, fn(usize)); 2] = [
+mod extensions;
+pub use extensions::EXTENSION_BENCHMARKS;
+
+pub const BENCHMARKS: [(&str, usize, fn(usize) -> usize, fn(usize)); 2] = [
     bench!(math, 12, r#"(include "oatlog-bench/input/math.egg")"#),
     bench!(
         boolean_adder,

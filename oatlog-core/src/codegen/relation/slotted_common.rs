@@ -23,7 +23,6 @@ pub(crate) struct SlottedShared {
     pub(crate) rel_enode_ty: Ident,
     pub(crate) secondary_fields: Vec<TokenStream>,
     pub(crate) secondary_field_idents: Vec<Ident>,
-    pub(crate) secondary_deferred_flags: Vec<Ident>,
     pub(crate) secondary_deferred_fns: Vec<Ident>,
     pub(crate) secondary_catchup_fns: Vec<Ident>,
     pub(crate) secondary_apply_diff_fns: Vec<Ident>,
@@ -52,7 +51,6 @@ impl SlottedShared {
         let secondary_non_fds = cfg.secondary_non_fds();
         let mut secondary_fields = Vec::new();
         let mut secondary_field_idents = Vec::new();
-        let mut secondary_deferred_flags = Vec::new();
         let mut secondary_deferred_fns = Vec::new();
         let mut secondary_catchup_fns = Vec::new();
         let mut secondary_apply_diff_fns = Vec::new();
@@ -69,13 +67,11 @@ impl SlottedShared {
                 cfg.commutative,
             );
             let field_ident = ident::index_field(info);
-            let flag_ident = ident::deferred_flag_index(info);
             let def_fn_ident = ident::deferred_update_index(info);
             let catchup_fn = format_ident!("catchup_{def_fn_ident}");
             let apply_diff_fn = format_ident!("apply_diff_{def_fn_ident}");
             secondary_fields.push(field_decl);
             secondary_field_idents.push(field_ident);
-            secondary_deferred_flags.push(flag_ident);
             secondary_deferred_fns.push(def_fn_ident);
             secondary_catchup_fns.push(catchup_fn);
             secondary_apply_diff_fns.push(apply_diff_fn);
@@ -150,7 +146,6 @@ impl SlottedShared {
             rel_enode_ty,
             secondary_fields,
             secondary_field_idents,
-            secondary_deferred_flags,
             secondary_deferred_fns,
             secondary_catchup_fns,
             secondary_apply_diff_fns,

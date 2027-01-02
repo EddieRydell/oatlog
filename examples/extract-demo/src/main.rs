@@ -107,7 +107,7 @@ fn main() {
     }
 
     let mut real_prev = extract(&mut theory, real);
-    let mut imag_prev = extract(&mut theory, real);
+    let mut imag_prev = extract(&mut theory, imag);
 
     const ITERS: usize = 100;
     for i in 0..ITERS {

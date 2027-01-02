@@ -57,13 +57,13 @@ impl BestRelDirectInfo {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct SubstBestCodegenInfo {
-    pub(crate) theory_ty: Ident,
-    pub(crate) view_ty: Ident,
-    pub(crate) fields_fn: Ident,
-    pub(crate) best_field: Ident,
-    pub(crate) ctor_vars: Vec<Ident>,
+fn trie_has_mutating_action(actions: &[Action], then: &[RuleTrie]) -> bool {
+    actions
+        .iter()
+        .any(|a| !matches!(a, Action::CheckMatch | Action::Panic(_)))
+        || then
+            .iter()
+            .any(|t| trie_has_mutating_action(&t.actions, &t.then))
 }
 
 pub(crate) struct CodegenRuleTrieCtx<'a> {
@@ -73,10 +73,10 @@ pub(crate) struct CodegenRuleTrieCtx<'a> {
     pub(crate) global_variable_types: &'a TVec<GlobalId, TypeId>,
     pub(crate) global_idx: &'a TVec<GlobalId, usize>,
     pub(crate) best_direct: &'a BTreeMap<RelationId, BestRelDirectInfo>,
-    pub(crate) subst_best: &'a BTreeMap<TypeId, SubstBestCodegenInfo>,
 
     pub(crate) variables_bound: &'a mut TVec<VariableId, bool>,
     pub(crate) variable_bindings: Vec<VariableId>,
+    pub(crate) slot_commit_vars: Vec<Ident>,
     pub(crate) budgeted: bool,
     pub(crate) check_cap: bool,
 }
@@ -245,6 +245,13 @@ impl CodegenRuleTrieCtx<'_> {
                     quote! {}
                 };
                 let meta = child.meta.iter();
+                let commit_slots = self.slot_commit_vars.last().and_then(|cv| {
+                    child
+                        .actions
+                        .iter()
+                        .any(|a| !matches!(a, Action::CheckMatch | Action::Panic(_)))
+                        .then(|| quote! { #cv = true; })
+                });
                 let actions = child
                     .actions
                     .iter()
@@ -258,6 +265,7 @@ impl CodegenRuleTrieCtx<'_> {
                     quote! {
                         #(#[doc=#meta] const _: () = ();)*
                         #budget_hook
+                        #commit_slots
                         #(#actions)*
                         #then
                     }
@@ -266,6 +274,7 @@ impl CodegenRuleTrieCtx<'_> {
                         #(#[doc=#meta] const _: () = ();)*
                         {
                             #budget_hook
+                            #commit_slots
                             #(#actions)*
                         }
                         #then
@@ -305,7 +314,12 @@ impl CodegenRuleTrieCtx<'_> {
     ) -> TokenStream {
         let old_variables_bound = self.variable_bindings.len();
 
-        let premise_wrap = self.prepare_premise(premise);
+        let has_mutating = trie_has_mutating_action(actions, then);
+        let premise_wrap = self.prepare_premise(premise, has_mutating);
+        let pushed_commit = premise_wrap.commit_var().cloned();
+        if let Some(cv) = pushed_commit.clone() {
+            self.slot_commit_vars.push(cv);
+        }
         if let Some(meta) = meta {
             tracing::trace!("meta = {meta}");
         }
@@ -332,12 +346,21 @@ impl CodegenRuleTrieCtx<'_> {
             quote! {}
         };
         let meta = meta.iter();
+        let commit_slots = self.slot_commit_vars.last().and_then(|cv| {
+            actions
+                .iter()
+                .any(|a| !matches!(a, Action::CheckMatch | Action::Panic(_)))
+                .then(|| quote! { #cv = true; })
+        });
         let actions = actions
             .iter()
             .map(|action| self.codegen_action(action, label))
             .collect_vec();
         let then_tokens = self.codegen_children(then);
 
+        if pushed_commit.is_some() {
+            self.slot_commit_vars.pop();
+        }
         for variable_to_drop in self.variable_bindings.drain(old_variables_bound..) {
             self.variables_bound[variable_to_drop] = false;
         }
@@ -346,6 +369,7 @@ impl CodegenRuleTrieCtx<'_> {
             quote! {
                 #(#[doc=#meta] const _: () = ();)*
                 #budget_hook
+                #commit_slots
                 #(#actions)*
                 #then_tokens
             }
@@ -354,6 +378,7 @@ impl CodegenRuleTrieCtx<'_> {
                 #(#[doc=#meta] const _: () = ();)*
                 {
                     #budget_hook
+                    #commit_slots
                     #(#actions)*
                 }
                 #then_tokens
@@ -377,11 +402,9 @@ impl CodegenRuleTrieCtx<'_> {
                         let row = args.iter().map(|x| ident::var_var(self.var_of(*x)));
                         quote! { self.delta.#insert_ident((#(#row,)*)); }
                     }
-                    RelationKind::Global { .. }
-                    | RelationKind::ExternConst { .. }
-                    | RelationKind::SubstBest { .. } => {
+                    RelationKind::Global { .. } | RelationKind::ExternConst { .. } => {
                         panic!(
-                            "Are you sure you wanted to insert into a global/const/subst-best instead of entry?"
+                            "Are you sure you wanted to insert into a global/const instead of entry?"
                         );
                     }
                     RelationKind::Primitive { .. } => {
@@ -479,50 +502,6 @@ impl CodegenRuleTrieCtx<'_> {
                             quote! { let #name = #const_ident; }
                         }
                     }
-                    RelationKind::SubstBest { sort } => {
-                        let root_v = args[ColumnId(0)];
-                        let from_v = args[ColumnId(1)];
-                        let to_v = args[ColumnId(2)];
-                        let out_v = args[ColumnId(3)];
-                        assert!(self.is_bound(root_v));
-                        assert!(self.is_bound(from_v));
-                        assert!(self.is_bound(to_v));
-                        let root_id = ident::var_var(self.var_of(root_v));
-                        let from_id = ident::var_var(self.var_of(from_v));
-                        let to_id = ident::var_var(self.var_of(to_v));
-                        let out_id = ident::var_var(self.var_of(out_v));
-                        let sinfo = &self.subst_best[sort];
-                        let theory_ty = &sinfo.theory_ty;
-                        let view_ty = &sinfo.view_ty;
-                        let fields_fn = &sinfo.fields_fn;
-                        let best_field = &sinfo.best_field;
-                        let ctor_vars = &sinfo.ctor_vars;
-                        let call = quote! {{
-                            let __sb_view = #view_ty {
-                                best: &self.#best_field,
-                                #(#ctor_vars: &self.#ctor_vars,)*
-                            };
-                            #theory_ty::#fields_fn(
-                                &__sb_view,
-                                &mut self.delta,
-                                &mut self.uf,
-                                #root_id,
-                                &[(#from_id, #to_id)],
-                            )
-                        }};
-                        if self.is_bound(out_v) {
-                            let union_rule_fn = ident::type_union_rule(&self.types[*sort]);
-                            quote! {
-                                let __sb_out = #call;
-                                self.uf.#union_rule_fn(#out_id, __sb_out, #rule_label);
-                            }
-                        } else {
-                            self.bind_var(out_v);
-                            quote! {
-                                let #out_id = #call;
-                            }
-                        }
-                    }
                     RelationKind::Primitive {
                         codegen: _,
                         out_col,
@@ -570,7 +549,6 @@ impl CodegenRuleTrieCtx<'_> {
                     }
                 }
             }
-
             Action::Subsume { relation, args } => {
                 args.iter()
                     .for_each(|a| assert!(self.is_bound(*a), "action={action:?}"));
@@ -587,7 +565,6 @@ impl CodegenRuleTrieCtx<'_> {
                     }
                     RelationKind::Global { .. }
                     | RelationKind::ExternConst { .. }
-                    | RelationKind::SubstBest { .. }
                     | RelationKind::Primitive { .. } => {
                         panic!("Subsume is only supported for table relations")
                     }
@@ -609,7 +586,6 @@ impl CodegenRuleTrieCtx<'_> {
                     }
                     RelationKind::Global { .. }
                     | RelationKind::ExternConst { .. }
-                    | RelationKind::SubstBest { .. }
                     | RelationKind::Primitive { .. } => {
                         panic!("Delete is only supported for table relations")
                     }
@@ -660,6 +636,7 @@ impl CodegenRuleTrieCtx<'_> {
         binfo: &BestRelDirectInfo,
         bound_cols: &BTreeSet<ColumnId>,
         inclusion: crate::lir::Inclusion,
+        has_mutating: bool,
     ) -> PremiseWrap {
         let best_field = &binfo.best_field;
         let sort_enode_ty = &binfo.sort_enode_ty;
@@ -705,7 +682,7 @@ impl CodegenRuleTrieCtx<'_> {
 
         let pat = quote! {
             if let Some((_, __bd_ts, __bd_val, #sort_enode_ty::#ctor_variant(#(#field_raw_vars,)*))) =
-                self.#best_field.get(#out_idx).copied().flatten()
+                self.#best_field.get_full(#out_idx)
                 #ts_check
                 #(#eq_checks)*
         };
@@ -781,6 +758,10 @@ impl CodegenRuleTrieCtx<'_> {
             })
             .collect();
 
+        let depth = self.slot_commit_vars.len();
+        let mark_var = quote::format_ident!("__slot_mark_{depth}");
+        let commit_var = has_mutating.then(|| quote::format_ident!("__slot_committed_{depth}"));
+        let parent_commit = self.slot_commit_vars.last().cloned();
         PremiseWrap::SlottedJoin {
             outer_iter: pat,
             transport_header: quote! {
@@ -796,6 +777,9 @@ impl CodegenRuleTrieCtx<'_> {
                 #(#slot_checks)*
                 #(#transport_stmts)*
             },
+            mark_var,
+            commit_var,
+            parent_commit,
         }
     }
 
@@ -850,7 +834,7 @@ impl CodegenRuleTrieCtx<'_> {
         if !binfo.sort_is_slotted || (extra_slotted_bound.is_empty() && slot_bound.is_empty()) {
             return PremiseWrap::Header(quote! {
                 if let Some((_, __bd_ts, _bd_val, #sort_enode_ty::#ctor_variant(#(#field_raw_vars,)*))) =
-                    self.#best_field.get(#out_idx).copied().flatten()
+                    self.#best_field.get_full(#out_idx)
                     #ts_check
                     #(#eq_checks)*
             });
@@ -899,9 +883,10 @@ impl CodegenRuleTrieCtx<'_> {
         }
         PremiseWrap::Header(quote! {
             if {
+                let __slot_mark = self.uf.slots.mark();
                 let mut __ok = false;
                 if let Some((_, __bd_ts, __bd_val, #sort_enode_ty::#ctor_variant(#(#field_raw_vars,)*))) =
-                    self.#best_field.get(#out_idx).copied().flatten()
+                    self.#best_field.get_full(#out_idx)
                     #ts_check
                     #(#eq_checks)*
                 {
@@ -915,12 +900,13 @@ impl CodegenRuleTrieCtx<'_> {
                         #inner_ok
                     }
                 }
+                self.uf.slots.rewind(__slot_mark);
                 __ok
             }
         })
     }
 
-    fn prepare_premise(&mut self, premise: &Premise) -> PremiseWrap {
+    fn prepare_premise(&mut self, premise: &Premise, has_mutating: bool) -> PremiseWrap {
         match premise {
             Premise::Relation {
                 relation,
@@ -981,12 +967,8 @@ impl CodegenRuleTrieCtx<'_> {
                             for (#(#vars,)*) in self.#relation.iter_since(since, self.latest_timestamp)
                         })
                     }
-                    RelationKind::ExternConst { .. }
-                    | RelationKind::SubstBest { .. }
-                    | RelationKind::Primitive { .. } => {
-                        unreachable!(
-                            "extern-const, subst-best, and primitive functions do not have new"
-                        )
+                    RelationKind::ExternConst { .. } | RelationKind::Primitive { .. } => {
+                        unreachable!("extern-const and primitive functions do not have new")
                     }
                 }
             }
@@ -1027,9 +1009,6 @@ impl CodegenRuleTrieCtx<'_> {
                             if let #name = #const_ident
                         })
                     }
-                    RelationKind::SubstBest { .. } => {
-                        panic!("subst-best is action-only and cannot be joined in a premise")
-                    }
                     RelationKind::Table { index_to_info, .. } => {
                         let index_info = &index_to_info[index];
                         let rel_has_slotted = relation
@@ -1049,6 +1028,7 @@ impl CodegenRuleTrieCtx<'_> {
                                 binfo,
                                 &bound_cols,
                                 *inclusion,
+                                has_mutating,
                             );
                         }
 
@@ -1289,6 +1269,11 @@ impl CodegenRuleTrieCtx<'_> {
                                     let first_uf =
                                         ident::type_uf(&self.types[relation.columns[*first_col]]);
                                     let first_kmap = &kmap_vars[0];
+                                    let depth = self.slot_commit_vars.len();
+                                    let mark_var = quote::format_ident!("__slot_mark_{depth}");
+                                    let commit_var = has_mutating
+                                        .then(|| quote::format_ident!("__slot_committed_{depth}"));
+                                    let parent_commit = self.slot_commit_vars.last().cloned();
                                     PremiseWrap::SlottedJoin {
                                         outer_iter: quote! {
                                             for (#(#raw_val_vars,)* #(#kmap_vars,)* #(#kslot_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_timestamp)*)
@@ -1307,6 +1292,9 @@ impl CodegenRuleTrieCtx<'_> {
                                             #(#slot_key_checks)*
                                             #(#transport_stmts)*
                                         },
+                                        mark_var,
+                                        commit_var,
+                                        parent_commit,
                                     }
                                 } else {
                                     PremiseWrap::SlottedForall {
@@ -1413,9 +1401,6 @@ impl CodegenRuleTrieCtx<'_> {
                         PremiseWrap::Header(quote! {
                             if #name == #const_ident
                         })
-                    }
-                    RelationKind::SubstBest { .. } => {
-                        panic!("subst-best is action-only and cannot be semi-joined in a premise")
                     }
                     RelationKind::Table { index_to_info, .. } => {
                         let index_info = &index_to_info[index];
@@ -1681,6 +1666,7 @@ impl CodegenRuleTrieCtx<'_> {
                                         }
                                         quote! {
                                             {
+                                                let __slot_mark = self.uf.slots.mark();
                                                 let mut __ok = false;
                                                 '__sl_semi: for (#(#semi_val_pats,)* #(#kmap_vars,)* #(#kslot_vars,)*) in self.#relation_ident.#iter_ident((#(#lookup_keys,)*), #(#maybe_ts)*) {
                                                     #filt_guard
@@ -1694,6 +1680,7 @@ impl CodegenRuleTrieCtx<'_> {
                                                         #inner_ok
                                                     }
                                                 }
+                                                self.uf.slots.rewind(__slot_mark);
                                                 __ok
                                             }
                                         }
@@ -1839,10 +1826,20 @@ enum PremiseWrap {
         transport_header: TokenStream,
         extra_loops: Vec<TokenStream>,
         transport_binds: TokenStream,
+        mark_var: Ident,
+        commit_var: Option<Ident>,
+        parent_commit: Option<Ident>,
     },
 }
 
 impl PremiseWrap {
+    fn commit_var(&self) -> Option<&Ident> {
+        match self {
+            Self::SlottedJoin { commit_var, .. } => commit_var.as_ref(),
+            _ => None,
+        }
+    }
+
     fn wrap(self, body: TokenStream) -> TokenStream {
         match self {
             Self::Header(h) => quote! { #h { #body } },
@@ -1866,7 +1863,7 @@ impl PremiseWrap {
                     for __bl_idx in __bl_start..__bl_end {
                         let (__bl_ts, __bl_r) = self.#log_field[__bl_idx];
                         if let Some((_, __bd_ts, #out_var, #sort_enode_ty::#ctor_variant(#(#key_vars,)*))) =
-                            self.#best_field.get(__bl_r as usize).copied().flatten()
+                            self.#best_field.get_full(__bl_r as usize)
                             && __bd_ts == __bl_ts
                         {
                             #body
@@ -1879,6 +1876,9 @@ impl PremiseWrap {
                 transport_header,
                 extra_loops,
                 transport_binds,
+                mark_var,
+                commit_var,
+                parent_commit,
             } => {
                 let mut inner = quote! {
                     #transport_binds
@@ -1887,11 +1887,32 @@ impl PremiseWrap {
                 for lp in extra_loops.into_iter().rev() {
                     inner = quote! { #lp { #inner } };
                 }
-                quote! {
-                    #outer_iter {
-                        #transport_header {
-                            let mut __extras = runtime::SlotExtras::new();
-                            #inner
+                if let Some(cv) = commit_var {
+                    let propagate = parent_commit.map(|p| quote! { #p = true; });
+                    quote! {
+                        #outer_iter {
+                            let #mark_var = self.uf.slots.mark();
+                            let mut #cv = false;
+                            #transport_header {
+                                let mut __extras = runtime::SlotExtras::new();
+                                #inner
+                            }
+                            if !#cv {
+                                self.uf.slots.rewind(#mark_var);
+                            } else {
+                                #propagate
+                            }
+                        }
+                    }
+                } else {
+                    quote! {
+                        #outer_iter {
+                            let #mark_var = self.uf.slots.mark();
+                            #transport_header {
+                                let mut __extras = runtime::SlotExtras::new();
+                                #inner
+                            }
+                            self.uf.slots.rewind(#mark_var);
                         }
                     }
                 }

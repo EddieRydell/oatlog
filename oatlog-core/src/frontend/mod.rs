@@ -27,7 +27,6 @@ use std::{
     num::NonZeroU64,
 };
 
-use itertools::Itertools as _;
 use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
 
 pub(crate) use crate::frontend::{sexp::SexpSpan, span::MResult};
@@ -38,7 +37,7 @@ use crate::{
         span::{MError, QSpan, Spanned, Str, bare_, err_, register_span},
     },
     hir,
-    ids::{ColumnId, GlobalId, Id, ImplicitRuleId, RelationId, TypeId, VariableId},
+    ids::{ColumnId, GlobalId, Id, ImplicitRuleId, RelationId, TypeId},
     lir,
     typed_vec::{TVec, tvec},
 };
@@ -367,14 +366,10 @@ pub(crate) struct Parser {
     containers: Vec<lir::ContainerSpec>,
     /// Declared eager e-class analyses (`(analysis ...)`).
     analyses: Vec<lir::AnalysisSpec>,
-    /// Declared eager confluent rewrite hooks (`(confluent ...)`).
-    confluents: Vec<lir::ConfluentSpec>,
     /// Declared incremental grouped aggregates (`(aggregate ...)`).
     aggregates: Vec<lir::AggregateSpec>,
     /// Declared incremental best-enode representative trackers (`(best-enode ...)`).
     best_enodes: Vec<lir::BestEnodeSpec>,
-    /// Registered custom Rust rules (`(custom-rule ...)`).
-    custom_rules: Vec<hir::CustomRule>,
 
     /// Every type has a forall relation containing all its instances.
     type_to_forall: BTreeMap<TypeId, RelationId>,
@@ -391,8 +386,10 @@ pub(crate) struct Parser {
     named_schedules: Vec<(&'static str, lir::Schedule)>,
     /// Optional user context type (`extern-context`).
     context_ty: Option<&'static str>,
-    /// Whether to emit budgeted/stats rule-application methods (`(no-budget)` disables them).
-    emit_budget: bool,
+    /// Optional codegen features enabled for this compilation.
+    features: crate::CodegenFeatures,
+    /// Spans of `#[prim_func]` definitions that accept a context reference parameter.
+    ctx_prim_spans: Vec<(Str, Option<QSpan>)>,
     /// True once `(fresh-slot)` has been registered (for theories with `:slotted` sorts).
     registered_fresh_slot: bool,
     /// Instructions to execute upon theory creation.
@@ -400,8 +397,9 @@ pub(crate) struct Parser {
 
     /// Rules written explicitly.
     symbolic_rules: Vec<hir::SymbolicRule>,
-    /// Read-only check queries for `(check ...)`, `(fail (check ...))`, and `:until`.
-    check_rules: Vec<hir::SymbolicRule>,
+    /// Read-only check queries for `(check ...)`, `(fail (check ...))`, and `:until`
+    /// (each entry holds the disjunctive `any-of` branches for one check query).
+    check_rules: Vec<Vec<hir::SymbolicRule>>,
 
     interner: crate::runtime::StringIntern,
 }
@@ -413,7 +411,8 @@ impl Parser {
             extern_consts: BTreeMap::new(),
             named_schedules: Vec::new(),
             context_ty: None,
-            emit_budget: true,
+            features: crate::CodegenFeatures::minimal(),
+            ctx_prim_spans: Vec::new(),
             registered_fresh_slot: false,
             function_possible_ids: BTreeMap::new(),
             global_variable_names: BTreeMap::new(),
@@ -428,10 +427,8 @@ impl Parser {
             types: TVec::new(),
             containers: Vec::new(),
             analyses: Vec::new(),
-            confluents: Vec::new(),
             aggregates: Vec::new(),
             best_enodes: Vec::new(),
-            custom_rules: Vec::new(),
             interner: crate::runtime::StringIntern::new(),
             lang_relations: BTreeMap::new(),
         };
@@ -456,6 +453,7 @@ impl Parser {
         sexps: Vec<ParseInput>,
         config: Configuration,
     ) -> MResult<()> {
+        self.features = config.features;
         for sexp in sexps {
             match sexp {
                 ParseInput::Sexp(sexp) => {
@@ -465,6 +463,14 @@ impl Parser {
                     self.parse_primitives(primitive_functions)?;
                 }
             }
+        }
+        if self.context_ty.is_none()
+            && let Some(&(prim_name, prim_span)) = self.ctx_prim_spans.first()
+        {
+            return err_!(
+                prim_span.or(prim_name.span),
+                "`#[prim_func]` `{prim_name}` takes a context reference parameter, but no `(extern-context \"...\")` was declared"
+            );
         }
         Ok(())
     }
@@ -493,10 +499,8 @@ impl Parser {
             types,
             containers: self.containers.clone(),
             analyses: self.analyses.clone(),
-            confluents: self.confluents.clone(),
             aggregates: self.aggregates.clone(),
             best_enodes: self.best_enodes.clone(),
-            custom_rules: self.custom_rules.clone(),
             global_types: self.global_variables.iter().map(|i| i.ty).collect(),
             global_to_relation: self
                 .global_variables
@@ -510,7 +514,7 @@ impl Parser {
                 .collect(),
             named_schedules: self.named_schedules.clone(),
             context_ty: self.context_ty,
-            emit_budget: self.emit_budget,
+            features: self.features,
             initial: self.initial.clone(),
             interner: self.interner.clone(),
         }
@@ -567,12 +571,24 @@ impl Parser {
                 type_path,
                 repr_u32,
             } => {
+                if let Err(e) = syn::parse_str::<syn::Type>(*type_path) {
+                    return err_!(
+                        type_path.span,
+                        "invalid Rust type `{type_path}` in extern-sort: {e}"
+                    );
+                }
                 let _: TypeId = self.add_sort(name, None, Some(*type_path), repr_u32, false)?;
             }
             egglog_ast::Statement::ExternConst { name, ty, expr } => {
                 let ty_id = self.type_ids.lookup(ty)?;
                 if self.types[ty_id].can_unify() {
                     return err!("extern-const type must be a primitive or extern-sort");
+                }
+                if let Err(e) = syn::parse_str::<syn::Expr>(*expr) {
+                    return err_!(
+                        expr.span,
+                        "invalid Rust expression `{expr}` in extern-const: {e}"
+                    );
                 }
                 if self.extern_consts.contains_key(&name)
                     || self.global_variable_names.contains_key(&name)
@@ -588,10 +604,13 @@ impl Parser {
                 if self.context_ty.is_some() {
                     return err!("extern-context already defined");
                 }
+                if let Err(e) = syn::parse_str::<syn::Type>(*type_path) {
+                    return err_!(
+                        type_path.span,
+                        "invalid Rust type `{type_path}` in extern-context: {e}"
+                    );
+                }
                 self.context_ty = Some(*type_path);
-            }
-            egglog_ast::Statement::NoBudget => {
-                self.emit_budget = false;
             }
             egglog_ast::Statement::Datatype {
                 name,
@@ -721,13 +740,6 @@ impl Parser {
             } => {
                 self.add_analysis(name, sort, output, merge, on_insert)?;
             }
-            egglog_ast::Statement::Confluent {
-                sort,
-                analysis,
-                on_insert,
-            } => {
-                self.add_confluent(sort, analysis, on_insert)?;
-            }
             egglog_ast::Statement::Aggregate {
                 name,
                 keys,
@@ -745,13 +757,6 @@ impl Parser {
                 cost_fn,
             } => {
                 self.add_best_enode(sort, analysis, cost_fn)?;
-            }
-            egglog_ast::Statement::CustomRule {
-                fn_path,
-                ruleset,
-                triggers,
-            } => {
-                self.add_custom_rule(fn_path, ruleset, triggers)?;
             }
             egglog_ast::Statement::AddRuleSet { name, confluent } => {
                 self.rulesets.insert_unique(name, confluent, "ruleset")?;
@@ -875,6 +880,14 @@ impl Parser {
                 } => {
                     let (rel_id, mut arg_globals) =
                         self.resolve_toplevel_table_call(table, args)?;
+                    if !matches!(self.hir_relations[rel_id].kind, hir::RelationTy::Table)
+                        || !self.lang_relations[&rel_id].insert_only
+                    {
+                        return err_!(
+                            table.span,
+                            "`set` is only supported on functions, not constructors, relations, or primitives"
+                        );
+                    }
                     let expected_out = self.lang_relations[&rel_id].output;
                     let (res_id, res_ty) =
                         self.eval_toplevel_expr_typed(result, Some(expected_out))?;
@@ -1017,7 +1030,10 @@ impl Parser {
                     });
                 }
                 _ => {
-                    // Other `(fail <stmt>)` statements are ignored as before.
+                    return err_!(
+                        inner.span,
+                        "`fail` is only supported for `(check ...)` statements"
+                    );
                 }
             },
             egglog_ast::Statement::Include(filepath) => {
@@ -1117,6 +1133,7 @@ impl Parser {
                     takes_uf,
                     ctx_kind: primitive::PrimCtxKind::None,
                     return_kind: primitive::PrimReturnKind::BoolPred,
+                    span: None,
                 }]
                 .into_iter()
                 .collect(),
@@ -1149,6 +1166,7 @@ impl Parser {
                         takes_uf: true,
                         ctx_kind: primitive::PrimCtxKind::None,
                         return_kind: primitive::PrimReturnKind::DirectVal,
+                        span: None,
                     }]
                     .into_iter()
                     .collect(),
@@ -1193,6 +1211,7 @@ impl Parser {
                         takes_uf: true,
                         ctx_kind: primitive::PrimCtxKind::None,
                         return_kind: primitive::PrimReturnKind::BoolPred,
+                        span: None,
                     }]
                     .into_iter()
                     .collect(),
@@ -1240,6 +1259,24 @@ impl Parser {
         }
     }
 
+    fn elem_eq_tokens(
+        &self,
+        ty: TypeId,
+        lhs: &syn::Ident,
+        rhs: &syn::Ident,
+    ) -> proc_macro2::TokenStream {
+        use heck::ToSnakeCase as _;
+        if self.types[ty].slotted {
+            let uf = quote::format_ident!("{}_", self.types[ty].name.to_snake_case());
+            quote::quote!(uf.#uf.are_equal_applied(&mut uf.slots, #lhs, #rhs))
+        } else if self.types[ty].can_unify() {
+            let uf = quote::format_ident!("{}_", self.types[ty].name.to_snake_case());
+            quote::quote!(uf.#uf.find(#lhs) == #rhs)
+        } else {
+            quote::quote!(#lhs == #rhs)
+        }
+    }
+
     fn register_uf_prim(
         &mut self,
         egg_name: &'static str,
@@ -1265,6 +1302,7 @@ impl Parser {
                 takes_uf: true,
                 ctx_kind: primitive::PrimCtxKind::None,
                 return_kind: primitive::PrimReturnKind::Iter,
+                span: None,
             }]
             .into_iter()
             .collect(),
@@ -1360,6 +1398,7 @@ impl Parser {
         match kind {
             lir::ContainerKind::Vec(elem_ty_id) => {
                 let elem_ty = self.rust_type_tokens(elem_ty_id);
+                let elem_can_unify = self.types[elem_ty_id].can_unify();
                 let v_id = quote::format_ident!("v");
                 let a_id = quote::format_ident!("a");
                 let b_id = quote::format_ident!("b");
@@ -1370,547 +1409,622 @@ impl Parser {
                 let canon_b = canon_self(&b_id);
                 let canon_x = self.canon_var_tokens(elem_ty_id, &x_id);
                 let canon_e = self.canon_var_tokens(elem_ty_id, &e_id);
+                let eq_e_x = self.elem_eq_tokens(elem_ty_id, &e_id, &x_id);
+
+                let read_vec_owned = |src: &syn::Ident| {
+                    if elem_can_unify {
+                        quote::quote! {
+                            let mut val: Vec<#elem_ty> = uf.containers.#arena_field.get(#src)
+                                .iter()
+                                .map(|&#e_id| { #canon_e #e_id })
+                                .collect();
+                        }
+                    } else {
+                        quote::quote! {
+                            let mut val = uf.containers.#arena_field.get(#src).to_vec();
+                        }
+                    }
+                };
+                let read_v = read_vec_owned(&v_id);
+                let read_a = read_vec_owned(&a_id);
+                let extend_b = if elem_can_unify {
+                    quote::quote! {
+                        val.extend(
+                            uf.containers.#arena_field.get(#b_id)
+                                .iter()
+                                .map(|&#e_id| { #canon_e #e_id }),
+                        );
+                    }
+                } else {
+                    quote::quote! {
+                        val.extend_from_slice(uf.containers.#arena_field.get(#b_id));
+                    }
+                };
+                let vec_contains_expr = if elem_can_unify {
+                    quote::quote! {
+                        uf.containers.#arena_field.get(#v_id).iter().any(|&#e_id| #eq_e_x)
+                    }
+                } else {
+                    quote::quote! {
+                        uf.containers.#arena_field.get(#v_id).contains(&#x_id)
+                    }
+                };
 
                 let fn_empty = quote::format_ident!("oatlog_vec_empty_{snake_name}");
-                self.register_uf_prim(
-                    "vec-empty",
-                    vec![sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_empty(uf: &mut Unification) -> std::option::IntoIter<(#sort_ty,)> {
-                            let val = Vec::new();
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_singleton = quote::format_ident!("oatlog_vec_singleton_{snake_name}");
-                self.register_uf_prim(
-                    "vec-singleton",
-                    vec![elem_ty_id, sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_singleton(uf: &mut Unification, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
-                            #canon_x
-                            let val = vec![#x_id];
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_push = quote::format_ident!("oatlog_vec_push_{snake_name}");
-                self.register_uf_prim(
-                    "vec-push",
-                    vec![sort_ty_id, elem_ty_id, sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_push(uf: &mut Unification, #v_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
-                            #canon_v
-                            #canon_x
-                            let mut val = uf.containers.#arena_field.get(#v_id).to_vec();
-                            val.push(#x_id);
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_pop = quote::format_ident!("oatlog_vec_pop_{snake_name}");
-                self.register_uf_prim(
-                    "vec-pop",
-                    vec![sort_ty_id, sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_pop(uf: &mut Unification, #v_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
-                            #canon_v
-                            let mut val = uf.containers.#arena_field.get(#v_id).to_vec();
-                            if val.pop().is_none() {
-                                return None.into_iter();
-                            }
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_len = quote::format_ident!("oatlog_vec_length_{snake_name}");
-                self.register_uf_prim(
-                    "vec-length",
-                    vec![sort_ty_id, i64_ty],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut, clippy::unwrap_used)]
-                        fn #fn_len(uf: &mut Unification, #v_id: #sort_ty) -> std::option::IntoIter<(i64,)> {
-                            #canon_v
-                            Some((i64::try_from(uf.containers.#arena_field.get(#v_id).len()).unwrap(),)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_get = quote::format_ident!("oatlog_vec_get_{snake_name}");
-                self.register_uf_prim(
-                    "vec-get",
-                    vec![sort_ty_id, i64_ty, elem_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_get(uf: &mut Unification, #v_id: #sort_ty, idx: i64) -> std::option::IntoIter<(#elem_ty,)> {
-                            #canon_v
-                            let Ok(i) = usize::try_from(idx) else { return None.into_iter(); };
-                            let Some(&#x_id) = uf.containers.#arena_field.get(#v_id).get(i) else { return None.into_iter(); };
-                            #canon_x
-                            Some((#x_id,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_set = quote::format_ident!("oatlog_vec_set_{snake_name}");
-                self.register_uf_prim(
-                    "vec-set",
-                    vec![sort_ty_id, i64_ty, elem_ty_id, sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_set(uf: &mut Unification, #v_id: #sort_ty, idx: i64, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
-                            #canon_v
-                            #canon_x
-                            let Ok(i) = usize::try_from(idx) else { return None.into_iter(); };
-                            let mut val = uf.containers.#arena_field.get(#v_id).to_vec();
-                            if i >= val.len() { return None.into_iter(); }
-                            val[i] = #x_id;
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_append = quote::format_ident!("oatlog_vec_append_{snake_name}");
-                self.register_uf_prim(
-                    "vec-append",
-                    vec![sort_ty_id, sort_ty_id, sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_append(uf: &mut Unification, #a_id: #sort_ty, #b_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
-                            #canon_a
-                            #canon_b
-                            let mut val = uf.containers.#arena_field.get(#a_id).to_vec();
-                            val.extend_from_slice(uf.containers.#arena_field.get(#b_id));
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_remove = quote::format_ident!("oatlog_vec_remove_{snake_name}");
-                self.register_uf_prim(
-                    "vec-remove",
-                    vec![sort_ty_id, i64_ty, sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_remove(uf: &mut Unification, #v_id: #sort_ty, idx: i64) -> std::option::IntoIter<(#sort_ty,)> {
-                            #canon_v
-                            let Ok(i) = usize::try_from(idx) else { return None.into_iter(); };
-                            let mut val = uf.containers.#arena_field.get(#v_id).to_vec();
-                            if i >= val.len() { return None.into_iter(); }
-                            val.remove(i);
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_contains = quote::format_ident!("oatlog_vec_contains_{snake_name}");
-                self.register_uf_prim(
-                    "vec-contains",
-                    vec![sort_ty_id, elem_ty_id],
-                    false,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_contains(uf: &mut Unification, #v_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<()> {
-                            #canon_v
-                            #canon_x
-                            let found = uf.containers.#arena_field.get(#v_id).iter().any(|&#e_id| {
-                                #canon_e
-                                #e_id == #x_id
-                            });
-                            found.then_some(()).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_not_contains = quote::format_ident!("oatlog_vec_not_contains_{snake_name}");
-                self.register_uf_prim(
-                    "vec-not-contains",
-                    vec![sort_ty_id, elem_ty_id],
-                    false,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_not_contains(uf: &mut Unification, #v_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<()> {
-                            #canon_v
-                            #canon_x
-                            let found = uf.containers.#arena_field.get(#v_id).iter().any(|&#e_id| {
-                                #canon_e
-                                #e_id == #x_id
-                            });
-                            (!found).then_some(()).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
+
+                let ops: Vec<(&'static str, Vec<TypeId>, bool, proc_macro2::TokenStream)> = vec![
+                    (
+                        "vec-empty",
+                        vec![sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_empty(uf: &mut Unification) -> std::option::IntoIter<(#sort_ty,)> {
+                                let val = Vec::new();
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "vec-singleton",
+                        vec![elem_ty_id, sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_singleton(uf: &mut Unification, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                                #canon_x
+                                let val = vec![#x_id];
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "vec-push",
+                        vec![sort_ty_id, elem_ty_id, sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_push(uf: &mut Unification, #v_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                                #canon_v
+                                #canon_x
+                                #read_v
+                                val.push(#x_id);
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "vec-pop",
+                        vec![sort_ty_id, sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_pop(uf: &mut Unification, #v_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                                #canon_v
+                                #read_v
+                                if val.pop().is_none() { return None.into_iter(); }
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "vec-length",
+                        vec![sort_ty_id, i64_ty],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut, clippy::unwrap_used)]
+                            fn #fn_len(uf: &mut Unification, #v_id: #sort_ty) -> std::option::IntoIter<(i64,)> {
+                                #canon_v
+                                Some((i64::try_from(uf.containers.#arena_field.get(#v_id).len()).unwrap(),)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "vec-get",
+                        vec![sort_ty_id, i64_ty, elem_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_get(uf: &mut Unification, #v_id: #sort_ty, idx: i64) -> std::option::IntoIter<(#elem_ty,)> {
+                                #canon_v
+                                let Ok(i) = usize::try_from(idx) else { return None.into_iter(); };
+                                let Some(&#x_id) = uf.containers.#arena_field.get(#v_id).get(i) else { return None.into_iter(); };
+                                #canon_x
+                                Some((#x_id,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "vec-set",
+                        vec![sort_ty_id, i64_ty, elem_ty_id, sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_set(uf: &mut Unification, #v_id: #sort_ty, idx: i64, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                                #canon_v
+                                #canon_x
+                                let Ok(i) = usize::try_from(idx) else { return None.into_iter(); };
+                                #read_v
+                                if i >= val.len() { return None.into_iter(); }
+                                val[i] = #x_id;
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "vec-append",
+                        vec![sort_ty_id, sort_ty_id, sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_append(uf: &mut Unification, #a_id: #sort_ty, #b_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                                #canon_a
+                                #canon_b
+                                #read_a
+                                #extend_b
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "vec-remove",
+                        vec![sort_ty_id, i64_ty, sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_remove(uf: &mut Unification, #v_id: #sort_ty, idx: i64) -> std::option::IntoIter<(#sort_ty,)> {
+                                #canon_v
+                                let Ok(i) = usize::try_from(idx) else { return None.into_iter(); };
+                                #read_v
+                                if i >= val.len() { return None.into_iter(); }
+                                val.remove(i);
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "vec-contains",
+                        vec![sort_ty_id, elem_ty_id],
+                        false,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_contains(uf: &mut Unification, #v_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<()> {
+                                #canon_v
+                                #canon_x
+                                let found = #vec_contains_expr;
+                                found.then_some(()).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "vec-not-contains",
+                        vec![sort_ty_id, elem_ty_id],
+                        false,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_not_contains(uf: &mut Unification, #v_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<()> {
+                                #canon_v
+                                #canon_x
+                                let found = #vec_contains_expr;
+                                (!found).then_some(()).into_iter()
+                            }
+                        },
+                    ),
+                ];
+                for (egg_name, cols, has_out, tokens) in ops {
+                    self.register_uf_prim(egg_name, cols, has_out, syn::parse2(tokens).unwrap())?;
+                }
             }
             lir::ContainerKind::Set(elem_ty_id) => {
                 let elem_ty = self.rust_type_tokens(elem_ty_id);
+                let elem_can_unify = self.types[elem_ty_id].can_unify();
                 let s_id = quote::format_ident!("s");
                 let a_id = quote::format_ident!("a");
                 let b_id = quote::format_ident!("b");
                 let x_id = quote::format_ident!("x");
                 let e_id = quote::format_ident!("e");
+                let cs_id = quote::format_ident!("cs");
+                let ca_id = quote::format_ident!("ca");
+                let cb_id = quote::format_ident!("cb");
                 let canon_s = canon_self(&s_id);
                 let canon_a = canon_self(&a_id);
                 let canon_b = canon_self(&b_id);
                 let canon_x = self.canon_var_tokens(elem_ty_id, &x_id);
                 let canon_e = self.canon_var_tokens(elem_ty_id, &e_id);
+                let eq_e_x = self.elem_eq_tokens(elem_ty_id, &e_id, &x_id);
+
+                let read_set = |src: &syn::Ident, dst: &syn::Ident| {
+                    if elem_can_unify {
+                        quote::quote! {
+                            let mut #dst: Vec<#elem_ty> = uf.containers.#arena_field.get(#src)
+                                .iter()
+                                .map(|&#e_id| { #canon_e #e_id })
+                                .collect();
+                            #dst.sort_unstable();
+                            #dst.dedup();
+                            let #dst = #dst.as_slice();
+                        }
+                    } else {
+                        quote::quote! {
+                            let #dst = uf.containers.#arena_field.get(#src);
+                        }
+                    }
+                };
+                let read_s = read_set(&s_id, &cs_id);
+                let read_a = read_set(&a_id, &ca_id);
+                let read_b = read_set(&b_id, &cb_id);
+                let set_contains_expr = if elem_can_unify {
+                    quote::quote! {
+                        uf.containers.#arena_field.get(#s_id).iter().any(|&#e_id| #eq_e_x)
+                    }
+                } else {
+                    quote::quote! {
+                        runtime::set_contains(uf.containers.#arena_field.get(#s_id), &#x_id)
+                    }
+                };
 
                 let fn_empty = quote::format_ident!("oatlog_set_empty_{snake_name}");
-                self.register_uf_prim(
-                    "set-empty",
-                    vec![sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_empty(uf: &mut Unification) -> std::option::IntoIter<(#sort_ty,)> {
-                            let val = std::collections::BTreeSet::new();
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_singleton = quote::format_ident!("oatlog_set_singleton_{snake_name}");
-                self.register_uf_prim(
-                    "set-singleton",
-                    vec![elem_ty_id, sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_singleton(uf: &mut Unification, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
-                            #canon_x
-                            let mut val = std::collections::BTreeSet::new();
-                            val.insert(#x_id);
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_insert = quote::format_ident!("oatlog_set_insert_{snake_name}");
-                self.register_uf_prim(
-                    "set-insert",
-                    vec![sort_ty_id, elem_ty_id, sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_insert(uf: &mut Unification, #s_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
-                            #canon_s
-                            #canon_x
-                            let mut val = uf.containers.#arena_field.get(#s_id).clone();
-                            val.insert(#x_id);
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_remove = quote::format_ident!("oatlog_set_remove_{snake_name}");
-                self.register_uf_prim(
-                    "set-remove",
-                    vec![sort_ty_id, elem_ty_id, sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_remove(uf: &mut Unification, #s_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
-                            #canon_s
-                            #canon_x
-                            let mut val = std::collections::BTreeSet::new();
-                            for &#e_id in uf.containers.#arena_field.get(#s_id) {
-                                #canon_e
-                                if #e_id != #x_id {
-                                    val.insert(#e_id);
-                                }
-                            }
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_union = quote::format_ident!("oatlog_set_union_{snake_name}");
-                self.register_uf_prim(
-                    "set-union",
-                    vec![sort_ty_id, sort_ty_id, sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_union(uf: &mut Unification, #a_id: #sort_ty, #b_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
-                            #canon_a
-                            #canon_b
-                            let mut val = uf.containers.#arena_field.get(#a_id).clone();
-                            val.extend(uf.containers.#arena_field.get(#b_id).iter().copied());
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_intersect = quote::format_ident!("oatlog_set_intersect_{snake_name}");
-                self.register_uf_prim(
-                    "set-intersect",
-                    vec![sort_ty_id, sort_ty_id, sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_intersect(uf: &mut Unification, #a_id: #sort_ty, #b_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
-                            #canon_a
-                            #canon_b
-                            let sa = uf.containers.#arena_field.get(#a_id);
-                            let sb = uf.containers.#arena_field.get(#b_id);
-                            let val: std::collections::BTreeSet<#elem_ty> = sa.intersection(sb).copied().collect();
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_diff = quote::format_ident!("oatlog_set_diff_{snake_name}");
-                self.register_uf_prim(
-                    "set-diff",
-                    vec![sort_ty_id, sort_ty_id, sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_diff(uf: &mut Unification, #a_id: #sort_ty, #b_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
-                            #canon_a
-                            #canon_b
-                            let sa = uf.containers.#arena_field.get(#a_id);
-                            let sb = uf.containers.#arena_field.get(#b_id);
-                            let val: std::collections::BTreeSet<#elem_ty> = sa.difference(sb).copied().collect();
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_contains = quote::format_ident!("oatlog_set_contains_{snake_name}");
-                self.register_uf_prim(
-                    "set-contains",
-                    vec![sort_ty_id, elem_ty_id],
-                    false,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_contains(uf: &mut Unification, #s_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<()> {
-                            #canon_s
-                            #canon_x
-                            let found = uf.containers.#arena_field.get(#s_id).iter().any(|&#e_id| {
-                                #canon_e
-                                #e_id == #x_id
-                            });
-                            found.then_some(()).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_not_contains = quote::format_ident!("oatlog_set_not_contains_{snake_name}");
-                self.register_uf_prim(
-                    "set-not-contains",
-                    vec![sort_ty_id, elem_ty_id],
-                    false,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_not_contains(uf: &mut Unification, #s_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<()> {
-                            #canon_s
-                            #canon_x
-                            let found = uf.containers.#arena_field.get(#s_id).iter().any(|&#e_id| {
-                                #canon_e
-                                #e_id == #x_id
-                            });
-                            (!found).then_some(()).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_len = quote::format_ident!("oatlog_set_length_{snake_name}");
-                self.register_uf_prim(
-                    "set-length",
-                    vec![sort_ty_id, i64_ty],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut, clippy::unwrap_used)]
-                        fn #fn_len(uf: &mut Unification, #s_id: #sort_ty) -> std::option::IntoIter<(i64,)> {
-                            #canon_s
-                            Some((i64::try_from(uf.containers.#arena_field.get(#s_id).len()).unwrap(),)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
+
+                let ops: Vec<(&'static str, Vec<TypeId>, bool, proc_macro2::TokenStream)> = vec![
+                    (
+                        "set-empty",
+                        vec![sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_empty(uf: &mut Unification) -> std::option::IntoIter<(#sort_ty,)> {
+                                let val = Vec::new();
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "set-singleton",
+                        vec![elem_ty_id, sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_singleton(uf: &mut Unification, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                                #canon_x
+                                let val = vec![#x_id];
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "set-insert",
+                        vec![sort_ty_id, elem_ty_id, sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_insert(uf: &mut Unification, #s_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                                #canon_s
+                                #canon_x
+                                #read_s
+                                let val = runtime::set_insert(#cs_id, #x_id);
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "set-remove",
+                        vec![sort_ty_id, elem_ty_id, sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_remove(uf: &mut Unification, #s_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                                #canon_s
+                                #canon_x
+                                #read_s
+                                let val = runtime::set_remove(#cs_id, &#x_id);
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "set-union",
+                        vec![sort_ty_id, sort_ty_id, sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_union(uf: &mut Unification, #a_id: #sort_ty, #b_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                                #canon_a
+                                #canon_b
+                                #read_a
+                                #read_b
+                                let val = runtime::set_union(#ca_id, #cb_id);
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "set-intersect",
+                        vec![sort_ty_id, sort_ty_id, sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_intersect(uf: &mut Unification, #a_id: #sort_ty, #b_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                                #canon_a
+                                #canon_b
+                                #read_a
+                                #read_b
+                                let val = runtime::set_intersect(#ca_id, #cb_id);
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "set-diff",
+                        vec![sort_ty_id, sort_ty_id, sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_diff(uf: &mut Unification, #a_id: #sort_ty, #b_id: #sort_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                                #canon_a
+                                #canon_b
+                                #read_a
+                                #read_b
+                                let val = runtime::set_diff(#ca_id, #cb_id);
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "set-contains",
+                        vec![sort_ty_id, elem_ty_id],
+                        false,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_contains(uf: &mut Unification, #s_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<()> {
+                                #canon_s
+                                #canon_x
+                                let found = #set_contains_expr;
+                                found.then_some(()).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "set-not-contains",
+                        vec![sort_ty_id, elem_ty_id],
+                        false,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_not_contains(uf: &mut Unification, #s_id: #sort_ty, #x_id: #elem_ty) -> std::option::IntoIter<()> {
+                                #canon_s
+                                #canon_x
+                                let found = #set_contains_expr;
+                                (!found).then_some(()).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "set-length",
+                        vec![sort_ty_id, i64_ty],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut, clippy::unwrap_used)]
+                            fn #fn_len(uf: &mut Unification, #s_id: #sort_ty) -> std::option::IntoIter<(i64,)> {
+                                #canon_s
+                                #read_s
+                                Some((i64::try_from(#cs_id.len()).unwrap(),)).into_iter()
+                            }
+                        },
+                    ),
+                ];
+                for (egg_name, cols, has_out, tokens) in ops {
+                    self.register_uf_prim(egg_name, cols, has_out, syn::parse2(tokens).unwrap())?;
+                }
             }
             lir::ContainerKind::Map(key_ty_id, val_ty_id) => {
                 let key_ty = self.rust_type_tokens(key_ty_id);
                 let val_ty = self.rust_type_tokens(val_ty_id);
+                let key_can_unify = self.types[key_ty_id].can_unify();
+                let val_can_unify = self.types[val_ty_id].can_unify();
                 let m_id = quote::format_ident!("m");
                 let k_id = quote::format_ident!("k");
                 let v_id = quote::format_ident!("v");
                 let ek_id = quote::format_ident!("ek");
+                let ev_id = quote::format_ident!("ev");
+                let cm_id = quote::format_ident!("cm");
                 let canon_m = canon_self(&m_id);
                 let canon_k = self.canon_var_tokens(key_ty_id, &k_id);
                 let canon_v = self.canon_var_tokens(val_ty_id, &v_id);
                 let canon_ek = self.canon_var_tokens(key_ty_id, &ek_id);
+                let canon_ev = self.canon_var_tokens(val_ty_id, &ev_id);
+                let eq_ek_k = self.elem_eq_tokens(key_ty_id, &ek_id, &k_id);
+
+                let read_map = if key_can_unify || val_can_unify {
+                    let sort_dedup = if key_can_unify {
+                        quote::quote! {
+                            #cm_id.sort_by_key(|&(k, _)| k);
+                            #cm_id.dedup_by_key(|(k, _)| *k);
+                        }
+                    } else {
+                        quote::quote!()
+                    };
+                    quote::quote! {
+                        let mut #cm_id: Vec<(#key_ty, #val_ty)> = uf.containers.#arena_field.get(#m_id)
+                            .iter()
+                            .map(|&(#ek_id, #ev_id)| {
+                                #canon_ek
+                                #canon_ev
+                                (#ek_id, #ev_id)
+                            })
+                            .collect();
+                        #sort_dedup
+                        let #cm_id = #cm_id.as_slice();
+                    }
+                } else {
+                    quote::quote! {
+                        let #cm_id = uf.containers.#arena_field.get(#m_id);
+                    }
+                };
+                let map_get_body = if key_can_unify {
+                    quote::quote! {
+                        let found = uf.containers.#arena_field.get(#m_id)
+                            .iter()
+                            .find_map(|&(#ek_id, ev)| (#eq_ek_k).then_some(ev));
+                        let Some(#v_id) = found else { return None.into_iter(); };
+                        #canon_v
+                        Some((#v_id,)).into_iter()
+                    }
+                } else {
+                    quote::quote! {
+                        let Some(#v_id) = runtime::map_get(uf.containers.#arena_field.get(#m_id), &#k_id) else {
+                            return None.into_iter();
+                        };
+                        #canon_v
+                        Some((#v_id,)).into_iter()
+                    }
+                };
+                let map_contains_expr = if key_can_unify {
+                    quote::quote! {
+                        uf.containers.#arena_field.get(#m_id).iter().any(|&(#ek_id, _)| #eq_ek_k)
+                    }
+                } else {
+                    quote::quote! {
+                        runtime::map_contains(uf.containers.#arena_field.get(#m_id), &#k_id)
+                    }
+                };
+                let map_len_body = if key_can_unify {
+                    quote::quote! {
+                        #read_map
+                        Some((i64::try_from(#cm_id.len()).unwrap(),)).into_iter()
+                    }
+                } else {
+                    quote::quote! {
+                        Some((i64::try_from(uf.containers.#arena_field.get(#m_id).len()).unwrap(),)).into_iter()
+                    }
+                };
 
                 let fn_empty = quote::format_ident!("oatlog_map_empty_{snake_name}");
-                self.register_uf_prim(
-                    "map-empty",
-                    vec![sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_empty(uf: &mut Unification) -> std::option::IntoIter<(#sort_ty,)> {
-                            let val = std::collections::BTreeMap::new();
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_insert = quote::format_ident!("oatlog_map_insert_{snake_name}");
-                self.register_uf_prim(
-                    "map-insert",
-                    vec![sort_ty_id, key_ty_id, val_ty_id, sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_insert(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty, #v_id: #val_ty) -> std::option::IntoIter<(#sort_ty,)> {
-                            #canon_m
-                            #canon_k
-                            #canon_v
-                            let mut val = uf.containers.#arena_field.get(#m_id).clone();
-                            val.insert(#k_id, #v_id);
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_remove = quote::format_ident!("oatlog_map_remove_{snake_name}");
-                self.register_uf_prim(
-                    "map-remove",
-                    vec![sort_ty_id, key_ty_id, sort_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_remove(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty) -> std::option::IntoIter<(#sort_ty,)> {
-                            #canon_m
-                            #canon_k
-                            let mut val = std::collections::BTreeMap::new();
-                            for (&#ek_id, &ev) in uf.containers.#arena_field.get(#m_id) {
-                                #canon_ek
-                                if #ek_id != #k_id {
-                                    val.insert(#ek_id, ev);
-                                }
-                            }
-                            Some((#intern_val,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_get = quote::format_ident!("oatlog_map_get_{snake_name}");
-                self.register_uf_prim(
-                    "map-get",
-                    vec![sort_ty_id, key_ty_id, val_ty_id],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_get(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty) -> std::option::IntoIter<(#val_ty,)> {
-                            #canon_m
-                            #canon_k
-                            let found = uf.containers.#arena_field.get(#m_id).iter().find_map(|(&#ek_id, &ev)| {
-                                #canon_ek
-                                (#ek_id == #k_id).then_some(ev)
-                            });
-                            let Some(#v_id) = found else { return None.into_iter(); };
-                            #canon_v
-                            Some((#v_id,)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_contains = quote::format_ident!("oatlog_map_contains_{snake_name}");
-                self.register_uf_prim(
-                    "map-contains",
-                    vec![sort_ty_id, key_ty_id],
-                    false,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_contains(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty) -> std::option::IntoIter<()> {
-                            #canon_m
-                            #canon_k
-                            let found = uf.containers.#arena_field.get(#m_id).keys().any(|&#ek_id| {
-                                #canon_ek
-                                #ek_id == #k_id
-                            });
-                            found.then_some(()).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_not_contains = quote::format_ident!("oatlog_map_not_contains_{snake_name}");
-                self.register_uf_prim(
-                    "map-not-contains",
-                    vec![sort_ty_id, key_ty_id],
-                    false,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
-                        fn #fn_not_contains(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty) -> std::option::IntoIter<()> {
-                            #canon_m
-                            #canon_k
-                            let found = uf.containers.#arena_field.get(#m_id).keys().any(|&#ek_id| {
-                                #canon_ek
-                                #ek_id == #k_id
-                            });
-                            (!found).then_some(()).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
-
                 let fn_len = quote::format_ident!("oatlog_map_length_{snake_name}");
-                self.register_uf_prim(
-                    "map-length",
-                    vec![sort_ty_id, i64_ty],
-                    true,
-                    syn::parse2(quote::quote! {
-                        #[allow(unused_variables, clippy::needless_pass_by_ref_mut, clippy::unwrap_used)]
-                        fn #fn_len(uf: &mut Unification, #m_id: #sort_ty) -> std::option::IntoIter<(i64,)> {
-                            #canon_m
-                            Some((i64::try_from(uf.containers.#arena_field.get(#m_id).len()).unwrap(),)).into_iter()
-                        }
-                    })
-                    .unwrap(),
-                )?;
+
+                let ops: Vec<(&'static str, Vec<TypeId>, bool, proc_macro2::TokenStream)> = vec![
+                    (
+                        "map-empty",
+                        vec![sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_empty(uf: &mut Unification) -> std::option::IntoIter<(#sort_ty,)> {
+                                let val = Vec::new();
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "map-insert",
+                        vec![sort_ty_id, key_ty_id, val_ty_id, sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_insert(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty, #v_id: #val_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                                #canon_m
+                                #canon_k
+                                #canon_v
+                                #read_map
+                                let val = runtime::map_insert(#cm_id, #k_id, #v_id);
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "map-remove",
+                        vec![sort_ty_id, key_ty_id, sort_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_remove(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty) -> std::option::IntoIter<(#sort_ty,)> {
+                                #canon_m
+                                #canon_k
+                                #read_map
+                                let val = runtime::map_remove(#cm_id, &#k_id);
+                                Some((#intern_val,)).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "map-get",
+                        vec![sort_ty_id, key_ty_id, val_ty_id],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_get(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty) -> std::option::IntoIter<(#val_ty,)> {
+                                #canon_m
+                                #canon_k
+                                #map_get_body
+                            }
+                        },
+                    ),
+                    (
+                        "map-contains",
+                        vec![sort_ty_id, key_ty_id],
+                        false,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_contains(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty) -> std::option::IntoIter<()> {
+                                #canon_m
+                                #canon_k
+                                let found = #map_contains_expr;
+                                found.then_some(()).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "map-not-contains",
+                        vec![sort_ty_id, key_ty_id],
+                        false,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+                            fn #fn_not_contains(uf: &mut Unification, #m_id: #sort_ty, #k_id: #key_ty) -> std::option::IntoIter<()> {
+                                #canon_m
+                                #canon_k
+                                let found = #map_contains_expr;
+                                (!found).then_some(()).into_iter()
+                            }
+                        },
+                    ),
+                    (
+                        "map-length",
+                        vec![sort_ty_id, i64_ty],
+                        true,
+                        quote::quote! {
+                            #[allow(unused_variables, clippy::needless_pass_by_ref_mut, clippy::unwrap_used)]
+                            fn #fn_len(uf: &mut Unification, #m_id: #sort_ty) -> std::option::IntoIter<(i64,)> {
+                                #canon_m
+                                #map_len_body
+                            }
+                        },
+                    ),
+                ];
+                for (egg_name, cols, has_out, tokens) in ops {
+                    self.register_uf_prim(egg_name, cols, has_out, syn::parse2(tokens).unwrap())?;
+                }
             }
         }
 
@@ -2000,6 +2114,13 @@ impl Parser {
                         commutative,
                         bound_slots,
                     } => {
+                        if !self.types[*output].can_unify() {
+                            let out_name = self.types[*output].name;
+                            return err_!(
+                                name.span,
+                                "constructor `{name}` output sort `{out_name}` must be a symbolic or :slotted sort"
+                            );
+                        }
                         if *commutative && (inputs.len() != 2 || inputs[0] != inputs[1]) {
                             return err_!(
                                 name.span,
@@ -2021,117 +2142,132 @@ impl Parser {
                     }
                 };
                 let mut insert_only = false;
+                let implicit_rules = match kind {
+                    EggFunctionKind::Constructor { .. } => {
+                        tvec![hir::ImplicitRule::new_unify(output_column, num_columns)]
+                    }
+                    EggFunctionKind::Function {
+                        output,
+                        merge: None,
+                    } => {
+                        insert_only = true;
+                        if self.types[output].can_unify() {
+                            tvec![hir::ImplicitRule::new_panic(output_column, num_columns)]
+                        } else {
+                            tvec![hir::ImplicitRule::new_panic(output_column, num_columns)]
+                        }
+                    }
+                    EggFunctionKind::Function {
+                        output,
+                        merge: Some(expr),
+                    } => {
+                        insert_only = true;
+                        register_span!(expr.span);
+                        match &*expr {
+                            Expr::Literal(..) | Expr::BestCall(..) => {
+                                return err!("invalid lattice");
+                            }
+                            Expr::Var(..) => return err!("invalid lattice"),
+                            Expr::Call(merge_name, args) => {
+                                let [a, b] = args.as_slice() else {
+                                    return err!(
+                                        "lattice computations must only take 2 arguments"
+                                    );
+                                };
+
+                                let mut has_old = false;
+                                let mut has_new = false;
+                                match **a {
+                                    Expr::Literal(..) | Expr::Call(..) | Expr::BestCall(..) => {
+                                        return err!("invalid lattice argument");
+                                    }
+                                    Expr::Var(arg_name) => match *arg_name {
+                                        "old" => has_old = true,
+                                        "new" => has_new = true,
+                                        _ => {
+                                            return err!(
+                                                "invalid lattice function argument: {arg_name:?}"
+                                            );
+                                        }
+                                    },
+                                }
+                                match **b {
+                                    Expr::Literal(..) | Expr::Call(..) | Expr::BestCall(..) => {
+                                        return err!("invalid lattice argument");
+                                    }
+                                    Expr::Var(arg_name) => match *arg_name {
+                                        "old" => has_old = true,
+                                        "new" => has_new = true,
+                                        _ => {
+                                            return err!(
+                                                "invalid lattice function argument: {arg_name:?}"
+                                            );
+                                        }
+                                    },
+                                }
+
+                                if !(has_old && has_new) {
+                                    return err!("lattice function must merge old and new");
+                                }
+
+                                let Some(candidates) = self.function_possible_ids.get(merge_name)
+                                else {
+                                    return err_!(
+                                        merge_name.span,
+                                        "unknown merge function `{merge_name}`"
+                                    );
+                                };
+                                let ids = candidates
+                                    .iter()
+                                    .copied()
+                                    .filter(|x| {
+                                        self.lang_relations[x].check_compatible(
+                                            &[Some(output), Some(output)],
+                                            Some(output),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>();
+
+                                let id = match ids.as_slice() {
+                                    [] => {
+                                        return err_!(
+                                            merge_name.span,
+                                            "no matching function `{merge_name}` for lattice"
+                                        );
+                                    }
+                                    [id] => *id,
+                                    [..] => {
+                                        return err_!(
+                                            merge_name.span,
+                                            "ambiguous call `{merge_name}` for lattice"
+                                        );
+                                    }
+                                };
+
+                                let hir::RelationTy::Primitive { .. } =
+                                    &self.hir_relations[id].kind
+                                else {
+                                    return err_!(
+                                        merge_name.span,
+                                        "lattice function `{merge_name}` is not a primitive function"
+                                    );
+                                };
+
+                                tvec![hir::ImplicitRule::new_lattice(
+                                    output_column,
+                                    num_columns,
+                                    id
+                                )]
+                            }
+                        }
+                    }
+                    EggFunctionKind::Relation => tvec![],
+                };
+
                 let relation_id = self.hir_relations.push(hir::Relation::table(
                     *name,
                     columns,
-                    match kind {
-                        EggFunctionKind::Constructor { output, .. } => {
-                            assert!(self.types[output].can_unify());
-                            tvec![hir::ImplicitRule::new_unify(output_column, num_columns)]
-                        }
-                        EggFunctionKind::Function {
-                            output,
-                            merge: None,
-                        } => {
-                            insert_only = true;
-                            if self.types[output].can_unify() {
-                                // eqsort type => unification
-                                // hir::ImplicitRule::new_unify(inputs.len())
-                                // panic!("should we allow lattice on an eqsort?")
-                                tvec![hir::ImplicitRule::new_panic(output_column, num_columns)]
-                            } else {
-                                // unify primitive => panic if disagree
-                                tvec![hir::ImplicitRule::new_panic(output_column, num_columns)]
-                            }
-                        }
-                        EggFunctionKind::Function {
-                            output,
-                            merge: Some(expr),
-                        } => {
-                            insert_only = true;
-                            register_span!(expr.span);
-                            match &*expr {
-                                Expr::Literal(..) | Expr::BestCall(..) => {
-                                    return err!("invalid lattice");
-                                }
-                                Expr::Var(..) => return err!("invalid lattice"),
-                                Expr::Call(name, args) => {
-                                    let [a, b] = args.as_slice() else {
-                                        return err!(
-                                            "lattice computations must only take 2 arguments"
-                                        );
-                                    };
-
-                                    let mut has_old = false;
-                                    let mut has_new = false;
-                                    match **a {
-                                        Expr::Literal(..) | Expr::Call(..) | Expr::BestCall(..) => {
-                                            return err!("invalid lattice argument");
-                                        }
-                                        Expr::Var(name) => match *name {
-                                            "old" => has_old = true,
-                                            "new" => has_new = true,
-                                            _ => {
-                                                return err!(
-                                                    "invalid lattice function argument: {name:?}"
-                                                );
-                                            }
-                                        },
-                                    }
-                                    match **b {
-                                        Expr::Literal(..) | Expr::Call(..) | Expr::BestCall(..) => {
-                                            return err!("invalid lattice argument");
-                                        }
-                                        Expr::Var(name) => match *name {
-                                            "old" => has_old = true,
-                                            "new" => has_new = true,
-                                            _ => {
-                                                return err!(
-                                                    "invalid lattice function argument: {name:?}"
-                                                );
-                                            }
-                                        },
-                                    }
-
-                                    if !(has_old && has_new) {
-                                        return err!("lattice function must merge old and new");
-                                    }
-
-                                    let ids = self.function_possible_ids[name]
-                                        .iter()
-                                        .copied()
-                                        .filter(|x| {
-                                            self.lang_relations[x].check_compatible(
-                                                &[Some(output), Some(output)],
-                                                Some(output),
-                                            )
-                                        })
-                                        .collect::<Vec<_>>();
-
-                                    let id = match ids.as_slice() {
-                                        [] => return err!("no matching function for lattice"),
-                                        [id] => *id,
-                                        [..] => return err!("ambigious call for lattice"),
-                                    };
-
-                                    let hir::RelationTy::Primitive { .. } =
-                                        &self.hir_relations[id].kind
-                                    else {
-                                        return err!(
-                                            "lattice function is not a primitive function"
-                                        );
-                                    };
-
-                                    tvec![hir::ImplicitRule::new_lattice(
-                                        output_column,
-                                        num_columns,
-                                        id
-                                    )]
-                                }
-                            }
-                        }
-                        EggFunctionKind::Relation => tvec![],
-                    },
+                    implicit_rules,
                     extract_cost,
                     commutative,
                     bound_slots,
@@ -2156,9 +2292,7 @@ impl Parser {
                 // * index is in increasing columns: 0, 1, 2
                 // * input columns are first
                 // * ImplicitRule(0) is callable.
-                //
 
-                // TODO: FIRST index
                 let primitive::PrimIndex {
                     out,
                     index_to_main,
@@ -2168,15 +2302,25 @@ impl Parser {
                     takes_uf,
                     ctx_kind,
                     return_kind,
+                    span: prim_span,
                 } = indexes[ImplicitRuleId(0)].clone();
 
-                assert!(
-                    index_to_main
-                        .iter()
-                        .copied()
-                        .zip((0..).map(ColumnId))
-                        .all(|(a, b)| a == b)
-                );
+                let err_span = prim_span.or(name.span);
+                if ctx_kind != primitive::PrimCtxKind::None {
+                    self.ctx_prim_spans.push((name, err_span));
+                }
+
+                if !index_to_main
+                    .iter()
+                    .copied()
+                    .zip((0..).map(ColumnId))
+                    .all(|(a, b)| a == b)
+                {
+                    return err_!(
+                        err_span,
+                        "`#[prim_func]` `{name}` must list columns in ascending order `0..N`"
+                    );
+                }
                 match out.len() {
                     0 => {
                         let inputs = &columns.inner();
@@ -2204,8 +2348,18 @@ impl Parser {
                     }
                     1 => {
                         let out_col = out.into_iter().next().unwrap();
-                        assert_eq!(*index_to_main.inner().last().unwrap(), out_col);
-                        assert!(fd);
+                        if index_to_main.inner().last().copied() != Some(out_col) {
+                            return err_!(
+                                err_span,
+                                "`#[prim_func]` `{name}` output column must be the last column"
+                            );
+                        }
+                        if !fd {
+                            return err_!(
+                                err_span,
+                                "`#[prim_func]` `{name}` with an output column must have `fd = true`"
+                            );
+                        }
 
                         let inputs = &columns.inner()[0..columns.len() - 1];
                         let output = *columns.inner().last().unwrap();
@@ -2231,7 +2385,12 @@ impl Parser {
                             .or_default()
                             .push(relation_id);
                     }
-                    _ => panic!(),
+                    n => {
+                        return err_!(
+                            err_span,
+                            "`#[prim_func]` `{name}` has {n} output columns; at most 1 output is supported"
+                        );
+                    }
                 }
             }
         }
@@ -2376,163 +2535,6 @@ impl Parser {
             analysis_rel,
             sort: sort_ty,
             val_ty,
-            hooks,
-        });
-        Ok(())
-    }
-
-    fn add_confluent(
-        &mut self,
-        sort: Str,
-        analysis_name: Str,
-        on_insert: Vec<(Str, Str, Option<Str>)>,
-    ) -> MResult<()> {
-        let sort_ty = self.type_ids.lookup(sort)?;
-        if !self.types[sort_ty].can_unify() {
-            return err_!(sort.span, "confluent sort `{sort}` must be a symbolic sort");
-        }
-        let analysis_candidates = self
-            .function_possible_ids
-            .lookup(analysis_name, "analysis")?;
-        let Some(analysis_spec) = self
-            .analyses
-            .iter()
-            .find(|a| a.sort == sort_ty && analysis_candidates.contains(&a.analysis_rel))
-            .cloned()
-        else {
-            return err_!(
-                analysis_name.span,
-                "analysis `{analysis_name}` for sort `{sort}` not found"
-            );
-        };
-        let analysis_rel = analysis_spec.analysis_rel;
-        let val_ty = analysis_spec.val_ty;
-
-        let find_ctor = |ctor_name: Str| -> MResult<RelationId> {
-            let candidates = self
-                .function_possible_ids
-                .lookup(ctor_name, "constructor")?;
-            let matching: Vec<RelationId> = candidates
-                .iter()
-                .copied()
-                .filter(|&id| {
-                    let rel = &self.hir_relations[id];
-                    if !matches!(rel.kind, hir::RelationTy::Table) || rel.implicit_rules.len() != 1
-                    {
-                        return false;
-                    }
-                    let im = &rel.implicit_rules[ImplicitRuleId(0)];
-                    if im.out.len() != 1 {
-                        return false;
-                    }
-                    let (&out_col, _) = im.out.iter().next().unwrap();
-                    rel.columns[out_col] == sort_ty
-                })
-                .collect();
-            match matching.as_slice() {
-                [id] => Ok(*id),
-                [] => err_!(
-                    ctor_name.span,
-                    "constructor `{ctor_name}` outputting `{sort}` not found"
-                ),
-                _ => err_!(
-                    ctor_name.span,
-                    "ambiguous constructor `{ctor_name}` outputting `{sort}`"
-                ),
-            }
-        };
-
-        let mut hooks = Vec::with_capacity(on_insert.len());
-        for (ctor_name, fn_name, target_name) in on_insert {
-            let ctor_rel = find_ctor(ctor_name)?;
-            let (target, expected_ret) = match target_name {
-                None => (lir::ConfluentTarget::Id, sort_ty),
-                Some(t_name) => {
-                    let target_rel = find_ctor(t_name)?;
-                    let t_keys = self.hir_relations[target_rel].implicit_rules[ImplicitRuleId(0)]
-                        .key_columns();
-                    if t_keys.len() != 1 {
-                        return err_!(
-                            t_name.span,
-                            "confluent target constructor `{t_name}` must take exactly 1 argument"
-                        );
-                    }
-                    let key_col = *t_keys.iter().next().unwrap();
-                    let arg_ty = self.hir_relations[target_rel].columns[key_col];
-                    (lir::ConfluentTarget::Ctor(target_rel), arg_ty)
-                }
-            };
-
-            let key_cols =
-                self.hir_relations[ctor_rel].implicit_rules[ImplicitRuleId(0)].key_columns();
-            let mut meta_only: Vec<Option<TypeId>> = Vec::new();
-            let mut with_ids: Vec<Option<TypeId>> = Vec::new();
-            let mut has_sort_key = false;
-            for col in key_cols {
-                let col_ty = self.hir_relations[ctor_rel].columns[col];
-                if col_ty == sort_ty {
-                    has_sort_key = true;
-                    meta_only.push(Some(val_ty));
-                    with_ids.push(Some(sort_ty));
-                    with_ids.push(Some(val_ty));
-                } else {
-                    meta_only.push(Some(col_ty));
-                    with_ids.push(Some(col_ty));
-                }
-            }
-            let mut meta_only_out = meta_only.clone();
-            meta_only_out.push(Some(val_ty));
-            let mut with_ids_out = with_ids.clone();
-            with_ids_out.push(Some(val_ty));
-
-            let fn_candidates = self.function_possible_ids.lookup(fn_name, "function")?;
-            let mut matches: Vec<(RelationId, bool, bool)> = Vec::new();
-            for &id in &fn_candidates {
-                let rel = &self.hir_relations[id];
-                let hir::RelationTy::Primitive { return_kind, .. } = rel.kind else {
-                    continue;
-                };
-                if matches!(return_kind, primitive::PrimReturnKind::BoolPred) {
-                    continue;
-                }
-                let lang = &self.lang_relations[&id];
-                if lang.check_compatible(&meta_only, Some(expected_ret)) {
-                    matches.push((id, false, false));
-                } else if lang.check_compatible(&meta_only_out, Some(expected_ret)) {
-                    matches.push((id, false, true));
-                } else if has_sort_key && lang.check_compatible(&with_ids, Some(expected_ret)) {
-                    matches.push((id, true, false));
-                } else if has_sort_key && lang.check_compatible(&with_ids_out, Some(expected_ret)) {
-                    matches.push((id, true, true));
-                }
-            }
-            let (fn_rel, pass_child_ids, pass_out_meta) = match matches.as_slice() {
-                [m] => *m,
-                [] => {
-                    return err_!(
-                        fn_name.span,
-                        "primitive `{fn_name}` does not match signature required by confluent `:on-insert` for `{ctor_name}`"
-                    );
-                }
-                _ => {
-                    return err_!(
-                        fn_name.span,
-                        "ambiguous primitive `{fn_name}` for confluent `:on-insert` of `{ctor_name}`"
-                    );
-                }
-            };
-            hooks.push(lir::ConfluentHook {
-                ctor_rel,
-                fn_rel,
-                target,
-                pass_child_ids,
-                pass_out_meta,
-            });
-        }
-
-        self.confluents.push(lir::ConfluentSpec {
-            sort: sort_ty,
-            analysis_rel,
             hooks,
         });
         Ok(())
@@ -2757,6 +2759,14 @@ impl Parser {
                 "duplicate `(best-enode ...)` declaration for sort `{sort_name}`"
             );
         }
+        if let Some(cf) = cost_fn {
+            if let Err(e) = syn::parse_str::<syn::Path>(*cf) {
+                return err_!(
+                    cf.span,
+                    "invalid Rust path `{cf}` in best-enode `:cost`: {e}"
+                );
+            }
+        }
         let analysis_rel = match analysis_name {
             Some(aname) => {
                 let cands = self.function_possible_ids.lookup(aname, "analysis")?;
@@ -2780,62 +2790,6 @@ impl Parser {
             analysis_rel,
             cost_fn: cost_fn.map(|s| *s),
             best_rels: Vec::new(),
-        });
-        {
-            use heck::ToKebabCase as _;
-            let subst_name: &'static str =
-                format!("subst-best-{}", self.types[sort].name.to_kebab_case()).leak();
-            let subst_rel_id = self
-                .hir_relations
-                .push(hir::Relation::subst_best(subst_name, sort));
-            let subst_str = Spanned::new(subst_name, sort_name.span);
-            self.lang_relations.insert(
-                subst_rel_id,
-                LangFunction {
-                    name: subst_str,
-                    inputs: [sort, sort, sort].into_iter().collect(),
-                    insert_only: false,
-                    output: sort,
-                },
-            );
-            self.function_possible_ids
-                .entry(subst_str)
-                .or_default()
-                .push(subst_rel_id);
-        }
-        Ok(())
-    }
-
-    fn add_custom_rule(
-        &mut self,
-        fn_path: Str,
-        ruleset: Option<Str>,
-        triggers: Vec<Str>,
-    ) -> MResult<()> {
-        if let Some(rs) = ruleset {
-            self.rulesets.lookup(rs, "ruleset")?;
-        }
-        let mut trig_ids = Vec::with_capacity(triggers.len());
-        for tname in triggers {
-            let cands = self
-                .function_possible_ids
-                .lookup(tname, "trigger relation")?;
-            let found = cands
-                .iter()
-                .copied()
-                .find(|&id| matches!(self.hir_relations[id].kind, hir::RelationTy::Table));
-            let Some(rel_id) = found else {
-                return err_!(
-                    tname.span,
-                    "custom-rule trigger `{tname}` must be a declared table relation"
-                );
-            };
-            trig_ids.push(rel_id);
-        }
-        self.custom_rules.push(hir::CustomRule {
-            fn_path: *fn_path,
-            ruleset: ruleset.map(|s| *s),
-            triggers: trig_ids,
         });
         Ok(())
     }
@@ -2867,7 +2821,6 @@ impl Parser {
         let out_sort = rel.columns[out_col];
         let cols: Vec<TypeId> = rel.columns.iter().copied().collect();
         let bound_slots = rel.bound_slots.clone();
-        let commutative = rel.commutative;
 
         let Some(spec_idx) = self.best_enodes.iter().position(|b| b.sort == out_sort) else {
             let sname = self.types[out_sort].name;
@@ -2892,111 +2845,10 @@ impl Parser {
         })?;
         let best_rel = *self.function_possible_ids[&best_name].last().unwrap();
         self.hir_relations[best_rel].bound_slots = bound_slots;
-        self.hir_relations[best_rel].commutative = commutative;
         self.best_enodes[spec_idx]
             .best_rels
             .push((ctor_rel, best_rel));
         Ok(best_rel)
-    }
-
-    #[allow(unused)]
-    fn parse_lattice_expr(
-        &mut self,
-        old: VariableId,
-        new: VariableId,
-        expr: &Expr,
-        variables: &mut TVec<VariableId, (TypeId, Option<GlobalId>)>,
-        ops: &mut Vec<(RelationId, Vec<VariableId>)>,
-    ) -> MResult<VariableId> {
-        Ok(match expr {
-            Expr::Literal(spanned) => {
-                let literal = **spanned;
-                let ty = self.literal_type(literal);
-                let global_id = self.add_global(ty, ComputeMethod::Literal(literal));
-                variables.push((ty, Some(global_id)))
-            }
-            Expr::Var(spanned) => match **spanned {
-                "old" => old,
-                "new" => new,
-                _ => {
-                    return err_!(
-                        spanned.span,
-                        "only variables old or new are allowed in a merge expression, not \"{}\"",
-                        (**spanned)
-                    );
-                }
-            },
-            Expr::BestCall(name, _) => {
-                return err_!(name.span, "`:best` is not allowed in merge expressions");
-            }
-            Expr::Call(name, args) => {
-                let args =
-                    args.mapf(|expr| self.parse_lattice_expr(old, new, &expr, variables, ops))?;
-
-                let possible_ids = &self.function_possible_ids.lookup(*name, "function")?;
-                let args_ty: Vec<_> = args.iter().map(|v| variables[*v].0).collect();
-
-                let args_ty_pat: Vec<_> = args_ty.iter().copied().map(Some).collect();
-
-                let args_ty_s = args_ty.iter().map(|ty| *self.types[ty].name).join(" ");
-
-                let possible_ids: Vec<_> = possible_ids
-                    .iter()
-                    .copied()
-                    .filter(|x| self.lang_relations[x].check_compatible(&args_ty_pat, None))
-                    .collect();
-
-                match possible_ids.as_slice() {
-                    [id] => {
-                        let id = *id;
-                        let function = &self.lang_relations[&id];
-                        let ty = function.output;
-
-                        // TODO: is this optimization sound?
-                        // if let Some(all_globals) = args
-                        //     .iter()
-                        //     .map(|&x| variables[x].1)
-                        //     .collect::<Option<Vec<_>>>()
-                        // {
-                        //     // we can turn it into a global.
-                        //     let global_id = self.add_global(
-                        //         None,
-                        //         ty,
-                        //         ComputeMethod::Function {
-                        //             function: id,
-                        //             args: all_globals,
-                        //         },
-                        //     )?;
-                        //     variables.push((ty, Some(global_id)))
-                        // } else
-                        {
-                            // we need to evaluate the expression (expression depends on old and new)
-                            let res_id = variables.push((ty, None));
-                            ops.push((id, args));
-                            res_id
-                        }
-                    }
-                    [] => {
-                        let mut err =
-                            bare_!(name.span, "{name} has no variant for fn({args_ty_s}) -> _");
-                        for id in possible_ids {
-                            self.err_function_defined_here(id, &mut err);
-                        }
-                        return Err(err);
-                    }
-                    [..] => {
-                        let mut err = bare_!(
-                            name.span,
-                            "{name} multiple possible variants for fn({args_ty_s}) -> _"
-                        );
-                        for id in possible_ids {
-                            self.err_function_defined_here(id, &mut err);
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-        })
     }
 
     fn literal_type(&self, x: Literal) -> TypeId {
@@ -3241,25 +3093,6 @@ impl Parser {
                 }
                 lir::Schedule::Seq(seq)
             }
-            egglog_ast::Schedule::Clear(names) => {
-                let mut rels = Vec::with_capacity(names.len());
-                for name in names {
-                    let Some(cands) = self.function_possible_ids.get(&name) else {
-                        return err_!(name.span, "unknown relation {name} in clear");
-                    };
-                    let mut table_ids = cands.iter().copied().filter(|&id| {
-                        matches!(self.hir_relations[id].kind, hir::RelationTy::Table)
-                    });
-                    let Some(_rel_id) = table_ids.next() else {
-                        return err_!(name.span, "{name} is not a table relation");
-                    };
-                    if table_ids.next().is_some() {
-                        return err_!(name.span, "ambiguous relation {name} in clear");
-                    }
-                    rels.push(*name);
-                }
-                lir::Schedule::Clear(rels)
-            }
         })
     }
     fn add_check_query(
@@ -3267,9 +3100,13 @@ impl Parser {
         facts: Vec<Spanned<egglog_ast::Fact>>,
         span: Option<QSpan>,
     ) -> MResult<usize> {
-        let rule = compile_rule::build_check_rule(self, facts, span)?;
+        let branches = expand_any_of(facts);
+        let mut rules = Vec::with_capacity(branches.len());
+        for branch in branches {
+            rules.push(compile_rule::build_check_rule(self, branch, span)?);
+        }
         let id = self.check_rules.len();
-        self.check_rules.push(rule);
+        self.check_rules.push(rules);
         Ok(id)
     }
     fn add_toplevel_binding(
@@ -3612,7 +3449,7 @@ mod compile_rule {
         }
         let n_fact = flat.flattened.len();
         let mut action_union = vec![];
-        let mut promote_insert = BTreeSet::new();
+        let mut set_actions = BTreeSet::new();
         let mut subsume_actions = BTreeSet::new();
         let mut delete_actions = BTreeSet::new();
         let mut action_panics = vec![];
@@ -3631,8 +3468,7 @@ mod compile_rule {
                     result,
                 } => {
                     let id: VariableId = flat.flatten(&spanned!(Expr::Call(table, args.clone())));
-                    // set means insert, so we promote it to insert after typechecking.
-                    promote_insert.insert(id);
+                    set_actions.insert(id);
                     let res = flat.flatten(&result);
                     to_merge.push((id, res, span!()));
                 }
@@ -3745,6 +3581,7 @@ mod compile_rule {
             conjunctive_query.push((rel, args, i));
         }
         let mut action_inserts = Vec::new();
+        let mut action_sets = Vec::new();
         let mut action_subsumes = Vec::new();
         let mut action_deletes = Vec::new();
         let mut bad_best_span: Option<Option<QSpan>> = None;
@@ -3756,11 +3593,29 @@ mod compile_rule {
             } else if delete_actions.contains(&i) {
                 action_deletes.push((f, args.clone(), spans[i]));
             } else {
+                if set_actions.contains(&i) {
+                    action_sets.push((f, spans[i]));
+                }
                 action_inserts.push((f, args.clone(), i));
             }
         })?;
         if let Some(sp) = bad_best_span {
             return Err(bare_!(sp, "`:best` is only valid in rule premises"));
+        }
+        for &(relation, sp) in &action_sets {
+            let rel = &parser.hir_relations[relation];
+            let is_table_fn = matches!(rel.kind, hir::RelationTy::Table)
+                && parser
+                    .lang_relations
+                    .get(&relation)
+                    .is_some_and(|lf| lf.insert_only);
+            if !is_table_fn {
+                let rname = rel.name;
+                return Err(bare_!(
+                    sp,
+                    "`set` is only supported on table functions (declared with `(function ...)`), not `{rname}`"
+                ));
+            }
         }
         for &(relation, _, span) in &action_subsumes {
             let rel = &parser.hir_relations[relation];
@@ -3778,19 +3633,40 @@ mod compile_rule {
             }
         }
 
+        let mut variables = Vec::with_capacity(n);
+        for idx in (0..n).map(VariableId) {
+            let Some(ty) = type_uf.0[idx] else {
+                let lbl = labels[idx];
+                let msg = if lbl.is_empty() {
+                    "could not infer type of unconstrained expression in rule".to_owned()
+                } else {
+                    format!("could not infer type of unconstrained variable `{lbl}` in rule")
+                };
+                return Err(bare_!(spans[idx].or(span), "{msg}"));
+            };
+            variables.push((ty, labels[idx]));
+        }
+
+        if !check_match
+            && !conjunctive_query
+                .iter()
+                .any(|(rel, _, _)| parser.hir_relations[*rel].has_new())
+        {
+            return Err(bare_!(
+                span,
+                "rule premise must contain at least one table relation or global"
+            ));
+        }
+
         let rule = hir::RuleArgs {
             name: name.map(|x| *x),
             ruleset: ruleset.map(|x| *x),
             // TODO: do forall for these.
             // sort_vars: (0..n_fact).map(VariableId).collect(),
-            variables: (0..n)
-                .map(VariableId)
-                .map(|x| (type_uf.0[x].expect("unresolved type"), labels[x]))
-                .collect(),
             premise: conjunctive_query
                 .into_iter()
                 .map(|(relation, mut args, ret)| {
-                    if type_uf.0[ret].expect("unresolved type") != TYPE_UNIT {
+                    if variables[ret.0].0 != TYPE_UNIT {
                         args.push(ret);
                     }
                     (relation, args)
@@ -3800,7 +3676,7 @@ mod compile_rule {
             action: action_inserts
                 .into_iter()
                 .map(|(relation, mut args, ret)| {
-                    if type_uf.0[ret].expect("unresolved type") == TYPE_UNIT {
+                    if variables[ret.0].0 == TYPE_UNIT {
                         (relation, args, false)
                     } else {
                         args.push(ret);
@@ -3823,6 +3699,7 @@ mod compile_rule {
                 .map(|(relation, args, _)| (relation, args))
                 .collect(),
             action_panics,
+            variables: variables.into(),
             check_match,
             src: span.map_or("", |x| x.text_compact),
         }

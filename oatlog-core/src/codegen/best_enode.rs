@@ -170,21 +170,7 @@ pub(crate) fn codegen_best_enode_propagate(
         let for_each_since_fn = format_ident!("{}_since", ident::sort_for_each_enode(sort_ty_data));
 
         let best_field = format_ident!("best_{sort_snake}");
-        let skip_best_field = format_ident!("skip_best_{sort_snake}");
-        let pause_best_field = format_ident!("pause_best_{sort_snake}");
-        let best_needs_sync_field = format_ident!("best_{sort_snake}_needs_sync");
-        let prev_ts_field = format_ident!("best_{sort_snake}_prev_ts");
-        let uproot_cursor_field = format_ident!("best_{sort_snake}_uproot_cursor");
-        let analysis_dirty_field = format_ident!("best_analysis_dirty_{sort_snake}");
-        let best_undo_field = format_ident!("best_{sort_snake}_undo");
-        let dirty_scratch = format_ident!("best_{sort_snake}_dirty");
-        let touched_scratch = format_ident!("best_{sort_snake}_touched");
-        let inv_scratch = format_ident!("best_{sort_snake}_inv");
-        let child_buf_scratch = format_ident!("best_{sort_snake}_child_buf");
-        let wl_gen_scratch = format_ident!("best_{sort_snake}_wl_gen");
-        let gen_field = format_ident!("best_{sort_snake}_gen");
-        let wl_scratch = format_ident!("best_{sort_snake}_wl");
-        let uproots_scratch = format_ident!("best_{sort_snake}_uproots");
+        let best_undo_field = format_ident!("best_undo_{sort_snake}");
 
         // Collect all extractable single-output constructors producing `spec.sort`.
         let mut ctor_vars: Vec<syn::Ident> = Vec::new();
@@ -424,17 +410,17 @@ pub(crate) fn codegen_best_enode_propagate(
         let diff_flush = if spec.best_rels.is_empty() {
             quote! {
                 for (&__r, &__old_opt) in &__touched_old {
-                    let __new_full = self.#best_field[__r as usize];
+                    let __new_full = self.#best_field.best[__r as usize];
                     let __old_vn = __old_opt.map(|(_, v, n)| (v, n));
                     let __new_vn = __new_full.map(|(_, _, v, n)| (v, n));
                     if __old_vn == __new_vn {
                         if let (Some((__old_ts, _, _)), Some((__nc, _, __nv, __nn))) =
                             (__old_opt, __new_full)
                         {
-                            self.#best_field[__r as usize] = Some((__nc, __old_ts, __nv, __nn));
+                            self.#best_field.best[__r as usize] = Some((__nc, __old_ts, __nv, __nn));
                         }
                     } else if let Some((__nc, _, __nv, __nn)) = __new_full {
-                        self.#best_field[__r as usize] =
+                        self.#best_field.best[__r as usize] =
                             Some((__nc, self.latest_timestamp, __nv, __nn));
                     }
                 }
@@ -454,14 +440,14 @@ pub(crate) fn codegen_best_enode_propagate(
                     let __has_any_uproots = self.uf.num_uprooted() > 0;
                     #(#buf_inits)*
                     for (&__r, &__old_opt) in &__touched_old {
-                        let __new_full = self.#best_field[__r as usize];
+                        let __new_full = self.#best_field.best[__r as usize];
                         let __old_vn = __old_opt.map(|(_, v, n)| (v, n));
                         let __new_vn = __new_full.map(|(_, _, v, n)| (v, n));
                         if __old_vn == __new_vn {
                             if let (Some((__old_ts, _, _)), Some((__nc, _, __nv, __nn))) =
                                 (__old_opt, __new_full)
                             {
-                                self.#best_field[__r as usize] = Some((__nc, __old_ts, __nv, __nn));
+                                self.#best_field.best[__r as usize] = Some((__nc, __old_ts, __nv, __nn));
                             }
                             continue;
                         }
@@ -473,7 +459,7 @@ pub(crate) fn codegen_best_enode_propagate(
                             }
                         }
                         if let Some((__nc, _, __nv, __nn)) = __new_full {
-                            self.#best_field[__r as usize] =
+                            self.#best_field.best[__r as usize] =
                                 Some((__nc, self.latest_timestamp, __nv, __nn));
                             match __nn {
                                 #(#add_arms)*
@@ -487,37 +473,45 @@ pub(crate) fn codegen_best_enode_propagate(
             }
         };
 
+        let (cp_push_uproot, cp_push_inval, cp_push_parent_inval, cp_push_cand) =
+            if theory.features.checkpoints {
+                (
+                    quote! { self.#best_undo_field.record(__u, Some(__old)); },
+                    quote! { self.#best_undo_field.record(__r, self.#best_field.best[__r as usize]); },
+                    quote! { self.#best_undo_field.record(__p, self.#best_field.best[__p as usize]); },
+                    quote! { self.#best_undo_field.record(__r, __prev); },
+                )
+            } else {
+                (quote! {}, quote! {}, quote! {}, quote! {})
+            };
+
         blocks.extend(quote! {
-            if self.#skip_best_field {
-                self.#best_needs_sync_field = false;
+            if !self.#best_field.track {
+                self.#best_field.needs_sync = false;
                 #(
                     self.#dirty_ctor_vars.best_dirty_roots.clear();
                 )*
-                self.#analysis_dirty_field.clear();
-            } else if !self.#pause_best_field {
-                self.#best_needs_sync_field = false;
+                self.#best_field.analysis_dirty.clear();
+            } else if !self.#best_field.paused {
+                self.#best_field.needs_sync = false;
                 let __uf_len = self.uf.#sort_uf.len();
-                if self.#best_field.len() < __uf_len {
-                    self.#best_field.resize(__uf_len, None);
-                }
-                let __prev_ts = self.#prev_ts_field;
-                let __uproot_cursor = self.#uproot_cursor_field;
+                self.#best_field.ensure_len(__uf_len);
+                let __prev_ts = self.#best_field.prev_ts;
+                let __uproot_cursor = self.#best_field.uproot_cursor;
                 let __uprooted_end = self.uf.#sort_uf.total_uprooted();
-                let mut __dirty_roots = std::mem::take(&mut self.#dirty_scratch);
+                let mut __dirty_roots = std::mem::take(&mut self.#best_field.dirty_roots);
                 __dirty_roots.clear();
-                let mut __touched_old = std::mem::take(&mut self.#touched_scratch);
+                let mut __touched_old = std::mem::take(&mut self.#best_field.touched_old);
                 __touched_old.clear();
 
-                let mut __uproot_roots = std::mem::take(&mut self.#uproots_scratch);
+                let mut __uproot_roots = std::mem::take(&mut self.#best_field.uproot_roots);
                 __uproot_roots.clear();
                 if __uprooted_end > __uproot_cursor {
                     for &__u in self.uf.#sort_uf.uprooted_since(__uproot_cursor) {
                         let __r = #find_root_u;
                         if __r != __u {
-                            if let Some(__old) = self.#best_field[__u as usize].take() {
-                                if !self.cp_stack.is_empty() {
-                                    self.#best_undo_field.push((__u, Some(__old)));
-                                }
+                            if let Some(__old) = self.#best_field.best[__u as usize].take() {
+                                #cp_push_uproot
                                 __touched_old
                                     .entry(__u)
                                     .or_insert(Some((__old.1, __old.2, __old.3)));
@@ -540,7 +534,7 @@ pub(crate) fn codegen_best_enode_propagate(
                     }
                 )*
 
-                for __ar in self.#analysis_dirty_field.drain(..) {
+                for __ar in self.#best_field.analysis_dirty.drain(..) {
                     __dirty_roots.push(#find_ar_r);
                 }
 
@@ -555,14 +549,14 @@ pub(crate) fn codegen_best_enode_propagate(
                     __dirty_roots.sort_unstable();
                     __dirty_roots.dedup();
 
-                    let mut __invalidated = std::mem::take(&mut self.#inv_scratch);
+                    let mut __invalidated = std::mem::take(&mut self.#best_field.invalidated);
                     __invalidated.clear();
-                    let mut __child_buf = std::mem::take(&mut self.#child_buf_scratch);
+                    let mut __child_buf = std::mem::take(&mut self.#best_field.child_buf);
                     __child_buf.clear();
 
                     for &__r in &__dirty_roots {
                         if let Some((__old_cost, __old_ts, __old_val, __old_node)) =
-                            self.#best_field[__r as usize]
+                            self.#best_field.best[__r as usize]
                         {
                             let __still_live = (match __old_node {
                                 #(#live_match_arms)*
@@ -583,7 +577,7 @@ pub(crate) fn codegen_best_enode_propagate(
                                             __ok = false;
                                             break;
                                         }
-                                        if let Some((__cc, _, _, _)) = self.#best_field[__cr as usize] {
+                                        if let Some((__cc, _, _, _)) = self.#best_field.best[__cr as usize] {
                                             __sum = __sum.saturating_add(__cc);
                                         } else {
                                             __ok = false;
@@ -594,13 +588,11 @@ pub(crate) fn codegen_best_enode_propagate(
                                 }
                             };
                             if __needs_inval {
-                                if !self.cp_stack.is_empty() {
-                                    self.#best_undo_field.push((__r, self.#best_field[__r as usize]));
-                                }
+                                #cp_push_inval
                                 __touched_old
                                     .entry(__r)
                                     .or_insert(Some((__old_ts, __old_val, __old_node)));
-                                self.#best_field[__r as usize] = None;
+                                self.#best_field.best[__r as usize] = None;
                                 __invalidated.push(__r);
                             }
                         }
@@ -613,16 +605,14 @@ pub(crate) fn codegen_best_enode_propagate(
                         #(
                             self.#branch_ctor_vars.for_each_parent_root_of(__dead, &self.uf, |__pr| {
                                 let __p = __pr.0;
-                                if let Some((_, __pts, __pval, __pnode)) = self.#best_field[__p as usize] {
+                                if let Some((_, __pts, __pval, __pnode)) = self.#best_field.best[__p as usize] {
                                     __pnode.same_sort_children(&mut __child_buf);
                                     if __child_buf.iter().any(|&__c| #find_c_r == __dead) {
-                                        if !self.cp_stack.is_empty() {
-                                            self.#best_undo_field.push((__p, self.#best_field[__p as usize]));
-                                        }
+                                        #cp_push_parent_inval
                                         __touched_old
                                             .entry(__p)
                                             .or_insert(Some((__pts, __pval, __pnode)));
-                                        self.#best_field[__p as usize] = None;
+                                        self.#best_field.best[__p as usize] = None;
                                         __invalidated.push(__p);
                                         __dirty_roots.push(__p);
                                     }
@@ -631,18 +621,9 @@ pub(crate) fn codegen_best_enode_propagate(
                         )*
                     }
 
-                    self.#gen_field = self.#gen_field.wrapping_add(1);
-                    if self.#gen_field == 0 {
-                        self.#wl_gen_scratch.fill(0);
-                        self.#gen_field = 1;
-                    }
-                    let __wl_tag = self.#gen_field;
-                    if self.#wl_gen_scratch.len() < __uf_len {
-                        self.#wl_gen_scratch.resize(__uf_len, 0);
-                    }
-                    let mut __wl_gen = std::mem::take(&mut self.#wl_gen_scratch);
-                    let mut __worklist = std::mem::take(&mut self.#wl_scratch);
-                    __worklist.clear();
+                    let __wl_tag = self.#best_field.begin_worklist(__uf_len);
+                    let mut __wl_gen = std::mem::take(&mut self.#best_field.wl_gen);
+                    let mut __worklist = std::mem::take(&mut self.#best_field.worklist);
                     for &__r in &__dirty_roots {
                         if __wl_gen[__r as usize] != __wl_tag {
                             __wl_gen[__r as usize] = __wl_tag;
@@ -655,8 +636,8 @@ pub(crate) fn codegen_best_enode_propagate(
                         if #find_root_r != __r {
                             continue;
                         }
-                        let __prev = self.#best_field[__r as usize];
-                        let mut __cand: Option<(u64, TimeStamp, #sort_ty, #sort_enode_ty)> = __prev;
+                        let __prev = self.#best_field.best[__r as usize];
+                        let mut __cand: Option<runtime::BestEntry<#sort_ty, #sort_enode_ty>> = __prev;
                         let __root_id = #sort_raw_ty(__r);
                         #(
                             self.#ctor_vars.for_each_live_enode_of_root(__root_id, &self.uf, |__val, __node| {
@@ -672,7 +653,7 @@ pub(crate) fn codegen_best_enode_propagate(
                                     if __cr == __r {
                                         return;
                                     }
-                                    let Some((__cc, _, _, _)) = self.#best_field[__cr as usize] else {
+                                    let Some((__cc, _, _, _)) = self.#best_field.best[__cr as usize] else {
                                         return;
                                     };
                                     __sum = __sum.saturating_add(__cc);
@@ -689,13 +670,11 @@ pub(crate) fn codegen_best_enode_propagate(
                             });
                         )*
                         if __cand != __prev {
-                            if !self.cp_stack.is_empty() {
-                                self.#best_undo_field.push((__r, __prev));
-                            }
+                            #cp_push_cand
                             __touched_old
                                 .entry(__r)
                                 .or_insert_with(|| __prev.map(|(_, ts, v, n)| (ts, v, n)));
-                            self.#best_field[__r as usize] = __cand;
+                            self.#best_field.best[__r as usize] = __cand;
                             let __improved = match (__prev, __cand) {
                                 (None, Some(_)) => true,
                                 (Some((__oc, _, _, _)), Some((__nc, _, _, _))) => __nc < __oc,
@@ -715,20 +694,20 @@ pub(crate) fn codegen_best_enode_propagate(
                         }
                     }
 
-                    self.#inv_scratch = __invalidated;
-                    self.#child_buf_scratch = __child_buf;
-                    self.#wl_gen_scratch = __wl_gen;
-                    self.#wl_scratch = __worklist;
+                    self.#best_field.invalidated = __invalidated;
+                    self.#best_field.child_buf = __child_buf;
+                    self.#best_field.wl_gen = __wl_gen;
+                    self.#best_field.worklist = __worklist;
                 }
 
-                self.#uproots_scratch = __uproot_roots;
-                self.#prev_ts_field = self.latest_timestamp;
-                self.#uproot_cursor_field = __uprooted_end;
+                self.#best_field.uproot_roots = __uproot_roots;
+                self.#best_field.prev_ts = self.latest_timestamp;
+                self.#best_field.uproot_cursor = __uprooted_end;
 
                 #diff_flush
 
-                self.#dirty_scratch = __dirty_roots;
-                self.#touched_scratch = __touched_old;
+                self.#best_field.dirty_roots = __dirty_roots;
+                self.#best_field.touched_old = __touched_old;
             }
         });
     }
@@ -744,7 +723,7 @@ pub(crate) fn codegen_best_enode_propagate(
 pub(crate) fn codegen_subst_best_method(
     theory: &Theory,
     spec: &crate::lir::BestEnodeSpec,
-) -> (TokenStream, TokenStream, query::SubstBestCodegenInfo) {
+) -> (TokenStream, TokenStream) {
     use heck::{ToPascalCase as _, ToSnakeCase as _};
     let sort_ty_data = &theory.types[spec.sort];
     let sort_is_slotted = sort_ty_data.is_slotted();
@@ -753,7 +732,6 @@ pub(crate) fn codegen_subst_best_method(
     let sort_ty = ident::type_ty(sort_ty_data);
     let sort_uf = ident::type_uf(sort_ty_data);
     let sort_enode_ty = ident::sort_enode_ty(sort_ty_data);
-    let theory_ty = ident::theory_ty(theory);
     let theory_delta_ty = ident::theory_delta_ty(theory);
     let best_field = format_ident!("best_{sort_snake}");
     let subst_fn = format_ident!("subst_best_{sort_snake}");
@@ -937,7 +915,7 @@ pub(crate) fn codegen_subst_best_method(
     let view_struct_def = quote! {
         #[allow(dead_code, unreachable_pub, unnameable_types)]
         struct #subst_view_ty<'a> {
-            best: &'a [Option<(u64, TimeStamp, #sort_ty, #sort_enode_ty)>],
+            best: &'a [Option<runtime::BestEntry<#sort_ty, #sort_enode_ty>>],
             #(#view_ctor_fields)*
         }
     };
@@ -954,7 +932,7 @@ pub(crate) fn codegen_subst_best_method(
                 subs: &[(#sort_ty, #sort_ty)],
             ) -> #sort_ty {
                 let __sb_view = #subst_view_ty {
-                    best: &self.#best_field,
+                    best: &self.#best_field.best,
                     #(#view_ctor_vars: &self.#view_ctor_vars,)*
                 };
                 Self::#subst_fields_fn(&__sb_view, &mut self.delta, &mut self.uf, root, subs)
@@ -1058,7 +1036,7 @@ pub(crate) fn codegen_subst_best_method(
                 subs: &[(#sort_ty, #sort_ty)],
             ) -> #sort_ty {
                 let __sb_view = #subst_view_ty {
-                    best: &self.#best_field,
+                    best: &self.#best_field.best,
                     #(#view_ctor_vars: &self.#view_ctor_vars,)*
                 };
                 Self::#subst_fields_fn(&__sb_view, &mut self.delta, &mut self.uf, root, subs)
@@ -1124,25 +1102,18 @@ pub(crate) fn codegen_subst_best_method(
         }
     };
 
-    let info = query::SubstBestCodegenInfo {
-        theory_ty,
-        view_ty: subst_view_ty,
-        fields_fn: subst_fields_fn,
-        best_field,
-        ctor_vars: view_ctor_vars,
-    };
-    (view_struct_def, methods, info)
+    (view_struct_def, methods)
 }
-
 
 #[derive(Default)]
 pub(crate) struct BestEnodeStateCodegen {
     pub(crate) fields: Vec<TokenStream>,
-    pub(crate) needs_sync_idents: Vec<syn::Ident>,
+    pub(crate) state_idents: Vec<syn::Ident>,
     pub(crate) resets: Vec<TokenStream>,
     pub(crate) methods: Vec<TokenStream>,
     pub(crate) cp_field_decls: Vec<TokenStream>,
     pub(crate) cp_captures: Vec<TokenStream>,
+    pub(crate) cp_pushes: Vec<TokenStream>,
     pub(crate) cp_commits: Vec<TokenStream>,
     pub(crate) cp_restores: Vec<TokenStream>,
 }
@@ -1162,24 +1133,8 @@ pub(crate) fn codegen_best_enode_state(
         let sort_uf = ident::type_uf(sort_ty_data);
         let sort_enode_ty = ident::sort_enode_ty(sort_ty_data);
         let best_field = format_ident!("best_{sort_snake}");
-        let skip_best_field = format_ident!("skip_best_{sort_snake}");
-        let pause_best_field = format_ident!("pause_best_{sort_snake}");
-        let best_needs_sync_field = format_ident!("best_{sort_snake}_needs_sync");
-        out.needs_sync_idents.push(best_needs_sync_field.clone());
-        let prev_ts_field = format_ident!("best_{sort_snake}_prev_ts");
-        let uproot_cursor_field = format_ident!("best_{sort_snake}_uproot_cursor");
-        let analysis_dirty_field = format_ident!("best_analysis_dirty_{sort_snake}");
-        let best_undo_field = format_ident!("best_{sort_snake}_undo");
-        let dirty_scratch = format_ident!("best_{sort_snake}_dirty");
-        let touched_scratch = format_ident!("best_{sort_snake}_touched");
-        let inv_scratch = format_ident!("best_{sort_snake}_inv");
-        let child_buf_scratch = format_ident!("best_{sort_snake}_child_buf");
-        let wl_gen_scratch = format_ident!("best_{sort_snake}_wl_gen");
-        let gen_field = format_ident!("best_{sort_snake}_gen");
-        let wl_scratch = format_ident!("best_{sort_snake}_wl");
-        let uproots_scratch = format_ident!("best_{sort_snake}_uproots");
-        let cp_len_field = format_ident!("best_{sort_snake}_len");
-        let cp_undo_pos_field = format_ident!("best_{sort_snake}_undo_pos");
+        let best_undo_field = format_ident!("best_undo_{sort_snake}");
+        out.state_idents.push(best_field.clone());
         let accessor_fn = format_ident!("best_{sort_snake}");
         let set_track_fn = format_ident!("set_track_best_{sort_snake}");
         let pause_fn = format_ident!("pause_best_{sort_snake}");
@@ -1211,116 +1166,68 @@ pub(crate) fn codegen_best_enode_state(
                 direct_log_cp_restores.push(quote! { self.#log_field.truncate(cp.#cp_log_len); });
             }
         }
+        let best_undo_field_decl = theory.features.checkpoints.then(|| {
+            quote! {
+                #serde_skip_local
+                #best_undo_field: runtime::BestEnodeUndo<#sort_ty, #sort_enode_ty>,
+            }
+        });
+        let best_undo_reset = theory
+            .features
+            .checkpoints
+            .then(|| quote! { self.#best_undo_field.clear(); });
         out.fields.push(quote! {
-            #best_field: Vec<Option<(u64, TimeStamp, #sort_ty, #sort_enode_ty)>>,
-            #skip_best_field: bool,
-            #pause_best_field: bool,
-            #serde_skip_local
-            #best_needs_sync_field: bool,
-            #prev_ts_field: TimeStamp,
-            #uproot_cursor_field: usize,
+            #best_field: runtime::BestEnodeState<#sort_ty, #sort_enode_ty, #sort_raw_ty>,
             #(#direct_log_fields)*
-            #serde_skip_local
-            #analysis_dirty_field: Vec<#sort_raw_ty>,
-            #serde_skip_local
-            #best_undo_field: Vec<(u32, Option<(u64, TimeStamp, #sort_ty, #sort_enode_ty)>)>,
-            #serde_skip_local
-            #dirty_scratch: Vec<u32>,
-            #serde_skip_local
-            #touched_scratch: runtime::HashMap<u32, Option<(TimeStamp, #sort_ty, #sort_enode_ty)>>,
-            #serde_skip_local
-            #inv_scratch: Vec<u32>,
-            #serde_skip_local
-            #child_buf_scratch: Vec<#sort_raw_ty>,
-            #serde_skip_local
-            #wl_gen_scratch: Vec<u32>,
-            #serde_skip_local
-            #gen_field: u32,
-            #serde_skip_local
-            #wl_scratch: std::collections::VecDeque<u32>,
-            #serde_skip_local
-            #uproots_scratch: Vec<u32>,
+            #best_undo_field_decl
         });
         out.resets.push(quote! {
             self.#best_field.clear();
-            self.#pause_best_field = false;
-            self.#best_needs_sync_field = false;
-            self.#prev_ts_field = TimeStamp(0);
-            self.#uproot_cursor_field = 0;
             #(#direct_log_resets)*
-            self.#analysis_dirty_field.clear();
-            self.#best_undo_field.clear();
-            self.#dirty_scratch.clear();
-            self.#touched_scratch.clear();
-            self.#inv_scratch.clear();
-            self.#child_buf_scratch.clear();
-            self.#wl_gen_scratch.clear();
-            self.#gen_field = 0;
-            self.#wl_scratch.clear();
-            self.#uproots_scratch.clear();
+            #best_undo_reset
         });
-        out.cp_field_decls.push(quote! {
-            #cp_len_field: usize,
-            #prev_ts_field: TimeStamp,
-            #uproot_cursor_field: usize,
-            #cp_undo_pos_field: usize,
-            #(#direct_log_cp_decls)*
-        });
-        out.cp_captures.push(quote! {
-            #cp_len_field: self.#best_field.len(),
-            #prev_ts_field: self.#prev_ts_field,
-            #uproot_cursor_field: self.#uproot_cursor_field,
-            #cp_undo_pos_field: self.#best_undo_field.len(),
-            #(#direct_log_cp_captures)*
-        });
-        out.cp_commits.push(quote! { self.#best_undo_field.clear(); });
-        out.cp_restores.push(quote! {
-            for (__r, __old) in self.#best_undo_field.drain(cp.#cp_undo_pos_field..).rev() {
-                if (__r as usize) < cp.#cp_len_field {
-                    self.#best_field[__r as usize] = __old;
+        if theory.features.checkpoints {
+            out.cp_field_decls.push(quote! { #(#direct_log_cp_decls)* });
+            out.cp_captures.push(quote! { #(#direct_log_cp_captures)* });
+            out.cp_pushes
+                .push(quote! { self.#best_undo_field.checkpoint(&self.#best_field); });
+            out.cp_commits
+                .push(quote! { self.#best_undo_field.commit_checkpoint(); });
+            out.cp_restores.push(quote! {
+                self.#best_undo_field.rollback(&mut self.#best_field);
+                #(#direct_log_cp_restores)*
+            });
+        }
+        let reenable_clear = if direct_log_resets.is_empty() {
+            quote! { let _ = self.#best_field.set_track(enabled); }
+        } else {
+            quote! {
+                if self.#best_field.set_track(enabled) {
+                    #(#direct_log_resets)*
                 }
             }
-            self.#best_field.truncate(cp.#cp_len_field);
-            self.#prev_ts_field = cp.#prev_ts_field;
-            self.#uproot_cursor_field = cp.#uproot_cursor_field;
-            #(#direct_log_cp_restores)*
-            self.#analysis_dirty_field.clear();
-        });
+        };
         out.methods.push(quote! {
             #[allow(dead_code, unreachable_pub)]
             #[inline]
             pub fn #accessor_fn(&self, raw: #sort_raw_ty) -> Option<(u64, #sort_ty, #sort_enode_ty)> {
                 let r = #find_root;
-                self.#best_field
-                    .get(r.0 as usize)
-                    .copied()
-                    .flatten()
-                    .map(|(c, _, v, n)| (c, v, n))
+                self.#best_field.get(r.0 as usize)
             }
             #[allow(dead_code, unreachable_pub)]
             #[inline]
             pub fn #set_track_fn(&mut self, enabled: bool) {
-                if self.#skip_best_field && enabled {
-                    self.#prev_ts_field = TimeStamp(0);
-                    self.#uproot_cursor_field = 0;
-                    self.#best_field.clear();
-                    #(#direct_log_resets)*
-                    self.#best_needs_sync_field = true;
-                }
-                self.#skip_best_field = !enabled;
+                #reenable_clear
             }
             #[allow(dead_code, unreachable_pub)]
             #[inline]
             pub fn #pause_fn(&mut self) {
-                self.#pause_best_field = true;
+                self.#best_field.pause();
             }
             #[allow(dead_code, unreachable_pub)]
             #[inline]
             pub fn #resume_fn(&mut self) {
-                if self.#pause_best_field {
-                    self.#pause_best_field = false;
-                    self.#best_needs_sync_field = true;
-                }
+                self.#best_field.resume();
             }
             #subst_method
         });

@@ -9,20 +9,15 @@ use itertools::Itertools as _;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use std::collections::BTreeSet;
-pub(crate) fn codegen_secondary_deferred_method(
+fn codegen_secondary_deferred_method_inner(
     rel: &RelationData,
     theory: &Theory,
     key_columns: &BTreeSet<ColumnId>,
-    value_columns: &BTreeSet<ColumnId>,
     info: &IndexInfo,
     commutative: bool,
+    idx_key_exprs: &[TokenStream],
+    idx_val_exprs: &[TokenStream],
 ) -> TokenStream {
-    let key_ident = key_columns.iter().copied().map(ident::column).collect_vec();
-    let value_ident = value_columns
-        .iter()
-        .copied()
-        .map(ident::column)
-        .collect_vec();
     let columns = rel.columns.enumerate().map(ident::column).collect_vec();
     let col_tys_all: Vec<TokenStream> = rel
         .columns
@@ -31,9 +26,7 @@ pub(crate) fn codegen_secondary_deferred_method(
         .collect();
 
     let field = ident::index_field(info);
-    let flag = ident::deferred_flag_index(info);
     let fn_ident = ident::deferred_update_index(info);
-    let slow_fn_ident = format_ident!("{fn_ident}_rebuild");
     let catchup_fn = format_ident!("catchup_{fn_ident}");
     let apply_diff_fn = format_ident!("apply_diff_{fn_ident}");
 
@@ -42,137 +35,128 @@ pub(crate) fn codegen_secondary_deferred_method(
         && key_columns.len() == 1
         && (key_columns.contains(&ColumnId(0)) || key_columns.contains(&ColumnId(1)));
 
-    let kv_push = quote! {
-        self.#field.push((#(#key_ident,)*), (#(#value_ident,)* timestamp,));
-    };
-    let kv_remove = quote! {
-        self.#field.remove((#(#key_ident,)*), (#(#value_ident,)* timestamp,));
-    };
-    let push_ts_slice = |slice: TokenStream| {
-        if sym_single_col {
-            quote! {
-                for &(x0, x1, x2, timestamp,) in #slice {
-                    #kv_push
-                    if x0 != x1 {
-                        let (x0, x1) = (x1, x0);
-                        #kv_push
-                    }
+    if sym_single_col {
+        let push_row = quote! {
+            |__idx, &(x0, x1, x2, timestamp,)| {
+                __idx.push((#(#idx_key_exprs,)*), (#(#idx_val_exprs,)* timestamp,));
+                if x0 != x1 {
+                    let (x0, x1) = (x1, x0);
+                    __idx.push((#(#idx_key_exprs,)*), (#(#idx_val_exprs,)* timestamp,));
                 }
             }
-        } else {
-            quote! {
-                self.#field.extend_rows(
-                    #slice,
-                    |(#(#columns,)* _timestamp,)| (#(#key_ident,)*),
-                    |(#(#columns,)* timestamp,)| (#(#value_ident,)* timestamp,),
+        };
+        let remove_row = quote! {
+            |__idx, &(x0, x1, x2, timestamp,)| {
+                __idx.remove((#(#idx_key_exprs,)*), (#(#idx_val_exprs,)* timestamp,));
+                if x0 != x1 {
+                    let (x0, x1) = (x1, x0);
+                    __idx.remove((#(#idx_key_exprs,)*), (#(#idx_val_exprs,)* timestamp,));
+                }
+            }
+        };
+        quote! {
+            #[allow(dead_code)]
+            #[inline]
+            pub(crate) fn #fn_ident(&mut self) {
+                self.#field.ensure_built_with(&self.all, #push_row);
+            }
+            #[allow(dead_code)]
+            #[inline]
+            fn #catchup_fn(&mut self, old_all_len: usize) -> bool {
+                self.#field.catchup_with(&self.all, old_all_len, #push_row)
+            }
+            #[allow(dead_code)]
+            #[inline]
+            fn #apply_diff_fn(
+                &mut self,
+                removed: &[(#(#col_tys_all,)* TimeStamp,)],
+                readded: &[(#(#col_tys_all,)* TimeStamp,)],
+                _latest_timestamp: TimeStamp,
+                old_all_len: usize,
+                new_all_len: usize,
+            ) {
+                self.#field.apply_diff_with(
+                    removed,
+                    readded,
+                    &self.all,
+                    old_all_len,
+                    new_all_len,
+                    #remove_row,
+                    #push_row,
                 );
             }
         }
-    };
-    let remove_ts_slice = if sym_single_col {
-        quote! {
-            for &(x0, x1, x2, timestamp,) in removed {
-                #kv_remove
-                if x0 != x1 {
-                    let (x0, x1) = (x1, x0);
-                    #kv_remove
-                }
-            }
-        }
     } else {
+        let extract = quote! {
+            |&(#(#columns,)* timestamp,)| ((#(#idx_key_exprs,)*), (#(#idx_val_exprs,)* timestamp,))
+        };
         quote! {
-            for &(#(#columns,)* timestamp,) in removed {
-                #kv_remove
+            #[allow(dead_code)]
+            #[inline]
+            pub(crate) fn #fn_ident(&mut self) {
+                self.#field.ensure_built(&self.all, #extract);
             }
-        }
-    };
-    let push_new_rows = if sym_single_col {
-        quote! {
-            for &(x0, x1, x2,) in &self.new {
-                #kv_push
-                if x0 != x1 {
-                    let (x0, x1) = (x1, x0);
-                    #kv_push
-                }
+            #[allow(dead_code)]
+            #[inline]
+            fn #catchup_fn(&mut self, old_all_len: usize) -> bool {
+                self.#field.catchup(&self.all, old_all_len, #extract)
             }
-        }
-    } else {
-        quote! {
-            for &(#(#columns,)*) in &self.new {
-                #kv_push
-            }
-        }
-    };
-
-    let push_all_tail = push_ts_slice(quote! { &self.all[start..] });
-    let push_all_catchup = push_ts_slice(quote! { &self.all[start..old_all_len] });
-    let push_readded = push_ts_slice(quote! { readded });
-
-    quote! {
-        #[allow(dead_code)]
-        #[inline]
-        pub(crate) fn #fn_ident(&mut self) {
-            if self.#flag != self.all.len() {
-                self.#slow_fn_ident();
-            }
-        }
-        #[allow(dead_code)]
-        #[cold]
-        #[inline(never)]
-        fn #slow_fn_ident(&mut self) {
-            let start = if self.#flag == usize::MAX {
-                self.#field.clear();
-                0
-            } else {
-                self.#flag
-            };
-            self.#flag = self.all.len();
-            #push_all_tail
-        }
-        #[allow(dead_code)]
-        #[inline(never)]
-        fn #catchup_fn(&mut self, old_all_len: usize) -> bool {
-            if self.#flag == old_all_len {
-                return true;
-            }
-            if self.#flag != 0
-                && self.#flag < old_all_len
-                && (old_all_len - self.#flag).saturating_mul(16) < old_all_len
-            {
-                let start = self.#flag;
-                self.#flag = old_all_len;
-                #push_all_catchup
-                return true;
-            }
-            false
-        }
-        #[allow(dead_code)]
-        #[inline(never)]
-        fn #apply_diff_fn(
-            &mut self,
-            removed: &[(#(#col_tys_all,)* TimeStamp,)],
-            readded: &[(#(#col_tys_all,)* TimeStamp,)],
-            latest_timestamp: TimeStamp,
-            old_all_len: usize,
-            new_all_len: usize,
-        ) {
-            if self.#flag == old_all_len
-                && (removed.len() + readded.len()).saturating_mul(16) < old_all_len
-            {
-                #remove_ts_slice
-                #push_readded
-                let timestamp = latest_timestamp;
-                #push_new_rows
-                self.#flag = if self.#field.needs_compact() {
-                    usize::MAX
-                } else {
-                    new_all_len
-                };
-            } else {
-                self.#flag = usize::MAX;
+            #[allow(dead_code)]
+            #[inline]
+            fn #apply_diff_fn(
+                &mut self,
+                removed: &[(#(#col_tys_all,)* TimeStamp,)],
+                readded: &[(#(#col_tys_all,)* TimeStamp,)],
+                _latest_timestamp: TimeStamp,
+                old_all_len: usize,
+                new_all_len: usize,
+            ) {
+                self.#field.apply_diff(
+                    removed,
+                    readded,
+                    &self.all,
+                    old_all_len,
+                    new_all_len,
+                    #extract,
+                );
             }
         }
     }
+}
+
+pub(crate) fn codegen_secondary_deferred_method(
+    rel: &RelationData,
+    theory: &Theory,
+    key_columns: &BTreeSet<ColumnId>,
+    value_columns: &BTreeSet<ColumnId>,
+    info: &IndexInfo,
+    commutative: bool,
+) -> TokenStream {
+    let idx_key_exprs: Vec<TokenStream> = key_columns
+        .iter()
+        .copied()
+        .map(|c| {
+            let id = ident::column(c);
+            quote! { #id }
+        })
+        .collect();
+    let idx_val_exprs: Vec<TokenStream> = value_columns
+        .iter()
+        .copied()
+        .map(|c| {
+            let id = ident::column(c);
+            quote! { #id }
+        })
+        .collect();
+    codegen_secondary_deferred_method_inner(
+        rel,
+        theory,
+        key_columns,
+        info,
+        commutative,
+        &idx_key_exprs,
+        &idx_val_exprs,
+    )
 }
 
 pub(crate) fn per_index(
@@ -712,10 +696,6 @@ pub(crate) fn codegen_slotted_secondary_index(
     commutative: bool,
 ) -> (TokenStream, TokenStream, TokenStream) {
     let field = ident::index_field(info);
-    let flag = ident::deferred_flag_index(info);
-    let fn_ident = ident::deferred_update_index(info);
-    let slow_fn_ident = format_ident!("{fn_ident}_rebuild");
-    let columns = rel.columns.enumerate().map(ident::column).collect_vec();
 
     let slotted_key_cols: Vec<ColumnId> = key_columns
         .iter()
@@ -793,154 +773,24 @@ pub(crate) fn codegen_slotted_secondary_index(
         .collect();
 
     let field_decl = quote! {
-        #field: runtime::IndexedSortedList<(#(#idx_key_tys,)*), (#(#val_tys,)* #(#key_map_tys,)* #(#key_slot_tys,)* TimeStamp,)>,
-        #flag: usize,
+        #field: runtime::DeferredSecondaryIndex<(#(#idx_key_tys,)*), (#(#val_tys,)* #(#key_map_tys,)* #(#key_slot_tys,)* TimeStamp,)>,
     };
 
-    let sym_single_col = commutative
-        && rel.columns.len() == 3
-        && key_columns.len() == 1
-        && (key_columns.contains(&ColumnId(0)) || key_columns.contains(&ColumnId(1)));
-
-    let catchup_fn = format_ident!("catchup_{}", fn_ident);
-    let apply_diff_fn = format_ident!("apply_diff_{}", fn_ident);
-    let col_tys_all: Vec<TokenStream> = rel
-        .columns
+    let idx_val_exprs: Vec<TokenStream> = val_idents
         .iter()
-        .map(|ty| ident::type_ty(&theory.types[ty]))
+        .map(|id| quote! { #id })
+        .chain(key_map_exprs.into_iter())
+        .chain(key_slot_exprs.into_iter())
         .collect();
-
-    let kv_push = quote! {
-        self.#field.push((#(#idx_key_exprs,)*), (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,));
-    };
-    let kv_remove = quote! {
-        self.#field.remove((#(#idx_key_exprs,)*), (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,));
-    };
-    let push_ts_slice = |slice: TokenStream| {
-        if sym_single_col {
-            quote! {
-                for &(x0, x1, x2, timestamp,) in #slice {
-                    #kv_push
-                    if x0 != x1 {
-                        let (x0, x1) = (x1, x0);
-                        #kv_push
-                    }
-                }
-            }
-        } else {
-            quote! {
-                self.#field.extend_rows(
-                    #slice,
-                    |(#(#columns,)* _timestamp,)| (#(#idx_key_exprs,)*),
-                    |(#(#columns,)* timestamp,)| (#(#val_idents,)* #(#key_map_exprs,)* #(#key_slot_exprs,)* timestamp,),
-                );
-            }
-        }
-    };
-    let remove_ts_slice = if sym_single_col {
-        quote! {
-            for &(x0, x1, x2, timestamp,) in removed {
-                #kv_remove
-                if x0 != x1 {
-                    let (x0, x1) = (x1, x0);
-                    #kv_remove
-                }
-            }
-        }
-    } else {
-        quote! {
-            for &(#(#columns,)* timestamp,) in removed {
-                #kv_remove
-            }
-        }
-    };
-    let push_new_rows = if sym_single_col {
-        quote! {
-            for &(x0, x1, x2,) in &self.new {
-                #kv_push
-                if x0 != x1 {
-                    let (x0, x1) = (x1, x0);
-                    #kv_push
-                }
-            }
-        }
-    } else {
-        quote! {
-            for &(#(#columns,)*) in &self.new {
-                #kv_push
-            }
-        }
-    };
-
-    let push_all_tail = push_ts_slice(quote! { &self.all[start..] });
-    let push_all_catchup = push_ts_slice(quote! { &self.all[start..old_all_len] });
-    let push_readded = push_ts_slice(quote! { readded });
-
-    let deferred_method = quote! {
-        #[allow(dead_code)]
-        #[inline]
-        pub(crate) fn #fn_ident(&mut self) {
-            if self.#flag != self.all.len() {
-                self.#slow_fn_ident();
-            }
-        }
-        #[allow(dead_code)]
-        #[cold]
-        #[inline(never)]
-        fn #slow_fn_ident(&mut self) {
-            let start = if self.#flag == usize::MAX {
-                self.#field.clear();
-                0
-            } else {
-                self.#flag
-            };
-            self.#flag = self.all.len();
-            #push_all_tail
-        }
-        #[allow(dead_code)]
-        #[inline(never)]
-        fn #catchup_fn(&mut self, old_all_len: usize) -> bool {
-            if self.#flag == old_all_len {
-                return true;
-            }
-            if self.#flag != 0
-                && self.#flag < old_all_len
-                && (old_all_len - self.#flag).saturating_mul(16) < old_all_len
-            {
-                let start = self.#flag;
-                self.#flag = old_all_len;
-                #push_all_catchup
-                return true;
-            }
-            false
-        }
-        #[allow(dead_code)]
-        #[inline(never)]
-        fn #apply_diff_fn(
-            &mut self,
-            removed: &[(#(#col_tys_all,)* TimeStamp,)],
-            readded: &[(#(#col_tys_all,)* TimeStamp,)],
-            latest_timestamp: TimeStamp,
-            old_all_len: usize,
-            new_all_len: usize,
-        ) {
-            if self.#flag == old_all_len
-                && (removed.len() + readded.len()).saturating_mul(16) < old_all_len
-            {
-                #remove_ts_slice
-                #push_readded
-                let timestamp = latest_timestamp;
-                #push_new_rows
-                self.#flag = if self.#field.needs_compact() {
-                    usize::MAX
-                } else {
-                    new_all_len
-                };
-            } else {
-                self.#flag = usize::MAX;
-            }
-        }
-    };
+    let deferred_method = codegen_secondary_deferred_method_inner(
+        rel,
+        theory,
+        key_columns,
+        info,
+        commutative,
+        &idx_key_exprs,
+        &idx_val_exprs,
+    );
 
     let iter_all_ident = ident::index(ident::Q::IterAll, info);
     let iter_old_ident = ident::index(ident::Q::IterOld, info);

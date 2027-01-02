@@ -42,15 +42,6 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                 .filter(|r| r.meta.ruleset == Some(name))
                 .cloned()
                 .collect();
-            let custom_rules: Vec<lir::CustomRule> = theory
-                .custom_rules
-                .iter()
-                .filter(|cr| cr.ruleset == Some(name))
-                .map(|cr| lir::CustomRule {
-                    fn_path: cr.fn_path,
-                    triggers: cr.triggers.clone(),
-                })
-                .collect();
             let confluent = theory.confluent_rulesets.contains(name);
             if rules.is_empty() {
                 lir::RulesetPlan {
@@ -58,7 +49,6 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                     confluent,
                     rule_variables: TVec::new(),
                     rule_tries: Vec::new(),
-                    custom_rules,
                 }
             } else {
                 let (mut variables, trie) = tir::schedule_rules(rules, &theory.relations);
@@ -69,7 +59,6 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                     confluent,
                     rule_variables,
                     rule_tries,
-                    custom_rules,
                 }
             }
         })
@@ -78,15 +67,15 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
     let mut check_plans: Vec<lir::CheckPlan> = theory
         .check_rules
         .iter()
-        .map(|rule| {
-            if rule.atoms.is_empty() {
+        .map(|rules| {
+            if rules.is_empty() || rules.iter().any(|r| r.atoms.is_empty()) {
                 lir::CheckPlan {
                     rule_variables: TVec::new(),
                     rule_tries: Vec::new(),
                 }
             } else {
                 let (mut variables, trie) =
-                    tir::schedule_rules(vec![rule.clone()], &theory.relations);
+                    tir::schedule_rules(rules.clone(), &theory.relations);
                 let (rule_tries, rule_variables) =
                     tir::lowering(&trie, &mut variables, &theory.relations, &mut table_uses);
                 lir::CheckPlan {
@@ -110,13 +99,6 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
     for analysis in &theory.analyses {
         table_is_analysis_target[analysis.analysis_rel] = true;
         for hook in &analysis.hooks {
-            table_is_analysis_source[hook.ctor_rel] = true;
-        }
-    }
-    for conf in &theory.confluents {
-        table_is_analysis_target[conf.analysis_rel] = true;
-        for hook in &conf.hooks {
-            table_can_subsume[hook.ctor_rel] = true;
             table_is_analysis_source[hook.ctor_rel] = true;
         }
     }
@@ -178,10 +160,6 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
             RelationTy::ExternConst { expr } => {
                 let ty = relation.columns[ColumnId(0)];
                 let lir_relation = lir::RelationData::new_extern_const(relation.name, ty, expr);
-                lir_relations.push_expected(relation_id, Some(lir_relation));
-            }
-            RelationTy::SubstBest { sort } => {
-                let lir_relation = lir::RelationData::new_subst_best(relation.name, *sort);
                 lir_relations.push_expected(relation_id, Some(lir_relation));
             }
             RelationTy::Primitive {
@@ -326,22 +304,11 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
         remove_variable_collisions(plan.rule_variables.inner_mut().as_mut_slice());
     }
 
-    let default_custom_rules: Vec<lir::CustomRule> = theory
-        .custom_rules
-        .iter()
-        .filter(|cr| cr.ruleset.is_none())
-        .map(|cr| lir::CustomRule {
-            fn_path: cr.fn_path,
-            triggers: cr.triggers.clone(),
-        })
-        .collect();
-
     let lir_theory = lir::Theory {
         name: theory.name,
         types,
         containers: theory.containers.clone(),
         analyses: theory.analyses.clone(),
-        confluents: theory.confluents.clone(),
         aggregates: theory.aggregates.clone(),
         best_enodes: theory.best_enodes.clone(),
         relations: lir_relations,
@@ -349,10 +316,9 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
         named_globals: theory.named_globals.clone(),
         named_schedules: theory.named_schedules.clone(),
         context_ty: theory.context_ty,
-        emit_budget: theory.emit_budget,
+        features: theory.features,
         rule_variables: lir_variables,
         rule_tries: tries,
-        default_custom_rules,
         named_rulesets,
         check_plans,
         initial: theory.initial.clone(),

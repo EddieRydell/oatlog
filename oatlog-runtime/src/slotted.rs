@@ -33,7 +33,7 @@ impl RelationElement for Slot {
 }
 
 impl ReprU32 for Slot {
-    #[inline(always)]
+    #[inline]
     fn into_u32(self) -> u32 {
         self.0
     }
@@ -63,7 +63,7 @@ impl RelationElement for SlotMapId {
 }
 
 impl ReprU32 for SlotMapId {
-    #[inline(always)]
+    #[inline]
     fn into_u32(self) -> u32 {
         self.0
     }
@@ -120,6 +120,16 @@ fn hash_pairs(pairs: &[(Slot, Slot)]) -> u64 {
     h.finish()
 }
 
+/// Lightweight snapshot of a [`SlotMapArena`]'s append-only buffers and fresh-slot counter,
+/// allowing generated rule code to rewind temporary binder allocations when a match does not
+/// insert new terms.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SlotArenaMark {
+    pub data_len: usize,
+    pub ranges_len: usize,
+    pub next_slot: u32,
+}
+
 /// Hash-consed arena storing bijective sorted slot mappings `[(Slot, Slot)]`
 /// in a single flat contiguous buffer with zero per-entry heap allocations.
 #[derive(Clone, Debug)]
@@ -164,8 +174,12 @@ mod serde_slot_map_arena {
             let mut intern = hashbrown::HashTable::with_capacity(raw.ranges.len());
             for (idx, &(off, len)) in raw.ranges.iter().enumerate() {
                 let off = off as usize;
-                let h = hash_pairs(&raw.data[off..off + len as usize]);
-                let id = SlotMapId(idx as u32);
+                let end = off
+                    .checked_add(len as usize)
+                    .filter(|&e| e <= raw.data.len())
+                    .ok_or_else(|| serde::de::Error::custom("SlotMapArena range out of bounds"))?;
+                let h = hash_pairs(&raw.data[off..end]);
+                let id = SlotMapId(u32::try_from(idx).map_err(serde::de::Error::custom)?);
                 let data = &raw.data;
                 let ranges = &raw.ranges;
                 intern.insert_unique(h, id, |&existing| {
@@ -225,6 +239,46 @@ impl SlotMapArena {
         self.next_slot = 0;
     }
 
+    /// Capture a lightweight mark of the arena's current position for later [`Self::rewind`].
+    #[inline]
+    #[must_use]
+    pub fn mark(&self) -> SlotArenaMark {
+        SlotArenaMark {
+            data_len: self.data.len(),
+            ranges_len: self.ranges.len(),
+            next_slot: self.next_slot,
+        }
+    }
+
+    /// Rewind all slot-map entries and fresh slots allocated after `mark`, cleaning up the
+    /// intern hash table so rewound entries are never leaked or returned again.
+    #[inline]
+    pub fn rewind(&mut self, mark: SlotArenaMark) {
+        debug_assert!(mark.ranges_len >= PREBUILT_IDENTITIES);
+        debug_assert!(mark.ranges_len <= self.ranges.len());
+        debug_assert!(mark.data_len <= self.data.len());
+        if self.ranges.len() > mark.ranges_len {
+            for idx in mark.ranges_len..self.ranges.len() {
+                let (off, len) = self.ranges[idx];
+                let off = off as usize;
+                let h = hash_pairs(&self.data[off..off + len as usize]);
+                let target = SlotMapId(idx as u32);
+                if let Ok(entry) = self.intern.find_entry(h, |&id| id == target) {
+                    entry.remove();
+                }
+            }
+            self.ranges.truncate(mark.ranges_len);
+            self.data.truncate(mark.data_len);
+        }
+        self.next_slot = mark.next_slot;
+    }
+
+    /// Alias for [`Self::rewind`] when rewinding speculative allocations that were not used.
+    #[inline]
+    pub fn rewind_if_unused(&mut self, mark: SlotArenaMark) {
+        self.rewind(mark);
+    }
+
     /// Snapshot the append-only arena position `(entries_len, next_slot)`.
     #[inline]
     #[must_use]
@@ -235,21 +289,16 @@ impl SlotMapArena {
     /// Roll back all slot-map entries and fresh slots allocated after `cp`.
     #[inline]
     pub fn rollback(&mut self, (saved_entries_len, saved_next_slot): (usize, u32)) {
-        if self.ranges.len() > saved_entries_len {
-            let saved_data_len = self.ranges[saved_entries_len].0 as usize;
-            for idx in saved_entries_len..self.ranges.len() {
-                let (off, len) = self.ranges[idx];
-                let off = off as usize;
-                let h = hash_pairs(&self.data[off..off + len as usize]);
-                let target = SlotMapId(idx as u32);
-                if let Ok(entry) = self.intern.find_entry(h, |&id| id == target) {
-                    entry.remove();
-                }
-            }
-            self.ranges.truncate(saved_entries_len);
-            self.data.truncate(saved_data_len);
-        }
-        self.next_slot = saved_next_slot;
+        let saved_data_len = if self.ranges.len() > saved_entries_len {
+            self.ranges[saved_entries_len].0 as usize
+        } else {
+            self.data.len()
+        };
+        self.rewind(SlotArenaMark {
+            data_len: saved_data_len,
+            ranges_len: saved_entries_len,
+            next_slot: saved_next_slot,
+        });
     }
 
     /// Allocate a fresh slot ID guaranteed distinct from all previously allocated
@@ -413,8 +462,8 @@ impl SlotMapArena {
         let cap = f.len().min(g.len());
         if cap <= 16 {
             let mut buf = [(Slot(0), Slot(0)); 16];
-            let mut len = 0usize;
-            for &(k, mid) in f.iter() {
+            let mut len = 0_usize;
+            for &(k, mid) in f {
                 if let Some(v) = lookup_sorted(g, mid) {
                     buf[len] = (k, v);
                     len += 1;
@@ -423,7 +472,7 @@ impl SlotMapArena {
             return self.intern_sorted(&buf[..len]);
         }
         let mut out = Vec::with_capacity(cap);
-        for &(k, mid) in f.iter() {
+        for &(k, mid) in f {
             if let Some(v) = lookup_sorted(g, mid) {
                 out.push((k, v));
             }
@@ -439,8 +488,8 @@ impl SlotMapArena {
         let f = self.get(first);
         if f.len() <= 16 {
             let mut buf = [(Slot(0), Slot(0)); 16];
-            let mut len = 0usize;
-            for &(k, mid) in f.iter() {
+            let mut len = 0_usize;
+            for &(k, mid) in f {
                 if let Some(v) = lookup_sorted(second, mid) {
                     buf[len] = (k, v);
                     len += 1;
@@ -449,7 +498,7 @@ impl SlotMapArena {
             return self.intern_sorted(&buf[..len]);
         }
         let mut out = Vec::with_capacity(f.len());
-        for &(k, mid) in f.iter() {
+        for &(k, mid) in f {
             if let Some(v) = lookup_sorted(second, mid) {
                 out.push((k, v));
             }
@@ -470,8 +519,8 @@ impl SlotMapArena {
         let cap = m.len().min(dom.len());
         if cap <= 16 {
             let mut buf = [(Slot(0), Slot(0)); 16];
-            let mut len = 0usize;
-            for &(k, v) in m.iter() {
+            let mut len = 0_usize;
+            for &(k, v) in m {
                 if lookup_sorted(dom, k).is_some() {
                     buf[len] = (k, v);
                     len += 1;
@@ -480,7 +529,7 @@ impl SlotMapArena {
             return self.intern_sorted(&buf[..len]);
         }
         let mut out = Vec::with_capacity(cap);
-        for &(k, v) in m.iter() {
+        for &(k, v) in m {
             if lookup_sorted(dom, k).is_some() {
                 out.push((k, v));
             }
@@ -533,8 +582,8 @@ impl SlotMapArena {
         let cap = e1.len().min(e2.len());
         if cap <= 16 {
             let mut buf = [(Slot(0), Slot(0)); 16];
-            let mut len = 0usize;
-            for &(k1, v1) in e1.iter() {
+            let mut len = 0_usize;
+            for &(k1, v1) in e1 {
                 if let Some(&(k2, _)) = e2.iter().find(|&&(_, v2)| v2 == v1) {
                     buf[len] = (k1, k2);
                     len += 1;
@@ -543,7 +592,7 @@ impl SlotMapArena {
             return self.intern_sorted(&buf[..len]);
         }
         let mut out = Vec::with_capacity(cap);
-        for &(k1, v1) in e1.iter() {
+        for &(k1, v1) in e1 {
             if let Some(&(k2, _)) = e2.iter().find(|&&(_, v2)| v2 == v1) {
                 out.push((k1, k2));
             }
@@ -737,8 +786,13 @@ impl SlotNormalizer {
     }
 
     /// Register a `BindSlot` argument of this e-node (private, not exposed in parent's slots).
+    /// Must be called before any [`Self::visit_slot`] or [`Self::visit_applied`] calls.
     #[inline]
     pub fn mark_bound(&mut self, s: Slot) {
+        debug_assert!(
+            self.pub_slice().is_empty(),
+            "SlotNormalizer::mark_bound must be called before visit_slot/visit_applied"
+        );
         if self.bound_slice().contains(&s) {
             return;
         }
@@ -797,20 +851,29 @@ impl SlotNormalizer {
 
         if total <= 8 {
             let mut shape_buf = [(Slot(0), Slot(0)); 8];
-            for i in 0..pub_n {
-                let outer = self.pub_inline[i];
+            let pub_s: &[Slot] = if self.pub_spill.is_empty() {
+                &self.pub_inline[..self.pub_len]
+            } else {
+                &self.pub_spill
+            };
+            let bound_s: &[Slot] = if self.bound_spill.is_empty() {
+                &self.bound_inline[..self.bound_len]
+            } else {
+                &self.bound_spill
+            };
+            for (i, &outer) in pub_s.iter().enumerate() {
                 let canon = Slot(i as u32);
                 arena.observe_slot(outer);
                 shape_buf[i] = (canon, outer);
                 self.outer_inline[i] = (outer, canon);
             }
-            for j in 0..bound_n {
-                let bound = self.bound_inline[j];
+            for (j, &bound) in bound_s.iter().enumerate() {
                 let canon = Slot(num_public + j as u32);
                 arena.observe_slot(bound);
                 self.outer_inline[pub_n + j] = (bound, canon);
             }
             self.outer_len = total;
+            self.outer_spill.clear();
             self.outer_inline[..total].sort_unstable_by_key(|&(k, _)| k);
             let shape_map = arena.intern_sorted(&shape_buf[..pub_n]);
             return (num_public, shape_map);
@@ -863,9 +926,408 @@ impl SlotNormalizer {
     }
 }
 
-/// Cap on the size of a single e-class's symmetry group to guard against factorial blowup
-/// on high-arity symmetric expressions.
-const MAX_SYMMETRY_GROUP: usize = 64;
+// ---------------------------------------------------------------------------
+// Exact Schreier-Sims Stabilizer Chain for Slot Symmetry Groups
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn is_identity_perm(p: &[u16]) -> bool {
+    p.iter().enumerate().all(|(i, &v)| v as usize == i)
+}
+
+/// Left-to-right permutation composition: `(a * b)[i] = b[a[i]]`.
+#[inline]
+fn perm_mul(a: &[u16], b: &[u16]) -> Vec<u16> {
+    a.iter().map(|&x| b[x as usize]).collect()
+}
+
+/// Left-to-right composition with inverse: `(a * b^{-1})[i] = b^{-1}[a[i]]`.
+#[inline]
+fn perm_mul_inv(a: &[u16], b: &[u16]) -> Vec<u16> {
+    let k = a.len();
+    let mut b_inv = vec![0_u16; k];
+    for (i, &bi) in b.iter().enumerate() {
+        b_inv[bi as usize] = i as u16;
+    }
+    a.iter().map(|&x| b_inv[x as usize]).collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct StabilizerLevel {
+    base: u16,
+    /// Strong generators fixing `0..base`.
+    gens: Vec<Vec<u16>>,
+    /// Orbit of `base` under `<gens>`; `orbit[0] == base`.
+    orbit: Vec<u16>,
+    /// Schreier tree parent pointers: for `pt in orbit \ {base}`,
+    /// `schreier_prev[pt] = Some((prev_pt, gen_idx))` with `gens[gen_idx][prev_pt] == pt`.
+    schreier_prev: Vec<Option<(u16, u32)>>,
+}
+
+impl StabilizerLevel {
+    fn new(base: u16, degree: usize) -> Self {
+        Self {
+            base,
+            gens: Vec::new(),
+            orbit: vec![base],
+            schreier_prev: vec![None; degree],
+        }
+    }
+
+    #[inline]
+    fn in_orbit(&self, pt: u16) -> bool {
+        pt == self.base || self.schreier_prev[pt as usize].is_some()
+    }
+
+    fn add_gen(&mut self, perm: Vec<u16>, degree: usize) {
+        if self.gens.contains(&perm) {
+            return;
+        }
+        self.gens.push(perm);
+        self.rebuild_orbit(degree);
+    }
+
+    fn rebuild_orbit(&mut self, degree: usize) {
+        self.orbit.clear();
+        self.schreier_prev.clear();
+        self.schreier_prev.resize(degree, None);
+        self.orbit.push(self.base);
+        let mut head = 0;
+        while head < self.orbit.len() {
+            let pt = self.orbit[head];
+            head += 1;
+            for (g_idx, g) in self.gens.iter().enumerate() {
+                let next = g[pt as usize];
+                if next != self.base && self.schreier_prev[next as usize].is_none() {
+                    self.schreier_prev[next as usize] = Some((pt, g_idx as u32));
+                    self.orbit.push(next);
+                }
+            }
+        }
+    }
+
+    /// Reconstruct the coset representative `u` in `G^{(base)}` with `u[base] == pt`.
+    fn coset_rep(&self, pt: u16, degree: usize) -> Vec<u16> {
+        let mut perm: Vec<u16> = (0..degree as u16).collect();
+        if pt == self.base {
+            return perm;
+        }
+        let mut gen_path = Vec::new();
+        let mut cur = pt;
+        while cur != self.base {
+            let (prev, g_idx) = self.schreier_prev[cur as usize]
+                .expect("coset_rep called for point outside orbit");
+            gen_path.push(g_idx as usize);
+            cur = prev;
+        }
+        for &g_idx in gen_path.iter().rev() {
+            let g = &self.gens[g_idx];
+            for x in &mut perm {
+                *x = g[*x as usize];
+            }
+        }
+        perm
+    }
+}
+
+/// Compact Schreier-Sims stabilizer chain representing a permutation subgroup of `Sym(degree)`
+/// in `O(degree^2)` space.
+///
+/// Uses the natural ascending base `[0, 1, ..., degree - 1]`, enabling:
+/// - Exact subgroup closure (`add_generator`) without any group-size cap (handles `S_5`, `S_6`, ...).
+/// - `O(|gens| * degree)` orbit closure for redundant slot elimination.
+/// - Exact `O(degree^2)` lexicographic canonicalization for bijective slot maps.
+/// - Exact generator conjugation on cross-class union without enumerating group elements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SymmetryGroup {
+    degree: usize,
+    levels: Vec<StabilizerLevel>,
+}
+
+impl SymmetryGroup {
+    /// Construct the trivial group acting on `0..degree`.
+    #[must_use]
+    pub fn new(degree: usize) -> Self {
+        let levels = (0..degree)
+            .map(|i| StabilizerLevel::new(u16::try_from(i).expect("slot degree overflow"), degree))
+            .collect();
+        Self { degree, levels }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn degree(&self) -> usize {
+        self.degree
+    }
+
+    /// True if the group contains only the identity permutation.
+    #[inline]
+    #[must_use]
+    pub fn is_trivial(&self) -> bool {
+        self.levels.iter().all(|l| l.orbit.len() <= 1)
+    }
+
+    /// Exact order `|G|` of this permutation group (product of stabilizer orbit sizes).
+    #[must_use]
+    pub fn order(&self) -> u128 {
+        self.levels
+            .iter()
+            .fold(1_u128, |acc, l| acc.saturating_mul(l.orbit.len() as u128))
+    }
+
+    /// Top-level generating set of `G`.
+    #[inline]
+    #[must_use]
+    pub fn generators(&self) -> &[Vec<u16>] {
+        self.levels.first().map_or(&[], |l| l.gens.as_slice())
+    }
+
+    fn sift_from(&self, mut h: Vec<u16>, start_level: usize) -> (Vec<u16>, usize) {
+        for i in start_level..self.degree {
+            let level = &self.levels[i];
+            let img = h[i];
+            if img == i as u16 {
+                continue;
+            }
+            if !level.in_orbit(img) {
+                return (h, i);
+            }
+            let u = level.coset_rep(img, self.degree);
+            h = perm_mul_inv(&h, &u);
+        }
+        (h, self.degree)
+    }
+
+    /// Exact membership test `perm ∈ G` via sifting through the stabilizer chain.
+    #[must_use]
+    pub fn contains(&self, perm: &[u16]) -> bool {
+        if perm.len() != self.degree {
+            return false;
+        }
+        if is_identity_perm(perm) {
+            return true;
+        }
+        let (_, drop) = self.sift_from(perm.to_vec(), 0);
+        drop == self.degree
+    }
+
+    /// Add `perm` to the generating set and close the stabilizer chain via Schreier-Sims.
+    /// Returns `true` if `perm` enlarged the group, `false` if it was already in `G`.
+    pub fn add_generator(&mut self, perm: Vec<u16>) -> bool {
+        debug_assert_eq!(perm.len(), self.degree);
+        if is_identity_perm(&perm) {
+            return false;
+        }
+        let (rem, drop) = self.sift_from(perm, 0);
+        if drop == self.degree {
+            return false;
+        }
+        for lvl in 0..=drop {
+            self.levels[lvl].add_gen(rem.clone(), self.degree);
+        }
+        self.close_bsgs(drop);
+        true
+    }
+
+    fn close_bsgs(&mut self, start_lvl: usize) {
+        let mut i = start_lvl;
+        loop {
+            let mut added_below = None;
+            let orbit_len = self.levels[i].orbit.len();
+            let num_gens = self.levels[i].gens.len();
+            'outer: for o_idx in 0..orbit_len {
+                let gamma = self.levels[i].orbit[o_idx];
+                let u_gamma = self.levels[i].coset_rep(gamma, self.degree);
+                for g_idx in 0..num_gens {
+                    let s = &self.levels[i].gens[g_idx];
+                    let img = s[gamma as usize];
+                    // Skip Schreier tree edges whose Schreier generator is trivially identity.
+                    if self.levels[i].schreier_prev[img as usize] == Some((gamma, g_idx as u32)) {
+                        continue;
+                    }
+                    let u_img = self.levels[i].coset_rep(img, self.degree);
+                    let us = perm_mul(&u_gamma, s);
+                    let h = perm_mul_inv(&us, &u_img);
+                    if is_identity_perm(&h) {
+                        continue;
+                    }
+                    let (rem, drop) = self.sift_from(h, i + 1);
+                    if drop < self.degree {
+                        added_below = Some((rem, drop));
+                        break 'outer;
+                    }
+                }
+            }
+            if let Some((rem, drop)) = added_below {
+                for lvl in (i + 1)..=drop {
+                    self.levels[lvl].add_gen(rem.clone(), self.degree);
+                }
+                i = drop;
+            } else if i == 0 {
+                break;
+            } else {
+                i -= 1;
+            }
+        }
+    }
+
+    /// Close `keep_mask` under `G`-orbits in `O(|gens| * degree)` time via BFS:
+    /// any slot index in the orbit of a dropped (`false`) slot becomes `false`.
+    pub fn close_keep_mask(&self, keep_mask: &mut [bool]) {
+        debug_assert_eq!(keep_mask.len(), self.degree);
+        let gens = self.generators();
+        if gens.is_empty() {
+            return;
+        }
+        let mut queue: Vec<usize> = keep_mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &k)| (!k).then_some(i))
+            .collect();
+        let mut head = 0;
+        while head < queue.len() {
+            let pt = queue[head];
+            head += 1;
+            for g in gens {
+                let next = g[pt] as usize;
+                if keep_mask[next] {
+                    keep_mask[next] = false;
+                    queue.push(next);
+                }
+            }
+        }
+    }
+
+    /// Exact `O(degree^2)` check whether `vals` (distinct outer values indexed by `0..degree`)
+    /// is already lexicographically minimal over all `g ∈ G`.
+    #[inline]
+    #[must_use]
+    pub fn is_canonical_entries(&self, entries: &[(Slot, Slot)]) -> bool {
+        debug_assert_eq!(entries.len(), self.degree);
+        for (i, level) in self.levels.iter().enumerate() {
+            let vi = entries[i].1;
+            for &gamma in &level.orbit {
+                if entries[gamma as usize].1 < vi {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Compute the unique permutation `g ∈ G` minimizing `(entries[g[0]].1, ..., entries[g[k-1]].1)`
+    /// lexicographically (for bijective `entries` with distinct values).
+    #[must_use]
+    pub fn canonicalize_perm(&self, entries: &[(Slot, Slot)]) -> Vec<u16> {
+        let k = self.degree;
+        debug_assert_eq!(entries.len(), k);
+        let mut h: Vec<u16> = (0..k as u16).collect();
+        for level in &self.levels {
+            if level.orbit.len() <= 1 {
+                continue;
+            }
+            let mut best_gamma = level.orbit[0];
+            let mut best_val = entries[h[best_gamma as usize] as usize].1;
+            for &gamma in &level.orbit[1..] {
+                let v = entries[h[gamma as usize] as usize].1;
+                if v < best_val {
+                    best_val = v;
+                    best_gamma = gamma;
+                }
+            }
+            if best_gamma != level.base {
+                let u = level.coset_rep(best_gamma, k);
+                h = perm_mul(&u, &h);
+            }
+        }
+        h
+    }
+
+    /// Iterate every permutation `g ∈ G` exactly once (starting with the identity) via the
+    /// Schreier-Sims transversal product `u_{k-1} * ... * u_0`.
+    pub fn for_each_perm(&self, mut f: impl FnMut(&[u16])) {
+        let id: Vec<u16> = (0..self.degree as u16).collect();
+        self.for_each_perm_rec(0, &id, &mut f);
+    }
+
+    fn for_each_perm_rec(&self, level_idx: usize, h: &[u16], f: &mut impl FnMut(&[u16])) {
+        if level_idx == self.degree {
+            f(h);
+            return;
+        }
+        let level = &self.levels[level_idx];
+        if level.orbit.len() <= 1 {
+            self.for_each_perm_rec(level_idx + 1, h, f);
+            return;
+        }
+        for &gamma in &level.orbit {
+            if gamma == level.base {
+                self.for_each_perm_rec(level_idx + 1, h, f);
+            } else {
+                let u = level.coset_rep(gamma, self.degree);
+                let next_h = perm_mul(&u, h);
+                self.for_each_perm_rec(level_idx + 1, &next_h, f);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_transport_backtrack(
+    group: &SymmetryGroup,
+    level_idx: usize,
+    h: &[u16],
+    arena: &SlotMapArena,
+    transport: SlotMapId,
+    row_entries: &[(Slot, Slot)],
+    bound_entries: &[(Slot, Slot)],
+    cur_extras: &SlotExtras,
+    results: &mut Vec<SlotExtras>,
+) {
+    if level_idx == group.degree {
+        results.push(cur_extras.clone());
+        return;
+    }
+    let level = &group.levels[level_idx];
+    let shape_s = row_entries[level_idx].1;
+    for &gamma in &level.orbit {
+        let target_idx = h[gamma as usize] as usize;
+        let outer_s = bound_entries[target_idx].1;
+        let mut next_extras = cur_extras.clone();
+        if !match_transport_slot(arena, transport, &mut next_extras, shape_s, outer_s) {
+            continue;
+        }
+        if gamma == level.base {
+            match_transport_backtrack(
+                group,
+                level_idx + 1,
+                h,
+                arena,
+                transport,
+                row_entries,
+                bound_entries,
+                &next_extras,
+                results,
+            );
+        } else {
+            let u = level.coset_rep(gamma, group.degree);
+            let next_h = perm_mul(&u, h);
+            match_transport_backtrack(
+                group,
+                level_idx + 1,
+                &next_h,
+                arena,
+                transport,
+                row_entries,
+                bound_entries,
+                &next_extras,
+                results,
+            );
+        }
+    }
+}
 
 #[derive(Copy, Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -891,16 +1353,17 @@ struct SlottedCheckpoint<T> {
 }
 
 /// Per-sort union-find for `:slotted` e-classes, tracking slot permutations,
-/// redundant slot elimination, and slot-permutation symmetry groups.
+/// redundant slot elimination, and exact slot-permutation symmetry groups.
+#[allow(clippy::module_name_repetitions)]
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SlottedUnionFind<T> {
     nodes: Vec<SlottedNode>,
-    /// Side-table of non-identity slot permutations leaving a root e-class invariant.
+    /// Side-table of Schreier-Sims symmetry groups leaving a root e-class invariant.
     /// Kept out-of-line so `SlottedNode` stays a 12-byte `Copy` struct and symmetry-free
     /// theories pay a single `is_empty()` branch.
     #[cfg_attr(feature = "serde", serde(with = "crate::serde_map"))]
-    symmetries: HashMap<u32, Vec<SlotMapId>>,
+    symmetries: HashMap<u32, SymmetryGroup>,
     new: Vec<T>,
     uprooted_log: Vec<u32>,
     uprooted_tick_start: usize,
@@ -911,7 +1374,7 @@ pub struct SlottedUnionFind<T> {
     #[cfg_attr(feature = "serde", serde(skip))]
     undo_nodes: Vec<(u32, SlottedNode)>,
     #[cfg_attr(feature = "serde", serde(skip))]
-    undo_syms: Vec<(u32, Option<Vec<SlotMapId>>)>,
+    undo_syms: Vec<(u32, Option<SymmetryGroup>)>,
 }
 
 impl<T> Default for SlottedUnionFind<T> {
@@ -1133,14 +1596,28 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
         self.nodes[id.inner() as usize].live_slots
     }
 
-    /// Return the non-identity symmetry permutations for root e-class `id`.
+    /// Return the non-trivial Schreier-Sims symmetry group for root e-class `id`, if any.
     #[inline]
     #[must_use]
-    pub fn symmetries(&self, id: T) -> &[SlotMapId] {
+    pub fn symmetry_group(&self, id: T) -> Option<&SymmetryGroup> {
         if self.symmetries.is_empty() {
-            return &[];
+            return None;
         }
-        self.symmetries.get(&id.inner()).map_or(&[], Vec::as_slice)
+        self.symmetries.get(&id.inner())
+    }
+
+    /// True if root e-class `id` has a non-trivial symmetry group.
+    #[inline]
+    #[must_use]
+    pub fn has_symmetries(&self, id: T) -> bool {
+        self.symmetry_group(id).is_some()
+    }
+
+    /// Exact order of the symmetry group for root e-class `id` (`1` if symmetry-free).
+    #[inline]
+    #[must_use]
+    pub fn symmetry_order(&self, id: T) -> u128 {
+        self.symmetry_group(id).map_or(1, SymmetryGroup::order)
     }
 
     /// True if `id` is currently a root in the union-find.
@@ -1176,7 +1653,7 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
         }
         // Fast stack-backed chain for depth <= 8 (zero heap allocations).
         let mut stack = [SlotMapId::EMPTY; 8];
-        let mut depth = 0usize;
+        let mut depth = 0_usize;
         let mut cur = idx;
         loop {
             let n = &self.nodes[cur as usize];
@@ -1224,7 +1701,7 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
             }
             return Applied::closed(self.find_root_imm(a.id));
         }
-        if node.parent == idx && node.live_slots == a.map && self.symmetries(a.id).is_empty() {
+        if node.parent == idx && node.live_slots == a.map && !self.has_symmetries(a.id) {
             return a;
         }
         let (root, from_root) = self.find_id(arena, a.id);
@@ -1246,19 +1723,14 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
         if !arena.same_domain(a.map, node.live_slots) {
             return false;
         }
-        let syms = self.symmetries(a.id);
-        if syms.is_empty() {
+        let Some(group) = self.symmetry_group(a.id) else {
             return true;
-        }
+        };
         let base = arena.get(a.map);
-        for &g in syms {
-            let g_entries = arena.get(g);
-            // Compare `g ; a.map` against `base` without allocating.
-            if cmp_composed_lt(g_entries, base, base) {
-                return false;
-            }
+        if base.len() != group.degree() {
+            return false;
         }
-        true
+        group.is_canonical_entries(base)
     }
 
     /// Check semantic equality of two [`Applied<T>`] references in the same outer slot namespace.
@@ -1285,20 +1757,26 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
         root: T,
         map: SlotMapId,
     ) -> SlotMapId {
-        if self.symmetries.is_empty() {
-            return map;
-        }
-        let Some(syms) = self.symmetries.get(&root.inner()) else {
+        let Some(group) = self.symmetry_group(root) else {
             return map;
         };
-        let mut best = map;
-        for &g in syms {
-            let cand = arena.compose(g, map);
-            if arena.cmp_maps(cand, best).is_lt() {
-                best = cand;
-            }
+        let entries = arena.get(map);
+        let k = entries.len();
+        if k != group.degree() || group.is_canonical_entries(entries) {
+            return map;
         }
-        best
+        let best_perm = group.canonicalize_perm(entries);
+        if k <= 16 {
+            let mut buf = [(Slot(0), Slot(0)); 16];
+            for i in 0..k {
+                buf[i] = (entries[i].0, entries[best_perm[i] as usize].1);
+            }
+            return arena.intern_sorted(&buf[..k]);
+        }
+        let out: Vec<(Slot, Slot)> = (0..k)
+            .map(|i| (entries[i].0, entries[best_perm[i] as usize].1))
+            .collect();
+        arena.intern_sorted(&out)
     }
 
     /// Shrink root e-class `r`'s `live_slots` to the largest symmetry-closed subset
@@ -1310,47 +1788,57 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
         r_map: SlotMapId,
         allowed_values: &[Slot],
     ) -> SlotMapId {
-        let mut keep: Vec<Slot> = arena
-            .get(r_map)
+        let node_live = self.nodes[r.inner() as usize].live_slots;
+        let r_map = arena.restrict_domain(r_map, node_live);
+        let live_entries = arena.get(node_live);
+        let orig_len = live_entries.len();
+        let map_entries = arena.get(r_map);
+        if orig_len == 0 {
+            return SlotMapId::EMPTY;
+        }
+        let mut keep_mask: Vec<bool> = map_entries
             .iter()
-            .filter_map(|&(k, v)| allowed_values.contains(&v).then_some(k))
+            .map(|&(_, v)| allowed_values.contains(&v))
             .collect();
-        let node = &self.nodes[r.inner() as usize];
-        let orig_len = arena.len_of(node.live_slots);
-        if keep.len() == orig_len {
+        debug_assert_eq!(keep_mask.len(), orig_len);
+        if keep_mask.iter().all(|&k| k) {
             return r_map;
         }
-        // Close `keep` under existing symmetries: any slot in the orbit of a dropped slot is also redundant.
-        if let Some(syms) = self.symmetries.get(&r.inner()) {
-            loop {
-                let mut changed = false;
-                for &g in syms {
-                    for &(k, v) in arena.get(g) {
-                        if keep.contains(&k) && !keep.contains(&v) {
-                            keep.retain(|&x| x != k);
-                            changed = true;
-                        }
-                    }
-                }
-                if !changed {
-                    break;
-                }
+        // Close dropped slots under existing symmetry orbits via O(|gens| * k) BFS.
+        if let Some(group) = self.symmetries.get(&r.inner()) {
+            group.close_keep_mask(&mut keep_mask);
+        }
+        let mut keep_slots = Vec::with_capacity(orig_len);
+        let mut old_to_new: Vec<Option<u16>> = vec![None; orig_len];
+        for (idx, &(slot, _)) in live_entries.iter().enumerate() {
+            if keep_mask[idx] {
+                old_to_new[idx] = Some(keep_slots.len() as u16);
+                keep_slots.push(slot);
             }
         }
-        let new_live = arena.identity_on(&keep);
+        let new_k = keep_slots.len();
+        let new_live = arena.identity_on(&keep_slots);
         if self.symmetries.contains_key(&r.inner()) {
             self.record_sym_undo(r.inner());
         }
-        if let Some(old_syms) = self.symmetries.remove(&r.inner()) {
-            let mut new_syms = Vec::new();
-            for g in old_syms {
-                let restricted = arena.restrict_domain(g, new_live);
-                if !arena.is_identity(restricted) && !new_syms.contains(&restricted) {
-                    new_syms.push(restricted);
+        if let Some(old_group) = self.symmetries.remove(&r.inner())
+            && new_k >= 2
+        {
+            let mut new_group = SymmetryGroup::new(new_k);
+            for g in old_group.generators() {
+                let mut restricted = vec![0_u16; new_k];
+                for (old_i, new_i_opt) in old_to_new.iter().enumerate() {
+                    if let Some(new_i) = *new_i_opt {
+                        let img_old = g[old_i] as usize;
+                        let img_new = old_to_new[img_old]
+                            .expect("keep_mask must be closed under symmetry orbits");
+                        restricted[new_i as usize] = img_new;
+                    }
                 }
+                new_group.add_generator(restricted);
             }
-            if !new_syms.is_empty() {
-                self.symmetries.insert(r.inner(), new_syms);
+            if !new_group.is_trivial() {
+                self.symmetries.insert(r.inner(), new_group);
             }
         }
         self.record_node_undo(r.inner());
@@ -1361,41 +1849,43 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
         arena.restrict_domain(r_map, new_live)
     }
 
-    fn add_symmetry(&mut self, arena: &mut SlotMapArena, r: T, perm: SlotMapId) {
-        if arena.is_identity(perm) {
+    fn add_symmetry_perm(&mut self, r: T, degree: usize, perm: Vec<u16>) {
+        if degree < 2 || is_identity_perm(&perm) {
             return;
         }
         if let Some(existing) = self.symmetries.get(&r.inner())
-            && (existing.contains(&perm) || existing.len() >= MAX_SYMMETRY_GROUP)
+            && existing.contains(&perm)
         {
             return;
         }
         self.record_sym_undo(r.inner());
-        let syms = self.symmetries.entry(r.inner()).or_default();
-        if syms.contains(&perm) || syms.len() >= MAX_SYMMETRY_GROUP {
+        let group = self
+            .symmetries
+            .entry(r.inner())
+            .or_insert_with(|| SymmetryGroup::new(degree));
+        if group.add_generator(perm) {
+            self.mark_modified(r);
+        }
+    }
+
+    fn add_symmetry(&mut self, arena: &SlotMapArena, r: T, perm_map: SlotMapId) {
+        if arena.is_identity(perm_map) {
             return;
         }
-        syms.push(perm);
-        // Close finite permutation subgroup under composition.
-        let mut i = 0;
-        while i < syms.len() && syms.len() < MAX_SYMMETRY_GROUP {
-            let a = syms[i];
-            let cur_len = syms.len();
-            for j in 0..cur_len {
-                let b = syms[j];
-                for &(x, y) in &[(a, b), (b, a)] {
-                    let prod = arena.compose(x, y);
-                    if !arena.is_identity(prod)
-                        && !syms.contains(&prod)
-                        && syms.len() < MAX_SYMMETRY_GROUP
-                    {
-                        syms.push(prod);
-                    }
-                }
-            }
-            i += 1;
+        let live = arena.get(self.nodes[r.inner() as usize].live_slots);
+        let perm_entries = arena.get(perm_map);
+        let k = live.len();
+        if k < 2 || perm_entries.len() != k {
+            return;
         }
-        self.mark_modified(r);
+        let mut perm = Vec::with_capacity(k);
+        for &(_, img_slot) in perm_entries {
+            let idx = live
+                .binary_search_by_key(&img_slot, |&(s, _)| s)
+                .expect("symmetry permutation image must be in live_slots");
+            perm.push(idx as u16);
+        }
+        self.add_symmetry_perm(r, k, perm);
     }
 
     #[inline]
@@ -1409,7 +1899,7 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
     ///
     /// Handles:
     /// - Redundant slot elimination (when `range(a.map) != range(b.map)`).
-    /// - Cross-class merge with exact slot bijection + symmetry conjugation.
+    /// - Cross-class merge with exact slot bijection + symmetry generator conjugation.
     /// - Self-union symmetry discovery (when `a.id == b.id` with a non-trivial slot permutation).
     pub fn union_applied(
         &mut self,
@@ -1446,7 +1936,9 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
             return Applied::closed(root_id);
         }
 
-        // Iteratively shrink both sides only when their outer slot value sets differ.
+        // Iteratively shrink both sides when their outer slot value sets differ.
+        // For self-unions (`ra.id == rb.id`), restrict `rb.map` immediately after shrinking `ra`
+        // so dropped slots can never be resurrected by a stale `rb.map`.
         while !arena.same_value_set(ra.map, rb.map) {
             let vals_a: Vec<Slot> = arena.get(ra.map).iter().map(|&(_, v)| v).collect();
             let vals_b: Vec<Slot> = arena.get(rb.map).iter().map(|&(_, v)| v).collect();
@@ -1456,6 +1948,10 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
                 .filter(|v| vals_b.contains(v))
                 .collect();
             ra.map = self.shrink_to_values(arena, ra.id, ra.map, &common);
+            if ra.id == rb.id {
+                let live = self.nodes[ra.id.inner() as usize].live_slots;
+                rb.map = arena.restrict_domain(rb.map, live);
+            }
             rb.map = self.shrink_to_values(arena, rb.id, rb.map, &common);
             if ra.id == rb.id {
                 let live = self.nodes[ra.id.inner() as usize].live_slots;
@@ -1506,12 +2002,27 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
         self.min_uprooted = self.min_uprooted.min(child_id.inner());
         self.num_roots -= 1;
 
-        if let Some(child_syms) = child_syms {
-            let from_child_to_root = arena.invert(from_root_to_child);
-            for g_child in child_syms {
-                let step1 = arena.compose(from_root_to_child, g_child);
-                let g_root = arena.compose(step1, from_child_to_root);
-                self.add_symmetry(arena, root_id, g_root);
+        if let Some(child_group) = child_syms {
+            let root_live = arena.get(self.nodes[root_id.inner() as usize].live_slots);
+            let child_live = arena.get(self.nodes[child_id.inner() as usize].live_slots);
+            let map_entries = arena.get(from_root_to_child);
+            let k = root_live.len();
+            if k >= 2 && child_live.len() == k && map_entries.len() == k {
+                let mut pi = vec![0_u16; k];
+                let mut pi_inv = vec![0_u16; k];
+                for (r_idx, &(_, c_slot)) in map_entries.iter().enumerate() {
+                    let c_idx = child_live
+                        .binary_search_by_key(&c_slot, |&(s, _)| s)
+                        .expect("from_root_to_child target must be in child live_slots");
+                    pi[r_idx] = c_idx as u16;
+                    pi_inv[c_idx] = r_idx as u16;
+                }
+                for g_child in child_group.generators() {
+                    let g_root: Vec<u16> = (0..k)
+                        .map(|r_idx| pi_inv[g_child[pi[r_idx] as usize] as usize])
+                        .collect();
+                    self.add_symmetry_perm(root_id, k, g_root);
+                }
             }
         }
 
@@ -1557,7 +2068,7 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
     /// Build the transport slot map from a matched row's shape namespace (whose output
     /// applied ID is `row_out = Applied(root, out_map)`) into a caller's outer namespace
     /// (where the bound variable is `bound = Applied(root, caller_map)`), for each symmetry
-    /// permutation `g ∈ {id} ∪ symmetries(root)`.
+    /// permutation `g ∈ G(root)`.
     ///
     /// Any shape slot not in `range(out_map)` (i.e. a `BindSlot` or redundant slot) is
     /// mapped to a freshly allocated `Slot` on demand when calling [`transport_slot`] or
@@ -1572,29 +2083,49 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
         if row_out_map == SlotMapId::EMPTY && bound.map == SlotMapId::EMPTY {
             return TransportMaps::Single(Some(SlotMapId::EMPTY));
         }
-        let syms = self.symmetries(bound.id);
-        if syms.is_empty()
+        let group = self.symmetry_group(bound.id);
+        if group.is_none()
             && arena.is_identity(row_out_map)
             && arena.same_domain(row_out_map, bound.map)
         {
             return TransportMaps::Single(Some(bound.map));
         }
         let out_inv = arena.invert(row_out_map);
-        let base = arena.compose(out_inv, bound.map);
-        if syms.is_empty() {
+        let Some(group) = group else {
+            let base = arena.compose(out_inv, bound.map);
+            return TransportMaps::Single(Some(base));
+        };
+        let bound_entries: Vec<(Slot, Slot)> = arena.get(bound.map).to_vec();
+        if bound_entries.len() != group.degree() {
+            let base = arena.compose(out_inv, bound.map);
             return TransportMaps::Single(Some(base));
         }
-        let mut maps = Vec::with_capacity(1 + syms.len());
-        maps.push(base);
-        for &g in syms {
-            let g_bound = arena.compose(g, bound.map);
-            maps.push(arena.compose(out_inv, g_bound));
-        }
+        let out_inv_indexed: Vec<(Slot, usize)> = arena
+            .get(out_inv)
+            .iter()
+            .filter_map(|&(shape_s, dom_s)| {
+                bound_entries
+                    .binary_search_by_key(&dom_s, |&(bk, _)| bk)
+                    .ok()
+                    .map(|idx| (shape_s, idx))
+            })
+            .collect();
+        let cap = usize::try_from(group.order()).unwrap_or(64).min(4096);
+        let mut maps = Vec::with_capacity(cap);
+        let mut scratch = Vec::with_capacity(out_inv_indexed.len());
+        group.for_each_perm(|perm| {
+            scratch.clear();
+            for &(shape_s, dom_idx) in &out_inv_indexed {
+                let target_idx = perm[dom_idx] as usize;
+                scratch.push((shape_s, bound_entries[target_idx].1));
+            }
+            maps.push(arena.intern_sorted(&scratch));
+        });
         TransportMaps::Many(Box::new(maps.into_iter()))
     }
 
     /// Match an additional bound slotted key `bound` against a stored row's `row_map`
-    /// under `(transport, extras)`, trying every symmetry of `bound.id`.
+    /// under `(transport, extras)`, backtracking over the symmetry stabilizer chain of `bound.id`.
     /// Returns all consistent extended `SlotExtras` maps (injective extensions of `transport ∪ extras`).
     #[inline]
     pub fn match_transport_applied(
@@ -1608,15 +2139,14 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
         if row_map == SlotMapId::EMPTY && bound.map == SlotMapId::EMPTY {
             return MatchedExtras::Single(Some(extras.clone()));
         }
-        let syms = self.symmetries(bound.id);
-        if syms.is_empty() {
-            let row_entries = arena.get(row_map);
-            let target_entries = arena.get(bound.map);
-            if row_entries.len() != target_entries.len() {
-                return MatchedExtras::None;
-            }
+        let row_entries = arena.get(row_map);
+        let bound_entries = arena.get(bound.map);
+        if row_entries.len() != bound_entries.len() {
+            return MatchedExtras::None;
+        }
+        let Some(group) = self.symmetry_group(bound.id) else {
             let mut cur_extras = extras.clone();
-            for (&(rk, shape_s), &(tk, outer_s)) in row_entries.iter().zip(target_entries.iter()) {
+            for (&(rk, shape_s), &(tk, outer_s)) in row_entries.iter().zip(bound_entries.iter()) {
                 if rk != tk
                     || !match_transport_slot(arena, transport, &mut cur_extras, shape_s, outer_s)
                 {
@@ -1624,33 +2154,28 @@ impl<T: EclassRepr> SlottedUnionFind<T> {
                 }
             }
             return MatchedExtras::Single(Some(cur_extras));
+        };
+        if bound_entries.len() != group.degree()
+            || !row_entries
+                .iter()
+                .zip(bound_entries.iter())
+                .all(|(&(rk, _), &(tk, _))| rk == tk)
+        {
+            return MatchedExtras::None;
         }
         let mut results = Vec::with_capacity(1);
-        for sym_idx in 0..=syms.len() {
-            let target_map = if sym_idx == 0 {
-                bound.map
-            } else {
-                arena.compose(syms[sym_idx - 1], bound.map)
-            };
-            let row_entries = arena.get(row_map);
-            let target_entries = arena.get(target_map);
-            if row_entries.len() != target_entries.len() {
-                continue;
-            }
-            let mut cur_extras = extras.clone();
-            let mut ok = true;
-            for (&(rk, shape_s), &(tk, outer_s)) in row_entries.iter().zip(target_entries.iter()) {
-                if rk != tk
-                    || !match_transport_slot(arena, transport, &mut cur_extras, shape_s, outer_s)
-                {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                results.push(cur_extras);
-            }
-        }
+        let id_perm: Vec<u16> = (0..group.degree() as u16).collect();
+        match_transport_backtrack(
+            group,
+            0,
+            &id_perm,
+            arena,
+            transport,
+            row_entries,
+            bound_entries,
+            extras,
+            &mut results,
+        );
         MatchedExtras::Many(Box::new(results.into_iter()))
     }
 }
@@ -1743,23 +2268,6 @@ pub fn transport_applied<T>(
     }
     let map = arena.intern_sorted(&out);
     Applied::new(child.id, map)
-}
-
-/// Allocation-free check whether `(g ; m)` is lexicographically strictly less than `base`.
-fn cmp_composed_lt(g: &[(Slot, Slot)], m: &[(Slot, Slot)], base: &[(Slot, Slot)]) -> bool {
-    // Both `g` and `base` have the exact same sorted domain of keys.
-    for (&(gk, gv), &(bk, bv)) in g.iter().zip(base.iter()) {
-        debug_assert_eq!(gk, bk);
-        let Some(mv) = lookup_sorted(m, gv) else {
-            return false;
-        };
-        match mv.cmp(&bv) {
-            std::cmp::Ordering::Less => return true,
-            std::cmp::Ordering::Greater => return false,
-            std::cmp::Ordering::Equal => {}
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -1925,8 +2433,8 @@ mod tests {
 
         fn op_strategy() -> impl Strategy<Value = Op> {
             prop_oneof![
-                3 => (0u32..=3).prop_map(Op::Add),
-                5 => (0usize..12, 0usize..12, 0u8..6, 0u8..6, any::<bool>()).prop_map(
+                3 => (0_u32..=3).prop_map(Op::Add),
+                5 => (0_usize..12, 0_usize..12, 0_u8..6, 0_u8..6, any::<bool>()).prop_map(
                     |(a, b, perm_a, perm_b, drop_b)| Op::Union { a, b, perm_a, perm_b, drop_b }
                 ),
                 2 => Just(Op::Checkpoint),
@@ -2053,5 +2561,210 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn normalizer_handles_5_to_10_bound_slots_without_panic() {
+        let mut arena = SlotMapArena::new();
+        let mut norm = SlotNormalizer::new();
+
+        for num_bound in 5_u32..=10 {
+            for num_pub in 0_u32..=4 {
+                norm.reset();
+                for b in 0..num_bound {
+                    norm.mark_bound(Slot(100 + b));
+                }
+                for p in 0..num_pub {
+                    norm.visit_slot(Slot(200 + p));
+                }
+                let (k, shape_map) = norm.finish(&mut arena);
+                assert_eq!(k, num_pub);
+                assert_eq!(arena.len_of(shape_map), num_pub as usize);
+                for p in 0..num_pub {
+                    assert_eq!(norm.map_slot(Slot(200 + p)), Slot(p));
+                }
+                for b in 0..num_bound {
+                    assert_eq!(norm.map_slot(Slot(100 + b)), Slot(num_pub + b));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn self_union_stale_rb_map_shrinks_completely() {
+        let mut arena = SlotMapArena::new();
+        let mut uf = SlottedUnionFind::<Expr>::new();
+        let (s0, s1, s2) = (Slot(0), Slot(1), Slot(2));
+        let (sx, sy, sz, sw) = (Slot(10), Slot(20), Slot(30), Slot(40));
+
+        // 2-slot case: c(x, y) == c(y, z) => both s0 and s1 must be dropped!
+        let c = uf.add_eclass(&mut arena, 2);
+        let m_xy = arena.intern_sorted(&[(s0, sx), (s1, sy)]);
+        let m_yz = arena.intern_sorted(&[(s0, sy), (s1, sz)]);
+        let res = uf.union_applied(&mut arena, Applied::new(c, m_xy), Applied::new(c, m_yz));
+        assert_eq!(res.map, SlotMapId::EMPTY);
+        assert_eq!(uf.live_slots(c), SlotMapId::EMPTY);
+        assert!(uf.are_equal_applied(&mut arena, Applied::new(c, m_xy), Applied::new(c, m_yz)));
+
+        // 3-slot partial case: d(x, y, z) == d(x, z, w) => drops s1 & s2, keeps s0!
+        let d = uf.add_eclass(&mut arena, 3);
+        let m1 = arena.intern_sorted(&[(s0, sx), (s1, sy), (s2, sz)]);
+        let m2 = arena.intern_sorted(&[(s0, sx), (s1, sz), (s2, sw)]);
+        let res_d = uf.union_applied(&mut arena, Applied::new(d, m1), Applied::new(d, m2));
+        assert_eq!(arena.get(uf.live_slots(d)), &[(s0, s0)]);
+        assert_eq!(arena.get(res_d.map), &[(s0, sx)]);
+        assert!(uf.are_equal_applied(&mut arena, Applied::new(d, m1), Applied::new(d, m2)));
+    }
+
+    #[test]
+    fn schreier_sims_s5_s6_a5_exact_closure_and_canonicalization() {
+        // S_5 generated by transposition (0 1) and 5-cycle (0 1 2 3 4): order 120.
+        let mut s5 = SymmetryGroup::new(5);
+        assert!(s5.add_generator(vec![1, 0, 2, 3, 4]));
+        assert!(s5.add_generator(vec![1, 2, 3, 4, 0]));
+        assert_eq!(s5.order(), 120);
+
+        // Enumerate all 120 elements via transversal product and verify group axioms.
+        let mut elems = std::collections::BTreeSet::new();
+        s5.for_each_perm(|p| {
+            assert!(s5.contains(p));
+            assert!(elems.insert(p.to_vec()));
+        });
+        assert_eq!(elems.len(), 120);
+        // Verify closure under composition and inverses.
+        let sample: Vec<Vec<u16>> = elems.iter().take(20).cloned().collect();
+        for a in &sample {
+            for b in &sample {
+                let ab = perm_mul(a, b);
+                assert!(s5.contains(&ab));
+            }
+            let inv = perm_mul_inv(&[0, 1, 2, 3, 4], a);
+            assert!(s5.contains(&inv));
+        }
+
+        // S_6 generated by (0 1) and (0 1 2 3 4 5): order 720.
+        let mut s6 = SymmetryGroup::new(6);
+        s6.add_generator(vec![1, 0, 2, 3, 4, 5]);
+        s6.add_generator(vec![1, 2, 3, 4, 5, 0]);
+        assert_eq!(s6.order(), 720);
+
+        // A_5 generated by (0 1 2) and (0 1 2 3 4): order 60.
+        let mut a5 = SymmetryGroup::new(5);
+        a5.add_generator(vec![1, 2, 0, 3, 4]);
+        a5.add_generator(vec![1, 2, 3, 4, 0]);
+        assert_eq!(a5.order(), 60);
+        // Odd permutation (0 1) is NOT in A_5!
+        assert!(!a5.contains(&[1, 0, 2, 3, 4]));
+        // Even permutation (0 1)(2 3) IS in A_5!
+        assert!(a5.contains(&[1, 0, 3, 2, 4]));
+
+        // Verify A_5 canonicalization matches brute-force minimum over all 60 elements.
+        let entries: Vec<(Slot, Slot)> = [40, 20, 50, 10, 30]
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (Slot(i as u32), Slot(v)))
+            .collect();
+        let best_perm = a5.canonicalize_perm(&entries);
+        assert!(a5.contains(&best_perm));
+        let best_vals: Vec<Slot> = best_perm.iter().map(|&p| entries[p as usize].1).collect();
+        let mut brute_min: Option<Vec<Slot>> = None;
+        a5.for_each_perm(|p| {
+            let vals: Vec<Slot> = p.iter().map(|&idx| entries[idx as usize].1).collect();
+            if brute_min.as_ref().is_none_or(|cur| vals < *cur) {
+                brute_min = Some(vals);
+            }
+        });
+        assert_eq!(best_vals, brute_min.unwrap());
+    }
+
+    #[test]
+    fn slotted_uf_s5_symmetry_conjugation_transport_and_orbit_shrinking() {
+        let mut arena = SlotMapArena::new();
+        let mut uf = SlottedUnionFind::<Expr>::new();
+        // Allocate c0 (root, initially symmetry-free) BEFORE c1 (child that gets S_5)
+        // so cross-class union exercises generator conjugation onto c0!
+        let c0 = uf.add_eclass(&mut arena, 5);
+        let c1 = uf.add_eclass(&mut arena, 5);
+        let s: Vec<Slot> = (0..5).map(Slot).collect();
+        let x: Vec<Slot> = (10..15).map(Slot).collect();
+
+        // Generate S_5 on c1 via self-unions: (0 1) and (0 1 2 3 4).
+        let id_map = arena.intern_sorted(&[(s[0], x[0]), (s[1], x[1]), (s[2], x[2]), (s[3], x[3]), (s[4], x[4])]);
+        let swap01 = arena.intern_sorted(&[(s[0], x[1]), (s[1], x[0]), (s[2], x[2]), (s[3], x[3]), (s[4], x[4])]);
+        let cyc5 = arena.intern_sorted(&[(s[0], x[1]), (s[1], x[2]), (s[2], x[3]), (s[3], x[4]), (s[4], x[0])]);
+
+        uf.union_applied(&mut arena, Applied::new(c1, id_map), Applied::new(c1, swap01));
+        uf.union_applied(&mut arena, Applied::new(c1, id_map), Applied::new(c1, cyc5));
+        assert_eq!(uf.symmetry_order(c1), 120);
+        assert_eq!(uf.symmetry_order(c0), 1);
+
+        // Any permutation of x[0..5] must canonicalize to the sorted ascending map!
+        let rev_map = arena.intern_sorted(&[(s[0], x[4]), (s[1], x[3]), (s[2], x[2]), (s[3], x[1]), (s[4], x[0])]);
+        assert!(uf.are_equal_applied(&mut arena, Applied::new(c1, id_map), Applied::new(c1, rev_map)));
+        assert_eq!(uf.find_applied(&mut arena, Applied::new(c1, rev_map)), Applied::new(c1, id_map));
+        assert!(uf.is_canonical_applied(&arena, Applied::new(c1, id_map)));
+        assert!(!uf.is_canonical_applied(&arena, Applied::new(c1, rev_map)));
+
+        // Cross-class union merges c1 (child with S_5) into c0 (root with trivial group),
+        // conjugating S_5 generators onto c0!
+        uf.union_applied(&mut arena, Applied::new(c0, rev_map), Applied::new(c1, id_map));
+        let root = uf.find_root_imm(c1);
+        assert_eq!(root, c0);
+        assert_eq!(uf.symmetry_order(root), 120);
+        let id5 = arena.identity(5);
+        let tmaps: std::collections::BTreeSet<SlotMapId> = uf
+            .iter_transport_maps(&mut arena, id5, Applied::new(root, id_map))
+            .collect();
+        assert_eq!(tmaps.len(), 120);
+
+        // match_transport_applied with fully bound transport finds exact 1 match quickly (pruned).
+        let matches: Vec<_> = uf
+            .match_transport_applied(
+                &mut arena,
+                id_map,
+                &SlotExtras::new(),
+                id5,
+                Applied::new(root, rev_map),
+            )
+            .collect();
+        assert_eq!(matches.len(), 1);
+
+        // Checkpoint before orbit shrinking: dropping 1 slot from S_5 must drop ALL 5 slots!
+        uf.checkpoint();
+        let g4 = uf.add_eclass(&mut arena, 4);
+        let m4 = arena.intern_sorted(&[(s[0], x[0]), (s[1], x[1]), (s[2], x[2]), (s[3], x[3])]);
+        uf.union_applied(&mut arena, Applied::new(root, id_map), Applied::new(g4, m4));
+        assert_eq!(uf.find_applied(&mut arena, Applied::new(root, id_map)).map, SlotMapId::EMPTY);
+        assert_eq!(uf.symmetry_order(uf.find_root_imm(root)), 1);
+
+        // Rollback restores S_5 cleanly!
+        uf.rollback();
+        assert_eq!(uf.symmetry_order(root), 120);
+        assert_eq!(uf.find_applied(&mut arena, Applied::new(root, rev_map)), Applied::new(root, id_map));
+    }
+
+    #[test]
+    fn slot_map_arena_mark_and_rewind_cleans_intern_table() {
+        let mut arena = SlotMapArena::new();
+        let s_keep = arena.fresh_slot();
+        let keep_map = arena.intern_sorted(&[(Slot(0), s_keep)]);
+        let mark = arena.mark();
+
+        let s_tmp1 = arena.fresh_slot();
+        let s_tmp2 = arena.fresh_slot();
+        assert!(s_tmp2.0 > s_tmp1.0);
+        let tmp_map = arena.intern_sorted(&[(Slot(0), Slot(99)), (Slot(1), Slot(100))]);
+        assert_eq!(arena.get(tmp_map), &[(Slot(0), Slot(99)), (Slot(1), Slot(100))]);
+
+        arena.rewind(mark);
+        assert_eq!(arena.mark(), mark);
+        // Fresh slot counter was rewound.
+        assert_eq!(arena.fresh_slot(), s_tmp1);
+        // Previously interned pre-mark map is still intact and deduplicated.
+        assert_eq!(arena.intern_sorted(&[(Slot(0), s_keep)]), keep_map);
+        // Re-interning the rewound map works cleanly without stale hash-table hits.
+        let re_interned = arena.intern_sorted(&[(Slot(0), Slot(99)), (Slot(1), Slot(100))]);
+        assert_eq!(re_interned, tmp_map);
+        assert_eq!(arena.get(re_interned), &[(Slot(0), Slot(99)), (Slot(1), Slot(100))]);
     }
 }

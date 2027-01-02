@@ -167,12 +167,6 @@ mod ast {
         /// (extern-context "SearchInterner")
         /// ```
         ExternContext { type_path: Str },
-        /// Omit budgeted/stats rule-application methods (`*_budgeted`, `*_with_stats`,
-        /// `run_*_with_budget`) to reduce generated code size and compile time.
-        /// ```egglog
-        /// (no-budget)
-        /// ```
-        NoBudget,
         /// Declare a datatype.
         /// ```egglog
         /// (datatype Math
@@ -295,20 +289,6 @@ mod ast {
             merge: Option<Spanned<Expr>>,
             on_insert: Vec<(Str, Str)>,
         },
-        /// Declare eager confluent simplification hooks run inside `canonicalize()`.
-        /// ```egglog
-        /// (confluent Term
-        ///     :analysis term-meta
-        ///     :on-insert (
-        ///         (Binary simplify-binary-term -> id)
-        ///         (Binary simplify-binary-const -> Const)
-        ///     ))
-        /// ```
-        Confluent {
-            sort: Str,
-            analysis: Str,
-            on_insert: Vec<(Str, Str, Option<Str>)>,
-        },
         /// Declare an incremental grouped aggregate or top-K / bottom-K selection relation
         /// maintained automatically inside `canonicalize()`.
         Aggregate {
@@ -326,13 +306,6 @@ mod ast {
             sort: Str,
             analysis: Option<Str>,
             cost_fn: Option<Str>,
-        },
-        /// Register a custom Rust rule function `fn(&mut Theory, TimeStamp[, &mut Context])`
-        /// inside a ruleset (optionally gated by trigger relation modification timestamps).
-        CustomRule {
-            fn_path: Str,
-            ruleset: Option<Str>,
-            triggers: Vec<Str>,
         },
         /// Declare a ruleset.
         /// ```egglog
@@ -471,8 +444,6 @@ mod ast {
         Run(RunConfig),
         /// Run a sequence of schedules.
         Sequence(Vec<Spanned<Schedule>>),
-        /// Clear and release heap storage for the named relations/functions.
-        Clear(Vec<Str>),
     }
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub(crate) struct RunConfig {
@@ -710,10 +681,6 @@ mod parse {
                 pattern!(args, [(String type_path)]);
                 Statement::ExternContext { type_path }
             }),
-            "no-budget" => usage!("(no-budget)", {
-                pattern!(args, []);
-                Statement::NoBudget
-            }),
             "datatype" => usage!("(datatype name <:slotted>? <variant>*)", {
                 pattern!(args,
                     [(Atom name), (Atom ":slotted"), (variants @ .. parse_variant)] => {
@@ -778,41 +745,6 @@ mod parse {
                         sort,
                         output,
                         merge,
-                        on_insert,
-                    }
-                }
-            ),
-            "confluent" => usage!(
-                "(confluent <sort> :analysis <analysis> :on-insert ((<ctor> <fn> -> id|<target-ctor>)*))",
-                {
-                    pattern!(args, [(Atom sort), (options @ ..)]);
-                    let mut analysis = None;
-                    let mut on_insert = Vec::new();
-                    options!(options,
-                        (":analysis", [x]) => { analysis = Some(x.atom("analysis")?); }
-                        (":on-insert", [x]) => {
-                            let Sexp::List(entries) = **x else {
-                                return err_!(x.span, "expected list of (<ctor> <fn> -> id|<target-ctor>) entries for :on-insert");
-                            };
-                            for entry in entries {
-                                let Sexp::List(items) = **entry else {
-                                    return err_!(entry.span, "expected (<ctor> <fn> -> id|<target-ctor>) entry");
-                                };
-                                pattern!(items, [(Atom ctor), (Atom hook_fn), (Atom arrow), (Atom target)]);
-                                if *arrow != "->" {
-                                    return err_!(arrow.span, "expected `->` before confluent target");
-                                }
-                                let target_opt = if *target == "id" { None } else { Some(target) };
-                                on_insert.push((ctor, hook_fn, target_opt));
-                            }
-                        }
-                    );
-                    let Some(analysis) = analysis else {
-                        return err!("confluent requires `:analysis <name>`");
-                    };
-                    Statement::Confluent {
-                        sort,
-                        analysis,
                         on_insert,
                     }
                 }
@@ -1017,45 +949,6 @@ mod parse {
                         sort,
                         analysis,
                         cost_fn,
-                    }
-                }
-            ),
-            "custom-rule" => usage!(
-                "(custom-rule \"<rust_fn>\" (:ruleset <name>)? (:triggers (<Rel>*))?)",
-                {
-                    pattern!(args, [(lit_fn), (options @ ..)]);
-                    let Sexp::Literal(lit) = **lit_fn else {
-                        return err_!(
-                            lit_fn.span,
-                            "expected string literal for custom-rule fn path"
-                        );
-                    };
-                    let Literal::String(s) = *lit else {
-                        return err_!(
-                            lit_fn.span,
-                            "expected string literal for custom-rule fn path"
-                        );
-                    };
-                    let fn_path = Spanned::new(s, lit_fn.span);
-                    let mut ruleset: Option<Str> = None;
-                    let mut triggers: Vec<Str> = Vec::new();
-                    options!(options,
-                        (":ruleset", [x]) => {
-                            ruleset = Some(x.atom("ruleset name")?);
-                        }
-                        (":triggers", [x]) => {
-                            let Sexp::List(list) = **x else {
-                                return err_!(x.span, "expected list of trigger relations");
-                            };
-                            for item in list {
-                                triggers.push(item.atom("trigger relation")?);
-                            }
-                        }
-                    );
-                    Statement::CustomRule {
-                        fn_path,
-                        ruleset,
-                        triggers,
                     }
                 }
             ),
@@ -1527,22 +1420,6 @@ mod parse {
                             })?
                             .x
                         }
-                        "clear" => {
-                            usage!("(clear <relation>+)", {
-                                if args.is_empty() {
-                                    return err!("clear requires at least one relation name");
-                                }
-                                let mut rels = Vec::with_capacity(args.len());
-                                for arg in args {
-                                    match **arg {
-                                        Sexp::Atom(name) => rels.push(name),
-                                        _ => return err_!(arg.span, "expected relation name"),
-                                    }
-                                }
-                                Schedule::Clear(rels)
-                            })?
-                            .x
-                        }
                         _ => return err!("syntax error"),
                     }
                 }
@@ -1677,7 +1554,6 @@ mod roundtrip {
                 Statement::ExternContext { type_path } => {
                     write!(f, "(extern-context \"{type_path}\")")
                 }
-                Statement::NoBudget => write!(f, "(no-budget)"),
                 Statement::Datatype {
                     name,
                     slotted,
@@ -1696,17 +1572,32 @@ mod roundtrip {
                 Statement::Constructor {
                     name,
                     input,
-                    bound_slots: _,
+                    bound_slots,
                     output,
-                    cost: _,
+                    cost,
                     commutative,
                 } => {
-                    let input = comma(input);
-                    if *commutative {
-                        write!(f, "(constructor {name} ({input}) {output} :commutative)")
-                    } else {
-                        write!(f, "(constructor {name} ({input}) {output})")
+                    let input = input
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, ty)| {
+                            if bound_slots.contains(&idx) {
+                                format!("(bind {ty})")
+                            } else {
+                                ty.to_string()
+                            }
+                        })
+                        .join(" ");
+                    write!(f, "(constructor {name} ({input}) {output}")?;
+                    match cost {
+                        None => write!(f, " :unextractable")?,
+                        Some(1) => {}
+                        Some(c) => write!(f, " :cost {c}")?,
                     }
+                    if *commutative {
+                        write!(f, " :commutative")?;
+                    }
+                    write!(f, ")")
                 }
                 Statement::Relation { name, input } => {
                     let input = comma(input);
@@ -1745,23 +1636,6 @@ mod roundtrip {
                     write!(
                         f,
                         "(analysis {name} ({sort}) {output} {merge} :on-insert ({hooks}))"
-                    )
-                }
-                Statement::Confluent {
-                    sort,
-                    analysis,
-                    on_insert,
-                } => {
-                    let hooks = on_insert
-                        .iter()
-                        .map(|(ctor, hook_fn, target)| match target {
-                            Some(t) => format!("({ctor} {hook_fn} -> {t})"),
-                            None => format!("({ctor} {hook_fn} -> id)"),
-                        })
-                        .join(" ");
-                    write!(
-                        f,
-                        "(confluent {sort} :analysis {analysis} :on-insert ({hooks}))"
                     )
                 }
                 Statement::Aggregate {
@@ -1830,26 +1704,11 @@ mod roundtrip {
                     }
                     write!(f, ")")
                 }
-                Statement::CustomRule {
-                    fn_path,
-                    ruleset,
-                    triggers,
-                } => {
-                    write!(f, "(custom-rule {fn_path:?}")?;
-                    if let Some(rs) = ruleset {
-                        write!(f, " :ruleset {rs}")?;
-                    }
-                    if !triggers.is_empty() {
-                        let trigs = comma(triggers);
-                        write!(f, " :triggers ({trigs})")?;
-                    }
-                    write!(f, ")")
-                }
                 Statement::AddRuleSet { name, confluent } => {
                     if *confluent {
-                        write!(f, "(ruleset {name:?} :confluent)")
+                        write!(f, "(ruleset {name} :confluent)")
                     } else {
-                        write!(f, "(ruleset {name:?})")
+                        write!(f, "(ruleset {name})")
                     }
                 }
                 Statement::UnstableCombinedRuleset(spanned, vec) => {
@@ -1857,37 +1716,60 @@ mod roundtrip {
                     write!(f, "(unstable-combined-ruleset {spanned} {vec})")
                 }
                 Statement::Rule {
-                    name: _,
-                    ruleset: _,
+                    name,
+                    ruleset,
                     rule,
                 } => {
                     let Rule { facts, actions } = rule;
                     let facts = comma(facts);
                     let actions = comma(actions);
-                    write!(f, "(rule ({facts}) ({actions}))")
+                    write!(f, "(rule ({facts}) ({actions})")?;
+                    if let Some(rs) = ruleset {
+                        write!(f, " :ruleset {rs}")?;
+                    }
+                    if let Some(n) = name {
+                        write!(f, " :name {n:?}")?;
+                    }
+                    write!(f, ")")
                 }
                 Statement::Rewrite {
-                    ruleset: _,
+                    ruleset,
                     rewrite,
-                    subsume: _,
+                    subsume,
                 } => {
                     let Rewrite {
                         lhs,
                         rhs,
-                        conditions: _,
+                        conditions,
                     } = rewrite;
-                    write!(f, "(rewrite {lhs} {rhs})")
+                    write!(f, "(rewrite {lhs} {rhs}")?;
+                    if !conditions.is_empty() {
+                        let conds = comma(conditions);
+                        write!(f, " :when ({conds})")?;
+                    }
+                    if *subsume {
+                        write!(f, " :subsume")?;
+                    }
+                    if let Some(rs) = ruleset {
+                        write!(f, " :ruleset {rs}")?;
+                    }
+                    write!(f, ")")
                 }
-                Statement::BiRewrite {
-                    ruleset: _,
-                    rewrite,
-                } => {
+                Statement::BiRewrite { ruleset, rewrite } => {
                     let Rewrite {
                         lhs,
                         rhs,
-                        conditions: _,
+                        conditions,
                     } = rewrite;
-                    write!(f, "(birewrite {lhs} {rhs})")
+                    write!(f, "(birewrite {lhs} {rhs}")?;
+                    if !conditions.is_empty() {
+                        let conds = comma(conditions);
+                        write!(f, " :when ({conds})")?;
+                    }
+                    if let Some(rs) = ruleset {
+                        write!(f, " :ruleset {rs}")?;
+                    }
+                    write!(f, ")")
                 }
                 Statement::Action(x) => x.fmt(f),
                 Statement::RunSchedule(x) => x.fmt(f),
@@ -1926,16 +1808,34 @@ mod roundtrip {
             let Variant {
                 name,
                 types,
-                bound_slots: _,
-                cost: _,
+                bound_slots,
+                cost,
                 commutative,
             } = self;
-            let types = comma(types);
-            if *commutative {
-                write!(f, "({name} {types} :commutative)")
-            } else {
-                write!(f, "({name} {types})")
+            write!(f, "({name}")?;
+            if !types.is_empty() {
+                let types_s = types
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, ty)| {
+                        if bound_slots.contains(&idx) {
+                            format!("(bind {ty})")
+                        } else {
+                            ty.to_string()
+                        }
+                    })
+                    .join(" ");
+                write!(f, " {types_s}")?;
             }
+            match cost {
+                None => write!(f, " :unextractable")?,
+                Some(1) => {}
+                Some(c) => write!(f, " :cost {c}")?,
+            }
+            if *commutative {
+                write!(f, " :commutative")?;
+            }
+            write!(f, ")")
         }
     }
     impl Display for Fact {
@@ -1969,10 +1869,6 @@ mod roundtrip {
                         write!(f, "(seq {x})")
                     }
                 },
-                Schedule::Clear(rels) => {
-                    let x = comma(rels);
-                    write!(f, "(clear {x})")
-                }
             }
         }
     }
@@ -2122,8 +2018,7 @@ mod shrink {
                     ty: _,
                     expr: _,
                 }
-                | Statement::ExternContext { type_path: _ }
-                | Statement::NoBudget => none,
+                | Statement::ExternContext { type_path: _ } => none,
                 Statement::Datatype {
                     name,
                     slotted,
@@ -2165,14 +2060,8 @@ mod shrink {
                     merge: _,
                     on_insert: _,
                 }
-                | Statement::Confluent {
-                    sort: _,
-                    analysis: _,
-                    on_insert: _,
-                }
                 | Statement::Aggregate { .. }
-                | Statement::BestEnode { .. }
-                | Statement::CustomRule { .. } => none,
+                | Statement::BestEnode { .. } => none,
                 Statement::AddRuleSet { .. } => none,
                 Statement::UnstableCombinedRuleset(_name, _vec) => none,
                 Statement::Rule {

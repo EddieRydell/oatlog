@@ -3,7 +3,7 @@ use proptest::prelude::*;
 use std::{fmt::Debug, hash::Hash};
 
 // to make sure that tests are not accidentally run without debug asserts.
-#[should_panic]
+#[should_panic(expected = "assertion failed")]
 #[test]
 fn debug_assert_is_enabled() {
     debug_assert!(false);
@@ -85,8 +85,8 @@ fn index_test<
 >(
     actions: Vec<Action<Key, Value>>,
 ) {
-    let mut index1: IndexedSortedList<Key, Value> = Default::default();
-    let mut index2: HashMap<Key, Vec<Value>> = Default::default();
+    let mut index1: IndexedSortedList<Key, Value> = IndexedSortedList::default();
+    let mut index2: HashMap<Key, Vec<Value>> = HashMap::default();
 
     for action in actions {
         match action {

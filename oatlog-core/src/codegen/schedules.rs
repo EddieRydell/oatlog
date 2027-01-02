@@ -74,26 +74,6 @@ pub(crate) fn codegen_schedule(
                 }
             }
         }
-        crate::lir::Schedule::Clear(rels) => {
-            use heck::ToSnakeCase as _;
-            let clears = rels.iter().filter_map(|&name| {
-                let rel = theory
-                    .relations
-                    .iter()
-                    .flatten()
-                    .find(|r| r.name == name && matches!(r.kind, RelationKind::Table { .. }))?;
-                let release_fn = format_ident!("release_{}", rel.name.to_snake_case());
-                Some(quote! {
-                    #receiver.#release_fn();
-                })
-            });
-            quote! {
-                {
-                    #(#clears)*
-                    false
-                }
-            }
-        }
     }
 }
 
@@ -126,7 +106,7 @@ pub(crate) fn codegen_globals_and_initial(
                     .as_ref()
                     .expect("only LIR relations (the `Some` case) can be used in `Compute`");
                 match &relation_.kind {
-                    RelationKind::Global { .. } | RelationKind::SubstBest { .. } => panic!(),
+                    RelationKind::Global { .. } => panic!(),
                     RelationKind::ExternConst { .. } => {
                         let const_ident = ident::extern_const(relation_);
                         quote! { #const_ident }

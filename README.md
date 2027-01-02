@@ -3,16 +3,17 @@
 Oatlog is an ahead-of-time compiled e-graph engine implementing a subset of
 the [egglog](https://github.com/egraphs-good/egglog) language. It compiles a
 statically known schema and rewrite theory into Rust code instead of
-interpreting the rules at runtime. Its original design targets efficient
-relational equality saturation, including use cases such as optimizing
-compilers, symbolic computation and program synthesis.
+interpreting rules at runtime. Its original design targets efficient
+relational equality saturation for optimizing compilers, symbolic computation,
+and program synthesis.
 
-**This fork integrates eager normalization, semantic analysis, relational
-reasoning and exploratory equality saturation in one compiled engine.**
-Rather than running normalization and analysis as separate compiler passes,
-applications can declare them alongside their exploratory rewrite rules.
-As the e-graph changes, simplifications and analysis facts can expose further
-rewrite opportunities before extraction.
+**This fork integrates eager normalization, semantic analysis, slotted
+e-graphs, incremental aggregates, best-enode tracking, relational reasoning,
+and exploratory equality saturation in one compiled engine.**
+Rather than running normalization, analysis, and extraction as separate
+compiler passes, applications can declare them alongside exploratory rewrite
+rules so simplifications, analysis facts, and cost updates feed directly into
+subsequent rewriting.
 
 This is an extended fork of [upstream Oatlog](https://github.com/oatlog/oatlog).
 The original design and evaluation are described in:
@@ -24,28 +25,28 @@ The original design and evaluation are described in:
 ## Integrated optimization
 
 A conventional equality-saturation rule adds an equivalent alternative to the
-e-graph, leaving extraction to choose between alternatives. Not every
+e-graph and leaves extraction to choose between alternatives. Not every
 transformation needs that treatment: a compiler may prefer to eliminate
-redundant forms immediately, or compute an analysis fact as soon as a term
-becomes available.
+redundant forms immediately, compute analysis metadata as soon as a term
+exists, or gate expensive rewrites on the current best representation.
 
 This fork provides complementary mechanisms within the same theory:
 
 - **Eager e-class analysis** (`analysis`): compute and merge metadata during
-  canonicalization, such as constant values, types, ranges or other semantic
-  properties, and make it available to subsequent rules.
-- **Eager simplification hooks** (`confluent`): use constructor-specific
-  functions and analysis metadata to simplify terms during canonicalization.
+  `canonicalize()` (such as constant values, types, or ranges) and expose it
+  to rules and cost functions.
 - **Confluent rulesets** (`:confluent`): automatically settle designated
-  structural simplifications during canonicalization, with subsumption for
-  rewrites, rather than scheduling a separate normalization pass.
+  structural simplifications during `canonicalize()`, using non-poisoning
+  subsumption so live equivalent nodes win on cross-key collisions.
 - **Commutative constructors** (`:commutative`): canonicalize operand ordering
-  without generating both permutations as distinct alternatives.
+  in both standard and slotted sorts without storing both permutations.
 - **Exploratory rules**: retain competing implementations for cost-based
-  extraction, with relational premises that can use the same analysis facts.
+  extraction, with relational premises that can join against analysis facts,
+  aggregates, and current best e-nodes.
 
 For example, the following declarations define commutative arithmetic
-constructors and a ruleset that settles identities during canonicalization:
+constructors and a confluent ruleset that settles identities during
+canonicalization:
 
 ```lisp
 (datatype Expr
@@ -67,36 +68,143 @@ constructors and a ruleset that settles identities during canonicalization:
 (rewrite (Neg (Neg a)) a :ruleset simplify)
 ```
 
-These rules can run alongside ordinary exploratory rules in the same generated
-theory. The [engine tests](oatlog-test/src/lib.rs) include this example and
-examples of eager metadata propagation and analysis-driven simplification.
-
-The engine does not prove that a declared normalization ruleset is confluent
-or terminating. Subsuming an expression can also hide a pattern from other
-rules, so the theory author should reserve these mechanisms for forms that
-can be safely discarded relative to the intended optimization search. The
-goal is to reduce unnecessary search and phase boundaries, not to guarantee
-exhaustive exploration under arbitrary rules or finite budgets.
-
-## Extensions in this fork
-
-The fork retains the AOT compilation model while extending the language,
-generated Rust API, extraction and execution control.
+## Major extensions in this fork
 
 | Area | Extensions |
 | --- | --- |
-| Integrated optimization | Eager e-class analysis, confluent simplification hooks and rulesets, commutative constructors |
-| Language and host integration | External sorts (`extern-sort`), external constants (`extern-const`), host context, and `any-of` |
-| Generated API | Typed e-nodes and relation access, snapshots, cloning, and optional Serde support |
-| Extraction | Custom costs, expression and DAG extraction, and support for unextractable alternatives |
-| Execution control | Schedules, budgets, checks, deletion, and rule execution statistics |
-| Explanations | Equality explanations including transitive and congruence steps |
-| Containers | Vector, set, and map arenas with e-class canonicalization |
-| Engine | Separate runtime crate, dirty-table rule skipping, lazy secondary-index maintenance, and indexing/dispatch optimizations |
+| Integrated optimization | Eager `(analysis ...)`, `:confluent` rulesets with non-poisoning subsumption, `:commutative` constructors |
+| Slotted e-graphs | `:slotted` datatypes/sorts, `(bind Slot)` binders, `Slot` & `fresh_slot()`, `slot-free-in` / `slot-not-free-in`, alpha-equivalence & symmetry groups |
+| Incremental aggregates | Grouped `(aggregate ...)` with `:count`, `:sum`, `:min`, `:max`, `:top-k`, `:bottom-k`, composite `:by (...)`, `:min-score`, multi-column outputs, chaining, and dynamic limits |
+| Incremental best-enode | `(best-enode ...)` tracking, `(<Ctor> :best ...)` premises & direct lookups, `best_<sort>`, `pause_best_<sort>` / `resume_best_<sort>`, `subst_best_<sort>` |
+| Checkpoints & snapshots | $O(\Delta)$ nestable undo-log `checkpoint()` / `commit_checkpoint()` / `rollback()` alongside full-clone `push()` / `pop()` / `snapshot()` / `restore()` |
+| Host extensibility & phase control | `step_<ruleset>()` for Rust-driven passes, `release_*` table reclamation, `extern-sort`, `extern-const`, `extern-context`, `any-of` |
+| Extraction & containers | Custom costs, tree & DAG extraction, `:unextractable`, `Vec` / `Set` / `Map` arenas with e-class canonicalization |
+| Compile-time & runtime engine | Separate `oatlog-runtime` crate, CGU sharding, non-monomorphized radix sort, outlined cold helpers, incremental chained secondary indexes, $O(\Delta)$ canonicalize & uprooting, dirty-table rule skipping |
 
-These extensions are exercised in the
-[engine tests](oatlog-test/src/lib.rs). They are not a claim of full egglog
-language compatibility.
+### Slotted e-graphs
+
+Adding `:slotted` to a `datatype` or `sort` enables first-class variable
+binding and alpha-equivalence via `Slot` parameters and `(bind Slot)` (or
+`BindSlot`) binder positions:
+
+```lisp
+(datatype Expr :slotted
+    (Var Slot)
+    (Num i64)
+    (Add Expr Expr)
+    (Lam (bind Slot) Expr)
+    (App Expr Expr))
+
+(rewrite (Lam s (App f (Var s))) f
+         :when ((slot-not-free-in f s)))
+```
+
+- Allocate slots at runtime with `theory.fresh_slot() -> Slot`.
+- Alpha-equivalent terms such as `(Lam x (Var x))` and `(Lam y (Var y))`
+  canonicalize to the same e-class without rewrite steps; slot permutations
+  induced by rules such as commutativity are tracked as e-class symmetry groups,
+  and redundant slots are pruned automatically on union.
+- Built-in `slot-free-in` and `slot-not-free-in` premises support
+  capture-avoiding substitution and eta-reduction. Slotted sorts interoperate
+  with eager `analysis`, `:commutative`, `aggregate`, `best-enode`,
+  checkpoints, and optional `serde` serialization.
+
+### Grouped and extended incremental aggregates
+
+`(aggregate ...)` declares a derived relation maintained incrementally inside
+`canonicalize()`, automatically pooling groups when e-classes merge:
+
+```lisp
+(aggregate BodyWeight ((b Body)) i64
+    :from (ClipUse b _clip w)
+    :sum w)
+
+(aggregate HotSpec ((b Expr)) ((slot i64) (val i64))
+    :from (CandScore b slot val exposure width)
+    :top-k 1 :by (exposure width) :min-score 10)
+```
+
+- Scalar reductions: `:count`, `:sum`, `:min`, `:max`.
+- Selection aggregates: `:top-k` and `:bottom-k` with single or composite
+  `:by (...)` sort keys, optional `:min-score` threshold, single- or
+  multi-column outputs, and optional global grouping (`()`).
+- Aggregates can chain over other aggregates, feed downstream rules, and adjust
+  selection bounds at runtime via `set_limit_<name>(k)` and
+  `set_min_score_<name>(Option<i64>)`.
+
+### Incremental `best-enode`, `:best` premises, and `subst_best`
+
+Declaring `(best-enode Sort)` (optionally with `:analysis <name>` and
+`:cost "<fn>"`) incrementally maintains the minimum-cost finite e-node for each
+e-class during `canonicalize()` (safely avoiding infinite cycles):
+
+- **`:best` premises**: writing `(= e (Add :best a b))` matches only when
+  `(Add a b)` is currently the best e-node of `e`, using direct `:best` lookup
+  joins instead of scanning all alternatives.
+- **Query and lifecycle API**: inspect the current winner via `best_<sort>(id)`,
+  or temporarily defer maintenance across bulk mutations using
+  `pause_best_<sort>()` / `resume_best_<sort>()` (or
+  `set_track_best_<sort>(bool)`).
+- **Best-DAG substitution**: host Rust code can call
+  `theory.subst_best_<sort>(root, &[(from, to)])` to substitute along the
+  current best e-nodes while preserving sharing of unchanged subtrees and
+  alpha-renaming binders on slotted sorts.
+
+### Undo-log checkpoints vs. full snapshots
+
+Oatlog provides two state-management mechanisms:
+
+- **Full snapshots (always available)**: `push()`, `pop()`, `snapshot()`, and
+  `restore()` clone the entire `Theory` struct.
+- **$O(\Delta)$ undo-log checkpoints (`checkpoints` feature)**: `checkpoint()`,
+  `commit_checkpoint()`, and `rollback()` record fine-grained mutations across
+  union-find, standard and slotted tables, secondary indexes, analyses,
+  aggregates, and `best-enode` state so speculative search branches can be
+  reverted in time proportional to the work performed since the checkpoint.
+  Checkpoints can be nested and committed into an enclosing checkpoint.
+
+### Host-driven passes and phase reclamation
+
+- **Interleaving Rust passes with rulesets**: host Rust code can drive
+  per-ruleset steps via `theory.step_<ruleset>()` and interleave arbitrary Rust
+  passes, `theory.subst_best_<sort>(...)`, and `extern-context` state between
+  steps.
+- **Phase reclamation (`release_*`)**: host code can reclaim heap memory for
+  scratch relations and functions between phases via `theory.release_<rel>()`.
+  Released tables remain reusable by subsequent semi-naive steps.
+
+### Compile-time and runtime optimizations
+
+Large compiled theories benefit from several codegen and runtime optimizations:
+
+- **CGU sharding**: theories with many rule branches are automatically split
+  across codegen shards (`NUM_CGU_SHARDS`) so `rustc`/LLVM can optimize them in
+  parallel.
+- **Lean generated code**: non-monomorphized radix sorting, outlined cold
+  codegen helpers, and opt-in Cargo features reduce generated code size and
+  compile times.
+- **Incremental runtime**: $O(\Delta)$ canonicalization and uprooting,
+  incremental chained secondary indexes, lazy per-branch index rebuilds,
+  active bitmasks, flat `SlotMapArena` storage, and dirty-table early rule
+  skipping.
+
+## Opt-in Cargo features
+
+To keep compile times low and avoid hot-loop overhead for unused machinery,
+optional capabilities on the `oatlog` crate are **off by default** and enabled
+via Cargo features:
+
+| Feature | Enables |
+| --- | --- |
+| `budgets` | E-node, e-class, and rule-application budget limits (`*_budgeted`, `run_*_with_budget`). Because budgets are opt-in via this feature, `(no-budget)` is no longer needed in theories. |
+| `checkpoints` | $O(\Delta)$ undo-log `checkpoint()`, `commit_checkpoint()`, and `rollback()`. |
+| `explanations` | Equality proof tracking and explanation extraction (direct, transitive, and congruence steps). |
+| `match-cap` | Lightweight per-step match caps (`step_*_capped`). |
+| `stats` | Per-rule execution counters and timing (`*_with_stats`). |
+| `serde` | `Serialize` / `Deserialize` on generated `Theory` types (including containers, slotted e-graphs, aggregates, and `best-enode`). |
+| `debug-invariants` | Additional runtime invariant assertions during canonicalization and table operations. |
+| `compiler` | Exposes `oatlog_core` compilation APIs (`compile_str`, `try_compile`). |
+| `cli` | Builds the `oatlog` CLI binary (implies `compiler`). |
 
 ## How it works
 
@@ -107,94 +215,101 @@ Egglog-style declarations and rules
                 |
        Generated Rust theory
                 |
-    Facts / terms supplied at runtime
+     Facts / terms supplied at runtime
                 |
       Rule execution and congruence
         (analysis, normalization,
+         aggregates, best-enode,
          exploratory rewriting)
                 |
        Queries / extraction
 ```
 
-The schema and rules are fixed during Rust compilation, but the terms and
-facts supplied to the generated theory can vary at runtime. The Rust procedural
-macros `compile_egraph_strict!` and `compile_egraph_relaxed!` generate a theory
-specialized to the declarations and rules. Applications can populate it, run
-rules, query relations and extract expressions using its generated API.
+The schema and rules are fixed during Rust compilation, while terms and facts
+are supplied dynamically at runtime. The procedural macros
+`compile_egraph_strict!` and `compile_egraph_relaxed!` emit a Rust `Theory`
+specialized to the declarations and rules.
 
-The workspace separates the [compiler](oatlog-core), [procedural macros](oatlog-macro)
-and [runtime](oatlog-runtime). The `oatlog` crate exposes the macros and runtime;
-the optional `compiler` feature exposes compilation functions, and the `cli`
-feature enables the command-line binary. Optional `serde`, `stats` and
-`debug-invariants` features provide serialization, statistics and additional
-invariant checking.
+The workspace is split into:
+
+- [`oatlog-core`](oatlog-core): frontend parser, typechecker, query planner,
+  index selector, and Rust code generator.
+- [`oatlog-macro`](oatlog-macro): procedural macros (`compile_egraph_strict!`,
+  `compile_egraph_relaxed!`, `compile_rustdoc!`).
+- [`oatlog-runtime`](oatlog-runtime): shared runtime primitives (union-find,
+  slotted e-graph storage, containers, undo logs, radix sort).
+- [`oatlog`](oatlog): top-level crate re-exporting the macros, runtime, and
+  optional compiler/CLI features.
 
 ## Usage
 
-The [extraction example](examples/extract-demo/src/main.rs) defines a small
-arithmetic language with algebraic rewrites and alternatives for fused
-multiply operations. It inserts terms into the generated Rust theory,
-executes rewrite steps, and extracts representative expressions.
-
-From the repository root:
+The [extraction example](examples/extract-demo/src/main.rs) defines an
+arithmetic language with algebraic rewrites and fused multiply alternatives,
+runs rewrite steps, and extracts representative expressions:
 
 ```sh
 cargo run --release -p extract-demo
 ```
 
 Other examples include [Boolean adders](examples/boolean-adder),
-[symbolic integration](examples/partial-integration) and
-[quadratic formula extraction](examples/quadratic-formula-extract).
+[symbolic integration](examples/partial-integration),
+[quadratic formula extraction](examples/quadratic-formula-extract), and
+[lambda calculus](examples/lambda).
 
-- The language syntax is described by the
-  [frontend AST](oatlog-core/src/frontend/egglog_ast.rs).
-- Generated code examples are in
-  [expect tests](oatlog-core/src/expect_tests.rs).
-- Tests covering custom costs, snapshots, schedules, containers, typed APIs
-  and explanations are in [oatlog-test](oatlog-test/src/lib.rs).
+- Language syntax: [frontend AST](oatlog-core/src/frontend/egglog_ast.rs)
+- Generated code snapshots: [expect tests](oatlog-core/src/expect_tests.rs)
+- End-to-end feature tests: [oatlog-test](oatlog-test/src/lib.rs)
+
+## Semantics and trade-offs
+
+For pure monotonic theories without fork-specific non-monotonic constructs:
+
+- **`compile_egraph_strict!`** matches egglog's nondeterministic mode closely:
+  within each `(run 1)` step, e-class IDs are assigned in an unspecified order
+  and rules may interleave (typically unobservable without unsound `:merge`
+  functions).
+- **`compile_egraph_relaxed!`** allows rules to observe updates earlier within
+  a step (closer to Datalog evaluation). For theories satisfying the original
+  monotonicity assumptions, the reached fixpoint matches
+  `compile_egraph_strict!`.
+
+**Trade-offs of non-monotonic extensions:**
+
+- The engine does **not** prove that a `:confluent` ruleset is confluent or
+  terminating.
+- Subsumption, deletion, `release_*`, `:best` premises, `subst_best_*`,
+  non-monotonic aggregates (`:top-k`, `:bottom-k`, `:count`, `:sum`), and
+  host-driven Rust passes break pure monotonic egglog semantics:
+  subsuming or pruning a term can hide patterns from other rules, and execution
+  order can become observable.
+- Reserve eager normalization and pruning mechanisms for forms that are safe
+  to discard or summarize relative to your optimization objective.
 
 ## Limitations
 
-Oatlog requires that schemas and rewrite rules are known at compile time.
-Optimizing compilers are a typical use case, but the engine is not tied to any
-specific domain or IR.
-
-Not all egglog features are implemented. Missing or limited functionality
-includes some primitive types (such as arbitrary-precision integers) and
-interpreter-oriented features such as CSV input. The generated Rust API and
-supported language constructs are not necessarily interchangeable with the
-egglog interpreter.
-
-## Semantics
-
-The semantics of Oatlog when using `oatlog::compile_egraph_strict` are similar
-to but slightly weaker than egglog's nondeterministic mode.
-
-Within every step (`(run 1)`):
-
-- E-class IDs are assigned in an unspecified order (like egglog nondeterministic).
-- Rules are run in an unspecified or interleaved order (unlike egglog, but
-  typically unobservable without unsound `:merge` rules).
-
-When using `oatlog::compile_egraph_relaxed`, optimizations effectively run some
-rules more often, relaxing the precise definition of a step. In this sense,
-the execution is closer to Datalog semantics. For theories satisfying the
-original engine's assumptions, the reached fixpoint is the same as with
-`compile_egraph_strict`.
+Oatlog requires schemas and rewrite rules to be known at compile time. Not all
+egglog features are implemented; missing or limited functionality includes some
+primitive types (such as arbitrary-precision integers) and interpreter-oriented
+features such as CSV input/output. The generated Rust API and language
+extensions are not drop-in interchangeable with the egglog interpreter.
 
 ## Benchmarking
 
-The upstream evaluation found that the AOT approach can outperform the egglog
-interpreter on its benchmark workloads. Performance depends on the theory,
-data, execution mode and hardware.
-
-Run the benchmark suite with:
+`oatlog-bench` includes both comparative benchmarks against the egglog
+interpreter (math, fueled math, and boolean adders) and Oatlog extension
+benchmarks (slotted lambda calculus and analysis-driven arithmetic):
 
 ```sh
 cargo run --release -p oatlog-bench
 ```
 
-This may require 64 GB or more of memory. The largest test instances can be
-reduced in [oatlog-bench/src/lib.rs](oatlog-bench/src/lib.rs).
-The original evaluation used relaxed Oatlog for saturating tests and strict
-Oatlog for combinatorially exploding tests.
+Criterion microbenchmarks can be run with:
+
+```sh
+cargo bench -p oatlog-bench
+```
+
+The largest comparative step counts may require substantial RAM; iteration
+limits can be adjusted in [oatlog-bench/src/lib.rs](oatlog-bench/src/lib.rs).
+The original upstream evaluation used relaxed Oatlog for saturating workloads
+and strict Oatlog for combinatorially exploding workloads.

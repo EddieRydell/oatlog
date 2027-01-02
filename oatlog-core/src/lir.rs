@@ -25,19 +25,12 @@ use std::{
 // only applicable as part of culling rules which will mismatch later, but query planning handles
 // this by placing the iteration over `new` first. Rules that run a few times in sequence, at
 // startup, seem useful though.)
-#[derive(Clone, Debug)]
-pub(crate) struct CustomRule {
-    pub(crate) fn_path: &'static str,
-    pub(crate) triggers: Vec<RelationId>,
-}
-
 #[derive(Debug)]
 pub(crate) struct RulesetPlan {
     pub(crate) name: &'static str,
     pub(crate) confluent: bool,
     pub(crate) rule_variables: TVec<VariableId, VariableData>,
     pub(crate) rule_tries: Vec<RuleTrie>,
-    pub(crate) custom_rules: Vec<CustomRule>,
 }
 
 #[derive(Debug)]
@@ -74,30 +67,6 @@ pub(crate) struct AnalysisSpec {
     pub(crate) sort: TypeId,
     pub(crate) val_ty: TypeId,
     pub(crate) hooks: Vec<AnalysisHook>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum ConfluentTarget {
-    /// Hook returns `Option<Sort>` and unions the enode's e-class with the returned e-class.
-    Id,
-    /// Hook returns `Option<ArgTy>`, inserts/reuses `ctor(arg)`, and unions the enode's e-class with it.
-    Ctor(RelationId),
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct ConfluentHook {
-    pub(crate) ctor_rel: RelationId,
-    pub(crate) fn_rel: RelationId,
-    pub(crate) target: ConfluentTarget,
-    pub(crate) pass_child_ids: bool,
-    pub(crate) pass_out_meta: bool,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct ConfluentSpec {
-    pub(crate) sort: TypeId,
-    pub(crate) analysis_rel: RelationId,
-    pub(crate) hooks: Vec<ConfluentHook>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,7 +107,6 @@ pub(crate) struct Theory {
     pub(crate) types: TVec<TypeId, TypeData>,
     pub(crate) containers: Vec<ContainerSpec>,
     pub(crate) analyses: Vec<AnalysisSpec>,
-    pub(crate) confluents: Vec<ConfluentSpec>,
     pub(crate) aggregates: Vec<AggregateSpec>,
     pub(crate) best_enodes: Vec<BestEnodeSpec>,
     // TODO loke: not all HIR relations become LIR relations, so the `RelationId` keyspace changes
@@ -151,9 +119,8 @@ pub(crate) struct Theory {
     pub(crate) named_globals: Vec<(&'static str, GlobalId)>,
     pub(crate) named_schedules: Vec<(&'static str, Schedule)>,
     pub(crate) context_ty: Option<&'static str>,
-    pub(crate) emit_budget: bool,
+    pub(crate) features: crate::CodegenFeatures,
     pub(crate) rule_tries: Vec<RuleTrie>,
-    pub(crate) default_custom_rules: Vec<CustomRule>,
     pub(crate) named_rulesets: Vec<RulesetPlan>,
     pub(crate) check_plans: Vec<CheckPlan>,
     pub(crate) initial: Vec<Initial>,
@@ -169,7 +136,6 @@ pub(crate) enum Schedule {
     Repeat(u64, Box<Schedule>),
     Saturate(Box<Schedule>),
     Seq(Vec<Schedule>),
-    Clear(Vec<&'static str>),
 }
 
 #[derive(Debug, Clone)]
@@ -339,13 +305,6 @@ impl RelationData {
             kind: RelationKind::ExternConst { expr },
         }
     }
-    pub(crate) fn new_subst_best(name: &'static str, sort: TypeId) -> Self {
-        Self {
-            name,
-            columns: [sort, sort, sort, sort].into_iter().collect(),
-            kind: RelationKind::SubstBest { sort },
-        }
-    }
     pub(crate) fn new_primitive(
         ident: &'static str,
         columns: TVec<ColumnId, TypeId>,
@@ -406,9 +365,6 @@ pub enum RelationKind {
     },
     ExternConst {
         expr: &'static str,
-    },
-    SubstBest {
-        sort: TypeId,
     },
     Primitive {
         codegen: proc_macro2::TokenStream,
@@ -622,7 +578,6 @@ impl Theory {
                     types,
                     containers: _,
                     analyses: _,
-                    confluents: _,
                     aggregates: _,
                     best_enodes: _,
                     relations,
@@ -631,9 +586,8 @@ impl Theory {
                     named_globals: _,
                     named_schedules: _,
                     context_ty: _,
-                    emit_budget: _,
+                    features: _,
                     rule_tries,
-                    default_custom_rules: _,
                     named_rulesets,
                     check_plans: _,
                     initial,
@@ -783,13 +737,6 @@ impl Theory {
                             f,
                             "{:?}",
                             DbgStr(["ExternConst".to_string(), (*expr).to_string()])
-                        )
-                    }
-                    RelationKind::SubstBest { sort } => {
-                        write!(
-                            f,
-                            "{:?}",
-                            DbgStr(["SubstBest".to_string(), sort.to_string()])
                         )
                     }
                     RelationKind::Primitive {

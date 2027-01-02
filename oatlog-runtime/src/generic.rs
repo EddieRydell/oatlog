@@ -35,7 +35,7 @@ impl RelationElement for u32 {
     const MAX_ID: Self = u32::MAX;
 }
 impl ReprU32 for u32 {
-    #[inline(always)]
+    #[inline]
     fn into_u32(self) -> u32 {
         self
     }
@@ -45,7 +45,7 @@ impl RelationElement for bool {
     const MAX_ID: Self = true;
 }
 impl ReprU32 for bool {
-    #[inline(always)]
+    #[inline]
     fn into_u32(self) -> u32 {
         u32::from(self)
     }

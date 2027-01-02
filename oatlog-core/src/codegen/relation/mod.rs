@@ -361,24 +361,29 @@ pub(crate) fn codegen_merge_stmt_inner(
         MergeTy::Union => {
             let uf = ident::type_uf(type_);
             let sort_name = type_.name;
-            let explain_hook = explain_key_tagged.map(|sym_key_tagged| {
-                quote! {
-                    if let Some(__ex) = &mut uf.explain {
-                        let __x_find = uf.#uf.find(#x);
-                        if old_val != __x_find {
-                            let __key_hash = runtime::explain::hash_key(&__canon_key);
-                            __ex.record_congruence(
-                                #table_name,
-                                #sort_name,
-                                __key_hash,
-                                vec![#(#sym_key_tagged,)*],
-                                __x_find.inner(),
-                                old_val.inner(),
-                            );
+            let explain_hook = theory
+                .features
+                .explanations
+                .then_some(explain_key_tagged)
+                .flatten()
+                .map(|sym_key_tagged| {
+                    quote! {
+                        if let Some(__ex) = &mut uf.explain {
+                            let __x_find = uf.#uf.find(#x);
+                            if old_val != __x_find {
+                                let __key_hash = runtime::explain::hash_key(&__canon_key);
+                                __ex.record_congruence(
+                                    #table_name,
+                                    #sort_name,
+                                    __key_hash,
+                                    vec![#(#sym_key_tagged,)*],
+                                    __x_find.inner(),
+                                    old_val.inner(),
+                                );
+                            }
                         }
                     }
-                }
-            });
+                });
             quote! {
                 let old_val = *#y;
                 #explain_hook

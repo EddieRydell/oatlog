@@ -21,13 +21,6 @@ use std::{
     mem,
 };
 
-#[derive(Clone, Debug)]
-pub(crate) struct CustomRule {
-    pub(crate) fn_path: &'static str,
-    pub(crate) ruleset: Option<&'static str>,
-    pub(crate) triggers: Vec<RelationId>,
-}
-
 /// Represents a theory (set of rules) with associated information
 #[derive(Clone)]
 pub(crate) struct Theory {
@@ -36,15 +29,13 @@ pub(crate) struct Theory {
     pub(crate) types: TVec<TypeId, Type>,
     pub(crate) containers: Vec<lir::ContainerSpec>,
     pub(crate) analyses: Vec<lir::AnalysisSpec>,
-    pub(crate) confluents: Vec<lir::ConfluentSpec>,
     pub(crate) aggregates: Vec<lir::AggregateSpec>,
     pub(crate) best_enodes: Vec<lir::BestEnodeSpec>,
-    pub(crate) custom_rules: Vec<CustomRule>,
 
     pub(crate) symbolic_rules: Vec<SymbolicRule>,
     pub(crate) rulesets: Vec<&'static str>,
     pub(crate) confluent_rulesets: BTreeSet<&'static str>,
-    pub(crate) check_rules: Vec<SymbolicRule>,
+    pub(crate) check_rules: Vec<Vec<SymbolicRule>>,
 
     pub(crate) relations: TVec<RelationId, Relation>,
 
@@ -57,7 +48,7 @@ pub(crate) struct Theory {
     pub(crate) named_globals: Vec<(&'static str, GlobalId)>,
     pub(crate) named_schedules: Vec<(&'static str, lir::Schedule)>,
     pub(crate) context_ty: Option<&'static str>,
-    pub(crate) emit_budget: bool,
+    pub(crate) features: crate::CodegenFeatures,
     #[allow(unused, reason = "not used at runtime")]
     pub(crate) interner: crate::runtime::StringIntern,
     pub(crate) initial: Vec<lir::Initial>,
@@ -340,11 +331,16 @@ impl Relation {
         commutative: bool,
         bound_slots: BTreeSet<ColumnId>,
     ) -> Self {
+        let mut invariant_permutations = InvariantPermutationSubgroup::new_identity();
+        if commutative {
+            debug_assert_eq!(columns.len(), 3);
+            invariant_permutations.add_invariant_permutations(vec![1, 0, 2]);
+        }
         Self {
             name,
             kind: RelationTy::Table,
             implicit_rules,
-            invariant_permutations: InvariantPermutationSubgroup::new_identity(),
+            invariant_permutations,
             columns,
             extract_cost,
             commutative,
@@ -422,19 +418,6 @@ impl Relation {
             bound_slots: BTreeSet::new(),
         }
     }
-    pub(crate) fn subst_best(name: &'static str, sort: TypeId) -> Self {
-        let columns = tvec![sort, sort, sort, sort];
-        Self {
-            name,
-            kind: RelationTy::SubstBest { sort },
-            implicit_rules: tvec![ImplicitRule::new_panic(ColumnId(3), 4)],
-            invariant_permutations: InvariantPermutationSubgroup::new_identity(),
-            columns,
-            extract_cost: None,
-            commutative: false,
-            bound_slots: BTreeSet::new(),
-        }
-    }
     /// Whether it is sound to turn entry on this into an insert.
     pub(crate) fn can_become_insert(&self, _im: ImplicitRuleId) -> bool {
         match &self.kind {
@@ -445,7 +428,6 @@ impl Relation {
             RelationTy::Alias { .. } | RelationTy::Forall { .. } => unreachable!(),
             RelationTy::Global { .. }
             | RelationTy::ExternConst { .. }
-            | RelationTy::SubstBest { .. }
             | RelationTy::Primitive { .. } => {
                 // for collections, inserts would be through entry.
                 false
@@ -461,16 +443,13 @@ impl Relation {
             RelationTy::Alias { .. } | RelationTy::Forall { .. } => unreachable!(),
             RelationTy::Global { .. }
             | RelationTy::ExternConst { .. }
-            | RelationTy::SubstBest { .. }
             | RelationTy::Primitive { .. } => false,
         }
     }
     pub(crate) fn has_new(&self) -> bool {
         match self.kind {
             RelationTy::Alias { .. } => unreachable!("new of alias?"),
-            RelationTy::Primitive { .. }
-            | RelationTy::ExternConst { .. }
-            | RelationTy::SubstBest { .. } => false,
+            RelationTy::Primitive { .. } | RelationTy::ExternConst { .. } => false,
             RelationTy::Table | RelationTy::Global { .. } | RelationTy::Forall { .. } => true,
         }
     }
@@ -495,8 +474,6 @@ pub(crate) enum RelationTy {
     Global { id: GlobalId },
     /// Compile-time inline Rust constant (`extern-const`).
     ExternConst { expr: &'static str },
-    /// Built-in action-only `:best` DAG substitution `(root, from, to) -> out` for a `best-enode` sort.
-    SubstBest { sort: TypeId },
     Primitive {
         /// Rust function as tokens.
         syn: proc_macro2::TokenStream,
@@ -769,10 +746,15 @@ impl SymbolicRule {
                         .into_iter(),
                     (atom.is_premise == Action)
                         .then(|| {
-                            // Additional atoms should be insertions, not entry
-                            let mut atoms = atom.equivalent_atoms(relations);
-                            atoms.iter_mut().skip(1).for_each(|a| a.entry = None);
-                            atoms
+                            if relations[atom.relation].commutative {
+                                // Commutative tables canonically sort key columns (0, 1) on insert/entry.
+                                vec![atom]
+                            } else {
+                                // Additional atoms should be insertions, not entry
+                                let mut atoms = atom.equivalent_atoms(relations);
+                                atoms.iter_mut().skip(1).for_each(|a| a.entry = None);
+                                atoms
+                            }
                         })
                         .into_iter()
                         .flatten(),
@@ -1091,9 +1073,7 @@ impl SymbolicRule {
                 }
                 if matches!(
                     relations[atom.relation].kind,
-                    RelationTy::Primitive { .. }
-                        | RelationTy::ExternConst { .. }
-                        | RelationTy::SubstBest { .. }
+                    RelationTy::Primitive { .. } | RelationTy::ExternConst { .. }
                 ) {
                     atom.entry = Some(ImplicitRuleId(0));
                 }
@@ -1135,8 +1115,8 @@ impl SymbolicRule {
         {
             to_merge[v].0 = Premise;
         }
-        // Output variables of non-table actions (Global, ExternConst, Primitive output) represent
-        // fixed computed values that cannot be replaced by another variable via `Insert`;
+        // Output variables of non-table actions (Global, ExternConst, Primitive output)
+        // represent fixed computed values that cannot be replaced by another variable via `Insert`;
         // keep them distinct so `self.unify` emits an explicit runtime `uf.union(a, b)`.
         let mut fixed_action_vars: BTreeSet<VariableId> = BTreeSet::new();
         for atom in self.action_atoms() {
@@ -1144,9 +1124,6 @@ impl SymbolicRule {
             match &rel.kind {
                 RelationTy::Global { .. } | RelationTy::ExternConst { .. } => {
                     fixed_action_vars.insert(atom.columns[ColumnId(0)]);
-                }
-                RelationTy::SubstBest { .. } => {
-                    fixed_action_vars.insert(atom.columns[ColumnId(3)]);
                 }
                 RelationTy::Primitive { return_kind, .. }
                     if !matches!(return_kind, PrimReturnKind::BoolPred)
@@ -1276,7 +1253,6 @@ impl SymbolicRule {
                         RelationTy::Global { .. } | RelationTy::ExternConst { .. } => {
                             Some(ColumnId(0))
                         }
-                        RelationTy::SubstBest { .. } => Some(ColumnId(3)),
                         RelationTy::Primitive { return_kind, .. }
                             if !matches!(return_kind, PrimReturnKind::BoolPred)
                                 && relations[relation].columns.len() > 0 =>
@@ -1304,7 +1280,13 @@ impl SymbolicRule {
                                 new_v
                             })
                             .collect();
-                        let new_cols = relations[relation].invariant_permutations.canonical_permutation(&cols);
+                        // For `:commutative` tables, `iter_new` only yields one canonical ordering `(min, max)`
+                        // rather than both orientations, so do not permute Premise column positions by VariableId.
+                        let new_cols = if meta.0 == Premise && relations[relation].commutative {
+                            cols.clone()
+                        } else {
+                            relations[relation].invariant_permutations.canonical_permutation(&cols)
+                        };
 
                         if new_cols != cols {
                             tracing::trace!("canonicalizing column permutation from {cols:?} to {new_cols:?}");
@@ -1337,34 +1319,6 @@ impl SymbolicRule {
                     // `find_action(A)` are unique. It is however still possible to have
                     // `find_action(P1) == find_action(A1)`. In this case, the code below drops
                     // `A1`.
-
-                    // Has bug when:
-                    //
-                    // (relation Foo (Math Math))
-                    // (rule ((Foo a b) (Foo a c)) ((union a c)))
-                    //
-                    // which turns it into
-                    //
-                    // (rule ((Foo a b)) ((union a c)))
-                    //
-                    // so the bug is that we assume that the other atom is an action atom.
-                    //
-                    //
-                    // for (cols, meta) in ret.clone().into_iter() {
-                    //     if meta.0 == Premise {
-                    //         let cols_actions = cols.map(|&v| self.unify.find(v));
-                    //         if cols != cols_actions {
-                    //             ret.remove(&cols_actions);
-                    //         }
-                    //     }
-                    // }
-
-                    // the specific pattern we want to find is:
-                    //
-                    //        vvvvvvvvv             vvvvvvvvv
-                    // (rule ((Foo a b) (Foo a c)) ((Foo a d)))
-                    // unify = {b, c, d}
-                    //
 
                     // implements
                     //
@@ -1636,6 +1590,7 @@ impl RuleArgs {
 
 impl Theory {
     pub(crate) fn optimize(mut self, config: Configuration) -> Self {
+        self.features = config.features;
         self.symbolic_rules = self
             .symbolic_rules
             .into_iter()
@@ -1644,44 +1599,107 @@ impl Theory {
         self.check_rules = self
             .check_rules
             .into_iter()
-            .map(|rule| rule.optimize(&self.relations))
+            .map(|branches| {
+                branches
+                    .into_iter()
+                    .map(|rule| rule.optimize(&self.relations))
+                    .collect()
+            })
             .collect();
 
-        if config.egglog_compat.allow_column_invariant_permutations() && self.rulesets.is_empty() {
-            // Currently, insert_* functions do not insert all permutations, so we need to avoid turning
-            // (rewrite (Add a b) (Add b a)) into a no-op, since that still does important work.
-            //
-            // therefore, pin rules that create invariant permutations
+        if config.egglog_compat.allow_column_invariant_permutations() {
+            // Collect all rulesets that reference each relation.
+            let mut rel_rulesets: BTreeMap<RelationId, BTreeSet<Option<&'static str>>> =
+                BTreeMap::new();
+            for rule in &self.symbolic_rules {
+                for atom in &rule.atoms {
+                    rel_rulesets
+                        .entry(atom.relation)
+                        .or_default()
+                        .insert(rule.meta.ruleset);
+                }
+            }
 
-            let symbolic_rules = mem::take(&mut self.symbolic_rules)
-                .into_iter()
-                .map(|rule| {
-                    let mut should_pin = false;
-                    rule.extract_invariant_permutations(|relation, perm| {
-                        tracing::debug!(?relation, perm = ?&*perm);
+            // For each (relation, ruleset), compute the permutation subgroup generated by
+            // single-premise permutation rules in that ruleset.
+            let mut perms_by_rel_rs: BTreeMap<
+                (RelationId, Option<&'static str>),
+                InvariantPermutationSubgroup,
+            > = BTreeMap::new();
+            let mut rule_perms: Vec<Vec<(RelationId, Vec<usize>)>> =
+                Vec::with_capacity(self.symbolic_rules.len());
+            for rule in &self.symbolic_rules {
+                let mut extracted = Vec::new();
+                rule.extract_invariant_permutations(|relation, perm| {
+                    extracted.push((relation, perm.clone()));
+                    perms_by_rel_rs
+                        .entry((relation, rule.meta.ruleset))
+                        .or_insert_with(InvariantPermutationSubgroup::new_identity)
+                        .add_invariant_permutations(perm);
+                });
+                rule_perms.push(extracted);
+            }
 
-                        should_pin = true;
-                        self.relations[relation]
-                            .invariant_permutations
-                            .add_invariant_permutations(perm);
-                    });
-                    (should_pin, rule)
-                })
-                .collect::<Vec<_>>();
-
-            tracing::trace!("applying optimizations with invariant_permutations");
-            self.symbolic_rules = symbolic_rules
-                .into_iter()
-                .map(|(should_pin, rule)| {
-                    if should_pin {
-                        rule // .duplicate_actions_with_invariant_permutations(&self.relations)
+            // A permutation is globally invariant for `relation` iff every ruleset that
+            // references `relation` generates it (intersection across referencing rulesets).
+            let mut accepted_perms: BTreeMap<RelationId, BTreeSet<Vec<usize>>> = BTreeMap::new();
+            for (relation, rulesets) in &rel_rulesets {
+                if self.relations[*relation].commutative {
+                    continue;
+                }
+                let mut iter = rulesets.iter();
+                let Some(&first_rs) = iter.next() else {
+                    continue;
+                };
+                let Some(first_sub) = perms_by_rel_rs.get(&(*relation, first_rs)) else {
+                    continue;
+                };
+                let mut common: BTreeSet<Vec<usize>> = first_sub.inner.clone();
+                for &rs in iter {
+                    if let Some(sub) = perms_by_rel_rs.get(&(*relation, rs)) {
+                        common.retain(|p| sub.inner.contains(p));
                     } else {
-                        let opt_rule = rule.optimize(&self.relations);
-                        // dbg!(debug_print::FmtCtx(&self, &opt_rule));
-                        opt_rule.duplicate_actions_with_invariant_permutations(&self.relations)
+                        common.clear();
+                        break;
                     }
-                })
-                .collect();
+                }
+                let has_non_id = common
+                    .iter()
+                    .any(|p| p.iter().enumerate().any(|(i, &j)| i != j));
+                if has_non_id {
+                    for perm in &common {
+                        tracing::debug!(?relation, perm = ?&**perm);
+                        self.relations[*relation]
+                            .invariant_permutations
+                            .add_invariant_permutations(perm.clone());
+                    }
+                    accepted_perms.insert(*relation, common);
+                }
+            }
+
+            if !accepted_perms.is_empty() {
+                // Currently, insert_* functions do not insert all permutations for non-:commutative
+                // relations, so pin rules that generate accepted invariant permutations.
+                tracing::trace!("applying optimizations with invariant_permutations");
+                let symbolic_rules = mem::take(&mut self.symbolic_rules);
+                self.symbolic_rules = symbolic_rules
+                    .into_iter()
+                    .zip(rule_perms)
+                    .map(|(rule, extracted)| {
+                        let should_pin = extracted.iter().any(|(rel, perm)| {
+                            accepted_perms
+                                .get(rel)
+                                .is_some_and(|set| set.contains(perm))
+                        });
+                        if should_pin {
+                            rule
+                        } else {
+                            let opt_rule = rule.optimize(&self.relations);
+                            opt_rule.duplicate_actions_with_invariant_permutations(&self.relations)
+                        }
+                    })
+                    .collect();
+            }
         }
         self.remove_unused_relations_and_types()
     }
@@ -1705,7 +1723,11 @@ impl Theory {
                 relations_to_keep[rel] = true;
             }
         }
-        for rule in self.symbolic_rules.iter().chain(self.check_rules.iter()) {
+        for rule in self
+            .symbolic_rules
+            .iter()
+            .chain(self.check_rules.iter().flatten())
+        {
             rule.atoms
                 .iter()
                 .for_each(|Atom { relation, .. }| relations_to_keep[relation] = true);
@@ -1749,17 +1771,6 @@ impl Theory {
                 relations_to_keep[hook.make_rel] = true;
             }
         }
-        for conf in &self.confluents {
-            relations_to_keep[conf.analysis_rel] = true;
-            types_to_keep[conf.sort] = true;
-            for hook in &conf.hooks {
-                relations_to_keep[hook.ctor_rel] = true;
-                relations_to_keep[hook.fn_rel] = true;
-                if let lir::ConfluentTarget::Ctor(target_rel) = hook.target {
-                    relations_to_keep[target_rel] = true;
-                }
-            }
-        }
         for agg in &self.aggregates {
             relations_to_keep[agg.target_rel] = true;
             relations_to_keep[agg.source_rel] = true;
@@ -1772,11 +1783,6 @@ impl Theory {
             for &(ctor_rel, best_rel) in &best.best_rels {
                 relations_to_keep[ctor_rel] = true;
                 relations_to_keep[best_rel] = true;
-            }
-        }
-        for cr in &self.custom_rules {
-            for &rid in &cr.triggers {
-                relations_to_keep[rid] = true;
             }
         }
         let mut fixpoint = false;
@@ -1832,7 +1838,7 @@ impl Theory {
         for rule in self
             .symbolic_rules
             .iter_mut()
-            .chain(self.check_rules.iter_mut())
+            .chain(self.check_rules.iter_mut().flatten())
         {
             rule.atoms = mem::take(&mut rule.atoms)
                 .into_iter()
@@ -1904,29 +1910,6 @@ impl Theory {
                     .collect(),
             })
             .collect();
-        self.confluents = mem::take(&mut self.confluents)
-            .into_iter()
-            .map(|c| lir::ConfluentSpec {
-                sort: remap_types[c.sort].unwrap(),
-                analysis_rel: remap_relations[c.analysis_rel].unwrap(),
-                hooks: c
-                    .hooks
-                    .into_iter()
-                    .map(|h| lir::ConfluentHook {
-                        ctor_rel: remap_relations[h.ctor_rel].unwrap(),
-                        fn_rel: remap_relations[h.fn_rel].unwrap(),
-                        target: match h.target {
-                            lir::ConfluentTarget::Id => lir::ConfluentTarget::Id,
-                            lir::ConfluentTarget::Ctor(r) => {
-                                lir::ConfluentTarget::Ctor(remap_relations[r].unwrap())
-                            }
-                        },
-                        pass_child_ids: h.pass_child_ids,
-                        pass_out_meta: h.pass_out_meta,
-                    })
-                    .collect(),
-            })
-            .collect();
         self.aggregates = mem::take(&mut self.aggregates)
             .into_iter()
             .map(|a| lir::AggregateSpec {
@@ -1949,26 +1932,11 @@ impl Theory {
                     .collect(),
             })
             .collect();
-        self.custom_rules = mem::take(&mut self.custom_rules)
-            .into_iter()
-            .map(|cr| CustomRule {
-                fn_path: cr.fn_path,
-                ruleset: cr.ruleset,
-                triggers: cr
-                    .triggers
-                    .into_iter()
-                    .map(|r| remap_relations[r].unwrap())
-                    .collect(),
-            })
-            .collect();
         self.relations = TVec::from_iter_ordered(self.relations.into_iter_enumerate().filter_map(
             |(relation_id, mut relation)| {
                 remap_relations[relation_id].map(|new_relation_id| {
                     for col_ty in &mut relation.columns {
                         *col_ty = remap_types[*col_ty].unwrap();
-                    }
-                    if let RelationTy::SubstBest { sort } = &mut relation.kind {
-                        *sort = remap_types[*sort].unwrap();
                     }
                     for im in &mut relation.implicit_rules {
                         for action in im.out.values_mut() {
@@ -2037,10 +2005,8 @@ mod debug_print {
                     types,
                     containers: _,
                     analyses: _,
-                    confluents: _,
                     aggregates: _,
                     best_enodes: _,
-                    custom_rules: _,
                     symbolic_rules,
                     rulesets,
                     confluent_rulesets: _,
@@ -2051,7 +2017,7 @@ mod debug_print {
                     named_globals: _,
                     named_schedules: _,
                     context_ty: _,
-                    emit_budget: _,
+                    features: _,
                     interner,
                     initial,
                 },
@@ -2175,7 +2141,6 @@ mod debug_print {
                 RelationTy::Alias {} => "Alias".to_string(),
                 RelationTy::Global { id } => format!("Global({id})"),
                 RelationTy::ExternConst { expr } => format!("ExternConst({expr})"),
-                RelationTy::SubstBest { sort } => format!("SubstBest({sort})"),
                 RelationTy::Primitive {
                     syn: _,
                     ident,

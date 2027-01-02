@@ -8,8 +8,7 @@ use syn::spanned::Spanned as _;
 
 use crate::{
     MultiMapCollect as _,
-    frontend::span::MResult,
-    frontend::span::{self, QSpan, Spanned, Str},
+    frontend::span::{MError, MResult, QSpan, Spanned, Str, bare_, err_},
     ids::{ColumnId, ImplicitRuleId, TypeId},
     typed_vec::TVec,
 };
@@ -23,12 +22,6 @@ struct PrimAttrMeta {
     index_to_main: Option<Vec<usize>>,
     #[darling(default)]
     fd: Option<bool>,
-}
-
-macro_rules! letexp {
-    ($($t0:pat = $t1:expr;)*) => {
-        $(let $t0 = $t1 else { panic!(); };)*
-    };
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +67,7 @@ pub(crate) struct PrimIndex {
     pub(crate) takes_uf: bool,
     pub(crate) ctx_kind: PrimCtxKind,
     pub(crate) return_kind: PrimReturnKind,
+    pub(crate) span: Option<QSpan>,
 }
 impl std::fmt::Debug for PrimIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
@@ -86,6 +80,7 @@ impl std::fmt::Debug for PrimIndex {
             takes_uf: _,
             ctx_kind: _,
             return_kind: _,
+            span: _,
         } = self;
         f.debug_struct("PrimIndex")
             .field("out", out)
@@ -100,104 +95,158 @@ pub(crate) fn parse_prim_funcs(
     prim_funcs: proc_macro2::TokenStream,
     mut get_type: impl FnMut(Str) -> MResult<TypeId>,
 ) -> MResult<Vec<PrimFunc>> {
-    syn::parse2::<syn::File>(prim_funcs)
-        .unwrap()
-        .items
-        .into_iter()
-        .map(|item| {
-            let syn::Item::Fn(mut item_fn) = item else {
-                panic!()
-            };
+    let file = syn::parse2::<syn::File>(prim_funcs).map_err(|e| {
+        bare_!(
+            Some(QSpan::new(e.span(), e.to_string())),
+            "failed to parse primitive Rust block: {e}"
+        )
+    })?;
 
-            let all_attrs = take(&mut item_fn.attrs);
-            let mut prim_attr = None;
-            for attr in all_attrs {
-                if attr.path().is_ident("prim_func") && prim_attr.is_none() {
-                    prim_attr = Some(attr);
-                } else {
-                    item_fn.attrs.push(attr);
+    let mut parsed_items = Vec::with_capacity(file.items.len());
+    for item in file.items {
+        let syn::Item::Fn(mut item_fn) = item else {
+            let sp = Some(QSpan::new(item.span(), item.to_token_stream().to_string()));
+            return err_!(sp, "only `fn` items are allowed in primitive blocks");
+        };
+
+        let fn_span = Some(QSpan::new(
+            item_fn.span(),
+            item_fn.to_token_stream().to_string(),
+        ));
+        let all_attrs = take(&mut item_fn.attrs);
+        let mut prim_attr = None;
+        for attr in all_attrs {
+            if attr.path().is_ident("prim_func") {
+                if prim_attr.is_some() {
+                    let sp = Some(QSpan::new(attr.span(), attr.to_token_stream().to_string()));
+                    return err_!(sp, "duplicate `#[prim_func(...)]` attribute");
                 }
+                prim_attr = Some(attr);
+            } else {
+                item_fn.attrs.push(attr);
             }
-            let attr = prim_attr.expect("missing #[prim_func(...)] attribute");
-            let attr = <PrimAttrMeta as FromMeta>::from_meta(&attr.meta).unwrap();
+        }
+        let Some(attr) = prim_attr else {
+            let fn_ident = &item_fn.sig.ident;
+            return err_!(
+                fn_span,
+                "missing `#[prim_func(...)]` attribute on function `{fn_ident}`"
+            );
+        };
+        let attr_span = Some(QSpan::new(attr.span(), attr.to_token_stream().to_string()));
+        let meta = <PrimAttrMeta as FromMeta>::from_meta(&attr.meta)
+            .map_err(|e| bare_!(attr_span, "invalid `#[prim_func(...)]` attribute: {e}"))?;
 
-            let span = QSpan::new(item_fn.span(), item_fn.to_token_stream().to_string());
-            let id = attr
-                .id
-                .clone()
-                .unwrap_or_else(|| item_fn.sig.ident.to_string());
-            (id, (attr, item_fn, Some(span)))
-        })
+        let id = meta
+            .id
+            .clone()
+            .unwrap_or_else(|| item_fn.sig.ident.to_string());
+        parsed_items.push((id, (meta, item_fn, fn_span)));
+    }
+
+    parsed_items
+        .into_iter()
         .collect_multimap()
         .into_values()
-        .map(|attr| {
-            let mut expected_types = None;
-            let mut expected_name = None;
-            let indexes: TVec<ImplicitRuleId, PrimIndex> = attr
-                .into_iter()
-                .map(|(meta, item, span)| {
-                    let (ctx_kind, inputs) = parse_input_ty(&item);
-                    let (return_kind, outputs) = parse_output_ty(&item);
+        .map(|group| {
+            let mut expected_types: Option<TVec<ColumnId, Str>> = None;
+            let mut expected_name: Option<Str> = None;
+            let mut indexes: TVec<ImplicitRuleId, PrimIndex> = TVec::new();
 
-                    let index_to_main: TVec<ColumnId, ColumnId> = match &meta.index_to_main {
-                        Some(idx) => idx.iter().map(|x| ColumnId(*x)).collect(),
-                        None => (0..inputs.len() + outputs.len()).map(ColumnId).collect(),
-                    };
+            for (meta, item, span) in group {
+                let (ctx_kind, inputs) = parse_input_ty(&item)?;
+                let (return_kind, outputs) = parse_output_ty(&item)?;
 
-                    let types_index: TVec<ColumnId, Str> = inputs
-                        .iter()
-                        .copied()
-                        .chain(outputs.iter().copied())
-                        .collect();
-
-                    let types_main: TVec<ColumnId, Str> = TVec::from_iter_unordered(
-                        types_index
-                            .iter_enumerate()
-                            .map(|(i, x)| (index_to_main[i], *x)),
-                    );
-
-                    if let Some(e) = expected_types.as_ref() {
-                        assert_eq!(e, &types_main);
+                let total = inputs.len() + outputs.len();
+                let index_to_main: TVec<ColumnId, ColumnId> = match &meta.index_to_main {
+                    Some(idx) => {
+                        if idx.len() != total {
+                            let got = idx.len();
+                            return err_!(
+                                span,
+                                "`#[prim_func]` index list has length {got}, expected {total}"
+                            );
+                        }
+                        let mut seen = vec![false; total];
+                        for &col in idx {
+                            if col >= total || seen[col] {
+                                return err_!(
+                                    span,
+                                    "`#[prim_func]` index must be a permutation of 0..{total}"
+                                );
+                            }
+                            seen[col] = true;
+                        }
+                        idx.iter().map(|&x| ColumnId(x)).collect()
                     }
-                    expected_types = Some(types_main);
+                    None => (0..total).map(ColumnId).collect(),
+                };
 
-                    let name = Spanned::new(&*meta.name.leak(), span);
+                let types_index: TVec<ColumnId, Str> = inputs
+                    .iter()
+                    .copied()
+                    .chain(outputs.iter().copied())
+                    .collect();
 
-                    if let Some(e) = expected_name {
-                        assert_eq!(e, name);
+                let types_main: TVec<ColumnId, Str> = TVec::from_iter_unordered(
+                    types_index
+                        .iter_enumerate()
+                        .map(|(i, x)| (index_to_main[i], *x)),
+                );
+
+                if let Some(e) = expected_types.as_ref() {
+                    if e != &types_main {
+                        let prim_name = &meta.name;
+                        return err_!(
+                            span,
+                            "inconsistent parameter/return types across `#[prim_func]` indexes for `{prim_name}`"
+                        );
                     }
-                    expected_name = Some(name);
+                }
+                expected_types = Some(types_main);
 
-                    let out: BTreeSet<ColumnId> = (0..outputs.len())
-                        .map(|x| x + inputs.len())
-                        .map(ColumnId)
-                        .map(|x| index_to_main[x])
-                        .collect();
+                let name = Spanned::new(&*meta.name.leak(), span);
 
-                    let ident = item.sig.ident.to_string();
-
-                    PrimIndex {
-                        out,
-                        index_to_main,
-                        fd: meta.fd.unwrap_or(!outputs.is_empty()),
-                        syn: item,
-                        ident,
-                        takes_uf: false,
-                        ctx_kind,
-                        return_kind,
+                if let Some(e) = expected_name {
+                    if e != name {
+                        return err_!(
+                            span,
+                            "inconsistent `name` across `#[prim_func]` indexes (`{e}` vs `{name}`)"
+                        );
                     }
-                })
-                .collect();
+                }
+                expected_name = Some(name);
+
+                let out: BTreeSet<ColumnId> = (0..outputs.len())
+                    .map(|x| x + inputs.len())
+                    .map(ColumnId)
+                    .map(|x| index_to_main[x])
+                    .collect();
+
+                let ident = item.sig.ident.to_string();
+
+                let _: ImplicitRuleId = indexes.push(PrimIndex {
+                    out,
+                    index_to_main,
+                    fd: meta.fd.unwrap_or(!outputs.is_empty()),
+                    syn: item,
+                    ident,
+                    takes_uf: false,
+                    ctx_kind,
+                    return_kind,
+                    span,
+                });
+            }
 
             let columns: TVec<ColumnId, TypeId> = expected_types
-                .unwrap()
+                .expect("collect_multimap groups are non-empty")
                 .iter()
                 .map(|x| get_type(*x))
                 .collect::<MResult<Vec<_>>>()?
                 .into_iter()
                 .collect();
             Ok(PrimFunc {
-                name: expected_name.unwrap(),
+                name: expected_name.expect("collect_multimap groups are non-empty"),
                 columns,
                 indexes,
             })
@@ -205,51 +254,96 @@ pub(crate) fn parse_prim_funcs(
         .collect()
 }
 
-fn parse_output_ty(item: &syn::ItemFn) -> (PrimReturnKind, Vec<Str>) {
+fn parse_output_ty(item: &syn::ItemFn) -> MResult<(PrimReturnKind, Vec<Str>)> {
     let syn::ReturnType::Type(_, ret_ty) = &item.sig.output else {
-        panic!("prim_func must declare a return type");
+        let sp = Some(QSpan::new(
+            item.sig.span(),
+            item.sig.to_token_stream().to_string(),
+        ));
+        return err_!(sp, "`#[prim_func]` must declare a return type");
     };
+    let ret_span = Some(QSpan::new(
+        ret_ty.span(),
+        ret_ty.to_token_stream().to_string(),
+    ));
     match &**ret_ty {
         syn::Type::ImplTrait(it) => {
-            letexp! {
-                syn::TypeParamBound::Trait(syn::TraitBound { path: x, .. }) = &it.bounds[0];
-                syn::PathSegment { arguments: syn::PathArguments::AngleBracketed(x), .. } = &x.segments[0];
-                syn::GenericArgument::AssocType(syn::AssocType { ty: x, .. }) = &x.args[0];
-                syn::Type::Tuple(syn::TypeTuple { elems: x, .. }) = x;
-            }
-            (PrimReturnKind::Iter, x.iter().map(parse_ty).collect())
+            let Some(syn::TypeParamBound::Trait(syn::TraitBound { path, .. })) = it.bounds.first()
+            else {
+                return err_!(
+                    ret_span,
+                    "expected `impl Iterator<Item = (...)>` return type in `#[prim_func]`"
+                );
+            };
+            let Some(syn::PathSegment {
+                arguments: syn::PathArguments::AngleBracketed(angle),
+                ..
+            }) = path.segments.last()
+            else {
+                return err_!(
+                    ret_span,
+                    "expected `impl Iterator<Item = (...)>` return type in `#[prim_func]`"
+                );
+            };
+            let Some(syn::GenericArgument::AssocType(syn::AssocType { ty, .. })) =
+                angle.args.first()
+            else {
+                return err_!(
+                    ret_span,
+                    "expected `impl Iterator<Item = (...)>` return type in `#[prim_func]`"
+                );
+            };
+            let syn::Type::Tuple(syn::TypeTuple { elems, .. }) = ty else {
+                return err_!(
+                    ret_span,
+                    "expected tuple `Item = (...)` in `impl Iterator` return type of `#[prim_func]`"
+                );
+            };
+            let outputs = elems.iter().map(parse_ty).collect::<MResult<Vec<_>>>()?;
+            Ok((PrimReturnKind::Iter, outputs))
         }
         syn::Type::Tuple(syn::TypeTuple { elems, .. }) => {
-            assert_eq!(elems.len(), 1, "tuple prim_func return must have 1 element");
-            (
-                PrimReturnKind::TupleVal,
-                elems.iter().map(parse_ty).collect(),
-            )
+            if elems.len() != 1 {
+                return err_!(
+                    ret_span,
+                    "tuple `#[prim_func]` return type must have exactly 1 element"
+                );
+            }
+            let outputs = elems.iter().map(parse_ty).collect::<MResult<Vec<_>>>()?;
+            Ok((PrimReturnKind::TupleVal, outputs))
         }
         syn::Type::Path(syn::TypePath { path, qself: None }) => {
-            let seg = path.segments.last().unwrap();
+            let Some(seg) = path.segments.last() else {
+                return err_!(ret_span, "empty return type path in `#[prim_func]`");
+            };
             if seg.ident == "bool" && matches!(seg.arguments, syn::PathArguments::None) {
-                return (PrimReturnKind::BoolPred, vec![]);
+                return Ok((PrimReturnKind::BoolPred, vec![]));
             }
             if seg.ident == "Option" {
-                if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
-                    if let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
-                        return (PrimReturnKind::OptionVal, vec![parse_ty(inner)]);
-                    }
+                if let syn::PathArguments::AngleBracketed(args) = &seg.arguments
+                    && args.args.len() == 1
+                    && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
+                {
+                    return Ok((PrimReturnKind::OptionVal, vec![parse_ty(inner)?]));
                 }
+                return err_!(
+                    ret_span,
+                    "`Option` return type in `#[prim_func]` must have a single type argument"
+                );
             }
-            (PrimReturnKind::DirectVal, vec![parse_ty(ret_ty)])
+            Ok((PrimReturnKind::DirectVal, vec![parse_ty(ret_ty)?]))
         }
-        _ => panic!("unsupported prim_func return type"),
+        _ => err_!(ret_span, "unsupported `#[prim_func]` return type"),
     }
 }
 
-fn parse_input_ty(item: &syn::ItemFn) -> (PrimCtxKind, Vec<Str>) {
+fn parse_input_ty(item: &syn::ItemFn) -> MResult<(PrimCtxKind, Vec<Str>)> {
     let mut ctx_kind = PrimCtxKind::None;
     let mut inputs = Vec::new();
     for (idx, arg) in item.sig.inputs.iter().enumerate() {
         let syn::FnArg::Typed(pat_ty) = arg else {
-            panic!()
+            let sp = Some(QSpan::new(arg.span(), arg.to_token_stream().to_string()));
+            return err_!(sp, "`#[prim_func]` cannot take a `self` receiver");
         };
         if idx == 0 {
             if let syn::Type::Reference(ty_ref) = &*pat_ty.ty {
@@ -261,22 +355,34 @@ fn parse_input_ty(item: &syn::ItemFn) -> (PrimCtxKind, Vec<Str>) {
                 continue;
             }
         }
-        inputs.push(parse_ty(&pat_ty.ty));
+        inputs.push(parse_ty(&pat_ty.ty)?);
     }
-    (ctx_kind, inputs)
+    Ok((ctx_kind, inputs))
 }
 
-fn parse_ty(x: &syn::Type) -> Str {
+fn parse_ty(x: &syn::Type) -> MResult<Str> {
+    let ty_span = Some(QSpan::new(x.span(), x.to_token_stream().to_string()));
     let syn::Type::Path(syn::TypePath { path: x, qself: _ }) = x else {
-        panic!()
+        let ty_str = x.to_token_stream();
+        return err_!(
+            ty_span,
+            "unsupported type `{ty_str}` in `#[prim_func]`; expected a sort type path"
+        );
     };
-    let seg = x.segments.last().unwrap();
+    let Some(seg) = x.segments.last() else {
+        return err_!(ty_span, "empty type path in `#[prim_func]`");
+    };
     if seg.ident == "Applied" {
-        if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
-            if let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
-                return parse_ty(inner);
-            }
+        if let syn::PathArguments::AngleBracketed(args) = &seg.arguments
+            && args.args.len() == 1
+            && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
+        {
+            return parse_ty(inner);
         }
+        return err_!(
+            ty_span,
+            "`Applied` type in `#[prim_func]` must have a single sort type argument"
+        );
     }
     let ident = &seg.ident;
 
@@ -287,7 +393,7 @@ fn parse_ty(x: &syn::Type) -> Str {
         other => other.to_owned().leak(),
     };
 
-    Spanned::new(name, Some(span))
+    Ok(Spanned::new(name, Some(span)))
 }
 
 pub(crate) fn runtime_primitive_functions() -> proc_macro2::TokenStream {

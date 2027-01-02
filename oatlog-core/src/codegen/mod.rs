@@ -111,7 +111,7 @@ impl<'a> CodegenCtx<'a> {
 
 fn codegen_relation(rel: &RelationData, theory: &Theory) -> (TokenStream, TokenStream) {
     match &rel.kind {
-        RelationKind::Global { .. } | RelationKind::SubstBest { .. } => (quote! {}, quote! {}),
+        RelationKind::Global { .. } => (quote! {}, quote! {}),
         RelationKind::ExternConst { expr } => {
             let const_ident = ident::extern_const(rel);
             let ty_tok = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
@@ -298,12 +298,10 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     let best_direct = best_enode::build_best_direct_map(theory);
     let mut subst_best_views = Vec::new();
     let mut subst_best_methods_by_sort: BTreeMap<TypeId, TokenStream> = BTreeMap::new();
-    let mut subst_best_info: BTreeMap<TypeId, query::SubstBestCodegenInfo> = BTreeMap::new();
     for spec in &theory.best_enodes {
-        let (view_def, methods_tok, info) = best_enode::codegen_subst_best_method(theory, spec);
+        let (view_def, methods_tok) = best_enode::codegen_subst_best_method(theory, spec);
         subst_best_views.push(view_def);
         subst_best_methods_by_sort.insert(spec.sort, methods_tok);
-        subst_best_info.insert(spec.sort, info);
     }
 
     let default_split_tries = rules::split_large_tries(&theory.rule_tries, rules::MAX_BRANCH_TRIE_SIZE);
@@ -322,10 +320,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         &theory.rule_tries,
         &default_split_tries,
         &theory.rule_variables,
-        &theory.default_custom_rules,
         &global_variables_map,
         &best_direct,
-        &subst_best_info,
         &mut shards,
     );
 
@@ -345,18 +341,15 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 &plan.rule_tries,
                 split_tries,
                 &plan.rule_variables,
-                &plan.custom_rules,
                 &global_variables_map,
                 &best_direct,
-                &subst_best_info,
                 &mut shards,
             );
             (quote! { #last_run_field: TimeStamp, }, methods, last_run_field)
         })
         .collect_vecs();
 
-    let check_methods =
-        rules::codegen_check_methods(&ctx, &global_variables_map, &best_direct, &subst_best_info);
+    let check_methods = rules::codegen_check_methods(&ctx, &global_variables_map, &best_direct);
 
     let table_rels: Vec<(usize, RelationId, &RelationData)> = theory
         .relations
@@ -393,9 +386,9 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         &best_direct,
         &named_ruleset_last_run_fields,
         &init_strings,
-        &agg_state.force_sync_idents,
+        &agg_state.ctrl_idents,
         &agg_state.resets,
-        &best_state.needs_sync_idents,
+        &best_state.state_idents,
         &best_state.resets,
         &mut shards,
     );
@@ -554,6 +547,11 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     let cp_containers_restore = (!theory.containers.is_empty()).then(|| quote! { self.uf.containers = cp.containers; });
     let theory_cp_ty = format_ident!("{theory_ty}Checkpoint");
 
+    let emit_checkpoints = theory.features.checkpoints;
+    let emit_explanations = theory.features.explanations;
+    let emit_match_cap = theory.features.match_cap;
+    let emit_stats = theory.features.stats;
+
     let uf_union_methods: Vec<TokenStream> = uf_ident
         .iter()
         .zip(&uf_col_ty)
@@ -579,31 +577,56 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                     quote! { self.#ident.union(ra, rb) },
                 )
             };
-            quote! {
-                #[inline]
-                pub fn #union_rule(&mut self, a: #col_ty, b: #col_ty, label: &'static str) -> #col_ty {
-                    let ra = #find_a;
-                    let rb = #find_b;
-                    if ra != rb {
-                        if let Some(ex) = &mut self.explain {
-                            ex.record_union(#ty_name, #inner_a, #inner_b, RawReason::Rule(label.to_owned()));
+            if emit_explanations {
+                quote! {
+                    #[inline]
+                    pub fn #union_rule(&mut self, a: #col_ty, b: #col_ty, label: &'static str) -> #col_ty {
+                        let ra = #find_a;
+                        let rb = #find_b;
+                        if ra != rb {
+                            if let Some(ex) = &mut self.explain {
+                                ex.record_union(#ty_name, #inner_a, #inner_b, RawReason::Rule(label.to_owned()));
+                            }
+                            #do_union
+                        } else {
+                            ra
                         }
-                        #do_union
-                    } else {
-                        ra
+                    }
+                    #[inline]
+                    pub fn #union_explicit(&mut self, a: #col_ty, b: #col_ty, label: &'static str) -> #col_ty {
+                        let ra = #find_a;
+                        let rb = #find_b;
+                        if ra != rb {
+                            if let Some(ex) = &mut self.explain {
+                                ex.record_union(#ty_name, #inner_a, #inner_b, RawReason::Explicit(label.to_owned()));
+                            }
+                            #do_union
+                        } else {
+                            ra
+                        }
                     }
                 }
-                #[inline]
-                pub fn #union_explicit(&mut self, a: #col_ty, b: #col_ty, label: &'static str) -> #col_ty {
-                    let ra = #find_a;
-                    let rb = #find_b;
-                    if ra != rb {
-                        if let Some(ex) = &mut self.explain {
-                            ex.record_union(#ty_name, #inner_a, #inner_b, RawReason::Explicit(label.to_owned()));
+            } else {
+                quote! {
+                    #[inline]
+                    pub fn #union_rule(&mut self, a: #col_ty, b: #col_ty, _label: &'static str) -> #col_ty {
+                        let ra = #find_a;
+                        let rb = #find_b;
+                        if ra != rb {
+                            #do_union
+                        } else {
+                            ra
                         }
-                        #do_union
-                    } else {
-                        ra
+                    }
+                    #[inline]
+                    pub fn #union_explicit(&mut self, a: #col_ty, b: #col_ty, _label: &'static str) -> #col_ty {
+                        let ra = #find_a;
+                        let rb = #find_b;
+                        if ra != rb {
+                            #do_union
+                        } else {
+                            ra
+                        }
                     }
                 }
             }
@@ -675,9 +698,221 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     let best_fields = &best_state.fields;
     let best_cp_field_decls = &best_state.cp_field_decls;
     let best_cp_captures = &best_state.cp_captures;
+    let best_cp_pushes = &best_state.cp_pushes;
     let best_cp_commits = &best_state.cp_commits;
     let best_cp_restores = &best_state.cp_restores;
     let best_enode_methods = &best_state.methods;
+
+    let uf_explain_field = emit_explanations.then(|| {
+        quote! {
+            #serde_skip_attr
+            pub explain: Option<ExplainForest>,
+        }
+    });
+    let uf_explain_clear = emit_explanations.then(|| {
+        quote! {
+            if let Some(ex) = &mut self.explain {
+                ex.clear();
+            }
+        }
+    });
+    let uf_cp_methods = emit_checkpoints.then(|| {
+        let ex_cp = emit_explanations.then(|| {
+            quote! {
+                if let Some(ex) = &mut self.explain {
+                    ex.checkpoint();
+                }
+            }
+        });
+        let ex_commit = emit_explanations.then(|| {
+            quote! {
+                if let Some(ex) = &mut self.explain {
+                    ex.commit_checkpoint();
+                }
+            }
+        });
+        let ex_rollback = emit_explanations.then(|| {
+            quote! {
+                if let Some(ex) = &mut self.explain {
+                    ex.rollback();
+                }
+            }
+        });
+        quote! {
+            fn checkpoint(&mut self) {
+                #(self.#uf_ident.checkpoint();)*
+                #ex_cp
+            }
+            fn commit_checkpoint(&mut self) {
+                #(self.#uf_ident.commit_checkpoint();)*
+                #ex_commit
+            }
+            fn rollback(&mut self) {
+                #(self.#uf_ident.rollback();)*
+                #ex_rollback
+            }
+        }
+    });
+
+    let theory_cp_struct = emit_checkpoints.then(|| {
+        quote! {
+            #[allow(dead_code, unreachable_pub, unnameable_types)]
+            #[derive(Clone, Debug)]
+            struct #theory_cp_ty {
+                latest_timestamp: TimeStamp,
+                last_run: TimeStamp,
+                #(#named_ruleset_last_run_fields: TimeStamp,)*
+                strings_len: usize,
+                #cp_slots_field
+                #cp_containers_decl
+                #(#cp_global_decls)*
+                #(#agg_cp_field_decls)*
+                #(#best_cp_field_decls)*
+                populated_mask: [u64; #num_mask_words],
+                needs_clear_mask: [u64; #num_mask_words],
+            }
+        }
+    });
+
+    let stats_field = emit_stats.then(|| {
+        quote! {
+            #serde_skip_attr
+            pub stats: runtime::TheoryStats,
+        }
+    });
+    let stats_clear_new = emit_stats.then(|| {
+        quote! {
+            if runtime::STATS_ENABLED {
+                theory.stats.clear();
+            }
+        }
+    });
+    let stats_method = emit_stats.then(|| {
+        quote! {
+            pub fn stats(&self) -> &runtime::TheoryStats { &self.stats }
+        }
+    });
+    let match_cap_fields = emit_match_cap.then(|| {
+        quote! {
+            #serde_skip_attr
+            match_cap: usize,
+            #serde_skip_attr
+            match_count: usize,
+        }
+    });
+    let match_cap_rollback = emit_match_cap.then(|| {
+        quote! {
+            self.match_cap = 0;
+            self.match_count = 0;
+        }
+    });
+    let cp_stack_field = emit_checkpoints.then(|| {
+        quote! {
+            #serde_skip_attr
+            cp_stack: Vec<#theory_cp_ty>,
+        }
+    });
+    let snap_clear_cp_stack = emit_checkpoints.then(|| quote! { snap.cp_stack.clear(); });
+    let restore_clear_cp_stack = emit_checkpoints.then(|| quote! { snapshot.cp_stack.clear(); });
+    let checkpoint_methods = emit_checkpoints.then(|| {
+        quote! {
+            /// Push an `O(1)` undo-log checkpoint. Subsequent speculative mutations can be
+            /// reverted in `O(Δ)` time with [`Self::rollback`] or kept with [`Self::commit_checkpoint`].
+            #[allow(dead_code, unreachable_pub)]
+            #[inline(never)]
+            pub fn checkpoint(&mut self) {
+                let cp_ts = self.latest_timestamp;
+                self.cp_stack.push(#theory_cp_ty {
+                    latest_timestamp: self.latest_timestamp,
+                    last_run: self.last_run,
+                    #(#named_ruleset_last_run_fields: self.#named_ruleset_last_run_fields,)*
+                    strings_len: self.strings.checkpoint(),
+                    #cp_slots_capture
+                    #cp_containers_capture
+                    #(#cp_global_fields: self.#cp_global_fields.clone(),)*
+                    #(#agg_cp_captures)*
+                    #(#best_cp_captures)*
+                    populated_mask: self.populated_mask,
+                    needs_clear_mask: self.needs_clear_mask,
+                });
+                self.uf.checkpoint();
+                #(self.#stored_relations.checkpoint(cp_ts);)*
+                #(#best_cp_pushes)*
+            }
+            /// Discard the most recent checkpoint, keeping all changes made since it.
+            #[allow(dead_code, unreachable_pub)]
+            #[inline(never)]
+            pub fn commit_checkpoint(&mut self) {
+                if self.cp_stack.pop().is_none() {
+                    return;
+                }
+                self.uf.commit_checkpoint();
+                #(self.#stored_relations.commit_checkpoint();)*
+                #(#best_cp_commits)*
+            }
+            /// Roll back all mutations performed since the most recent [`Self::checkpoint`]
+            /// in `O(Δ)` time. Returns `false` if no checkpoint is active.
+            #[allow(dead_code, unreachable_pub)]
+            #[inline(never)]
+            pub fn rollback(&mut self) -> bool {
+                let Some(cp) = self.cp_stack.pop() else {
+                    return false;
+                };
+                self.delta.clear();
+                self.uf.rollback();
+                #cp_slots_restore
+                #cp_containers_restore
+                #(self.#stored_relations.rollback(&self.uf);)*
+                self.strings.rollback(cp.strings_len);
+                #(self.#cp_global_fields = cp.#cp_global_fields;)*
+                self.latest_timestamp = cp.latest_timestamp;
+                self.last_run = cp.last_run;
+                #(self.#named_ruleset_last_run_fields = cp.#named_ruleset_last_run_fields;)*
+                #(#agg_cp_restores)*
+                #(#best_cp_restores)*
+                self.populated_mask = cp.populated_mask;
+                self.needs_clear_mask = cp.needs_clear_mask;
+                #match_cap_rollback
+                true
+            }
+        }
+    });
+    let new_with_explanations_method = emit_explanations.then(|| {
+        quote! {
+            #[allow(clippy::let_and_return, unused_mut)]
+            pub fn new_with_explanations(#ctx_param_sole) -> Self {
+                let mut theory = Self::default();
+                theory.uf.explain = Some(ExplainForest::new());
+                #(let _ = theory.strings.intern_str(#init_strings);)*
+                theory.init(#ctx_arg_sole);
+                #stats_clear_new
+                theory
+            }
+        }
+    });
+    let explain_api_methods = emit_explanations.then(|| {
+        quote! {
+            pub fn enable_explanations(&mut self) {
+                if self.uf.explain.is_none() {
+                    self.uf.explain = Some(ExplainForest::new());
+                }
+            }
+            #[must_use]
+            pub fn explanations_enabled(&self) -> bool {
+                self.uf.explain.is_some()
+            }
+            #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
+            #[must_use]
+            pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
+                let ex = self.uf.explain.as_ref()?;
+                match (a.into(), b.into()) {
+                    #(#explain_match_arms)*
+                    #[allow(unreachable_patterns)]
+                    _ => None,
+                }
+            }
+        }
+    });
 
     quote! {
         use oatlog::runtime::{self, *};
@@ -697,8 +932,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #(#uf_fields)*
             #slots_field
             pub containers: Containers,
-            #serde_skip_attr
-            pub explain: Option<ExplainForest>,
+            #uf_explain_field
         }
         #[allow(unreachable_pub, dead_code)]
         impl Unification {
@@ -706,13 +940,9 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 #(self.#uf_ident.clear();)*
                 #clear_slots
                 self.containers.clear();
-                if let Some(ex) = &mut self.explain {
-                    ex.clear();
-                }
+                #uf_explain_clear
             }
-            fn checkpoint(&mut self) { #(self.#uf_ident.checkpoint();)* }
-            fn commit_checkpoint(&mut self) { #(self.#uf_ident.commit_checkpoint();)* }
-            fn rollback(&mut self) { #(self.#uf_ident.rollback();)* }
+            #uf_cp_methods
             fn num_uprooted(&mut self) -> usize {
                 let mut ret = 0;
                 #(ret += self.#uf_ident.num_uprooted();)*
@@ -731,21 +961,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             #(#uf_union_methods)*
         }
 
-        #[allow(dead_code, unreachable_pub, unnameable_types)]
-        #[derive(Clone, Debug)]
-        struct #theory_cp_ty {
-            latest_timestamp: TimeStamp,
-            last_run: TimeStamp,
-            #(#named_ruleset_last_run_fields: TimeStamp,)*
-            strings_len: usize,
-            #cp_slots_field
-            #cp_containers_decl
-            #(#cp_global_decls)*
-            #(#agg_cp_field_decls)*
-            #(#best_cp_field_decls)*
-            populated_mask: [u64; #num_mask_words],
-            needs_clear_mask: [u64; #num_mask_words],
-        }
+        #theory_cp_struct
 
         #[allow(unreachable_pub, unnameable_types)]
         #[derive(Clone, Debug, Default)]
@@ -754,8 +970,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             pub latest_timestamp: TimeStamp,
             last_run: TimeStamp,
             #(#named_ruleset_fields)*
-            #serde_skip_attr
-            pub stats: runtime::TheoryStats,
+            #stats_field
             pub delta: #theory_delta_ty,
             pub uf: Unification,
             pub strings: StringIntern,
@@ -765,16 +980,12 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             needs_clear_mask: [u64; #num_mask_words],
             #(#agg_fields)*
             #(#best_fields)*
-            #serde_skip_attr
-            match_cap: usize,
-            #serde_skip_attr
-            match_count: usize,
-            #serde_skip_attr
-            cp_stack: Vec<#theory_cp_ty>,
+            #match_cap_fields
+            #cp_stack_field
             #serde_skip_attr
             snapshots: Vec<Self>,
         }
-        #[allow(unreachable_pub, clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+        #[allow(unreachable_pub, clippy::unwrap_used, clippy::panic, clippy::expect_used, clippy::same_name_method)]
         impl #theory_ty {
             #[allow(clippy::let_and_return, unused_mut, unused_variables)]
             #[inline(never)]
@@ -787,23 +998,11 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 let mut theory = Self::default();
                 #(let _ = theory.strings.intern_str(#init_strings);)*
                 theory.init(#ctx_arg_sole);
-                if runtime::STATS_ENABLED {
-                    theory.stats.clear();
-                }
+                #stats_clear_new
                 theory
             }
-            #[allow(clippy::let_and_return, unused_mut)]
-            pub fn new_with_explanations(#ctx_param_sole) -> Self {
-                let mut theory = Self::default();
-                theory.uf.explain = Some(ExplainForest::new());
-                #(let _ = theory.strings.intern_str(#init_strings);)*
-                theory.init(#ctx_arg_sole);
-                if runtime::STATS_ENABLED {
-                    theory.stats.clear();
-                }
-                theory
-            }
-            pub fn stats(&self) -> &runtime::TheoryStats { &self.stats }
+            #new_with_explanations_method
+            #stats_method
             pub fn intern_str(&mut self, s: &str) -> IString { self.strings.intern_str(s) }
             #[must_use]
             pub fn resolve_str(&self, id: IString) -> &str { self.strings.lookup(id) }
@@ -833,76 +1032,16 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             pub fn snapshot(&self) -> Self {
                 let mut snap = self.clone();
                 snap.snapshots.clear();
-                snap.cp_stack.clear();
+                #snap_clear_cp_stack
                 snap
             }
             #[inline(never)]
             pub fn restore(&mut self, mut snapshot: Self) {
                 snapshot.snapshots = std::mem::take(&mut self.snapshots);
-                snapshot.cp_stack.clear();
+                #restore_clear_cp_stack
                 *self = snapshot;
             }
-            /// Push an `O(1)` undo-log checkpoint. Subsequent speculative mutations can be
-            /// reverted in `O(Δ)` time with [`Self::rollback`] or kept with [`Self::commit_checkpoint`].
-            #[allow(dead_code, unreachable_pub)]
-            #[inline(never)]
-            pub fn checkpoint(&mut self) {
-                let cp_ts = self.latest_timestamp;
-                self.cp_stack.push(#theory_cp_ty {
-                    latest_timestamp: self.latest_timestamp,
-                    last_run: self.last_run,
-                    #(#named_ruleset_last_run_fields: self.#named_ruleset_last_run_fields,)*
-                    strings_len: self.strings.checkpoint(),
-                    #cp_slots_capture
-                    #cp_containers_capture
-                    #(#cp_global_fields: self.#cp_global_fields.clone(),)*
-                    #(#agg_cp_captures)*
-                    #(#best_cp_captures)*
-                    populated_mask: self.populated_mask,
-                    needs_clear_mask: self.needs_clear_mask,
-                });
-                self.uf.checkpoint();
-                #(self.#stored_relations.checkpoint(cp_ts);)*
-            }
-            /// Discard the most recent checkpoint, keeping all changes made since it.
-            #[allow(dead_code, unreachable_pub)]
-            #[inline(never)]
-            pub fn commit_checkpoint(&mut self) {
-                if self.cp_stack.pop().is_none() {
-                    return;
-                }
-                if self.cp_stack.is_empty() {
-                    #(#best_cp_commits)*
-                }
-                self.uf.commit_checkpoint();
-                #(self.#stored_relations.commit_checkpoint();)*
-            }
-            /// Roll back all mutations performed since the most recent [`Self::checkpoint`]
-            /// in `O(Δ)` time. Returns `false` if no checkpoint is active.
-            #[allow(dead_code, unreachable_pub)]
-            #[inline(never)]
-            pub fn rollback(&mut self) -> bool {
-                let Some(cp) = self.cp_stack.pop() else {
-                    return false;
-                };
-                self.delta.clear();
-                self.uf.rollback();
-                #cp_slots_restore
-                #cp_containers_restore
-                #(self.#stored_relations.rollback(&self.uf);)*
-                self.strings.rollback(cp.strings_len);
-                #(self.#cp_global_fields = cp.#cp_global_fields;)*
-                self.latest_timestamp = cp.latest_timestamp;
-                self.last_run = cp.last_run;
-                #(self.#named_ruleset_last_run_fields = cp.#named_ruleset_last_run_fields;)*
-                #(#agg_cp_restores)*
-                #(#best_cp_restores)*
-                self.populated_mask = cp.populated_mask;
-                self.needs_clear_mask = cp.needs_clear_mask;
-                self.match_cap = 0;
-                self.match_count = 0;
-                true
-            }
+            #checkpoint_methods
             #default_ruleset_methods
             #(#inline_theory_methods)*
             #(#named_ruleset_methods)*
@@ -985,25 +1124,7 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 self.serialize(&mut serialized_egraph);
                 runtime::extract_many_dag_with_cost(serialized_egraph.into_iter(), targets, cost_fn)
             }
-            pub fn enable_explanations(&mut self) {
-                if self.uf.explain.is_none() {
-                    self.uf.explain = Some(ExplainForest::new());
-                }
-            }
-            #[must_use]
-            pub fn explanations_enabled(&self) -> bool {
-                self.uf.explain.is_some()
-            }
-            #[allow(unreachable_code, unused_variables, clippy::match_same_arms)]
-            #[must_use]
-            pub fn explain(&self, a: impl Into<Eclass>, b: impl Into<Eclass>) -> Option<Explanation> {
-                let ex = self.uf.explain.as_ref()?;
-                match (a.into(), b.into()) {
-                    #(#explain_match_arms)*
-                    #[allow(unreachable_patterns)]
-                    _ => None,
-                }
-            }
+            #explain_api_methods
             pub fn emit_graphviz(&self) -> String {
                 let mut serialized_egraph = Vec::new();
                 self.serialize(&mut serialized_egraph);

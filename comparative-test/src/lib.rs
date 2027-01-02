@@ -40,7 +40,7 @@ fn compare_egglog_oatlog(
     let mut any_mismatch = false;
     let mismatch_msgs: String = oatlog_counts
         .into_iter()
-        .filter(|(relation, count)| (*count != egglog_counts[*relation]))
+        .filter(|(relation, count)| *count != egglog_counts[*relation])
         .map(|(relation, count)| {
             any_mismatch = true;
             format!(
@@ -73,8 +73,10 @@ macro_rules! comparative_test {
 
         std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/..")).unwrap();
 
-        oatlog::compile_egraph_strict!($egglog_source_literal);
-        let mut theory = Theory::new();
+        mod __theory {
+            oatlog::compile_egraph_strict!($egglog_source_literal);
+        }
+        let mut theory = __theory::Theory::new();
 
         let mut egglog = egglog::EGraph::default();
         for msg in egglog
@@ -260,17 +262,20 @@ egglog_test!(allcorrect, antiunify, expect![[r#"
 // MODIFIED TO REMOVE PANIC ACTION, PUSH, POP
 egglog_test!(does_panic, array, expect![""], r#"(include "comparative-test/egglog-testsuite/array.egg")"#);// needs panic (does not use vec)
 // MODIFIED TO REMOVE PUSH POP
-egglog_test!(mismatched, bdd, expect![[r#"
-    ITE: 20 (egglog) != 21 (oatlog)
-    bddand: 24 (egglog) != 26 (oatlog)
-    bddnot: 7 (egglog) != 9 (oatlog)
-    bddor: 17 (egglog) != 19 (oatlog)
-    bddxor: 16 (egglog) != 20 (oatlog)
-"#]], r#"(include "comparative-test/egglog-testsuite/bdd.egg")"#);// primitive functions
+egglog_test!(allcorrect, bdd, expect![[r#"
+    FalseConst: 1
+    ITE: 21
+    TrueConst: 1
+    bddand: 26
+    bddnot: 7
+    bddor: 23
+    bddxor: 20
+"#]], r#"(include "comparative-test/egglog-testsuite/bdd.egg")"#);
 // MODIFIED TO REMOVE CHECK, OoO declarations
 egglog_test!(allcorrect, before_proofs, expect![[r#"
     Add: 32
     Const: 2
+    Sub: 0
     Var: 1
 "#]], r#"(include "comparative-test/egglog-testsuite/before-proofs.egg")"#); // REASON: clear transient not performed on check, so globals have not affected the database yet.
 egglog_test!(nogenerate, bignum, expect![[r#"
@@ -292,30 +297,27 @@ egglog_test!(allcorrect, birewrite, expect![[r#"
     Lit: 6
 "#]], r#"(include "comparative-test/egglog-testsuite/birewrite.egg")"#);
 egglog_test!(zrocorrect, bitwise, expect![], r#"(include "comparative-test/egglog-testsuite/bitwise.egg")"#);
-egglog_test!(allcorrect, bool_, expect![[r#"
-    F: 1
-    R: 1
-"#]], r#"(include "comparative-test/egglog-testsuite/bool.egg")"#);// bool not implemented
-egglog_test!(nogenerate, calc, expect![[r#"
-    comparative-test/egglog-testsuite/calc.egg: not implemented yet
-    ( push )
+egglog_test!(nogenerate, bool_, expect![[r#"
+    comparative-test/egglog-testsuite/bool.egg: function call bool-< is not defined
+    bool-<
 
-    comparative-test/egglog-testsuite/calc.egg: while parsing this toplevel expression
-    ( push )
+    comparative-test/egglog-testsuite/bool.egg: while parsing this toplevel expression
+    ( check ( = ( bool-< 1 2 ) true ) )
 
-    comparative-test/egglog-testsuite/calc.egg: while reading comparative-test/egglog-testsuite/calc.egg
-    ( include "comparative-test/egglog-testsuite/calc.egg" )
+    comparative-test/egglog-testsuite/bool.egg: while reading comparative-test/egglog-testsuite/bool.egg
+    ( include "comparative-test/egglog-testsuite/bool.egg" )
 
     toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/calc.egg" )
+    ( include "comparative-test/egglog-testsuite/bool.egg" )
 
-"#]], r#"(include "comparative-test/egglog-testsuite/calc.egg")"#);// push/pop
+"#]], r#"(include "comparative-test/egglog-testsuite/bool.egg")"#);// bool-< not implemented in check
+egglog_test!(nogenerate, calc, expect!["PANIC: assertion failed: var_map[a].is_none_or(|a_mapped| a_mapped == b)"], r#"(include "comparative-test/egglog-testsuite/calc.egg")"#);// push/pop
 egglog_test!(nogenerate, combinators, expect![[r#"
-    comparative-test/egglog-testsuite/combinators.egg: No function named CVar can be used here with input ["i64"] and output "?"
-    CVar
+    comparative-test/egglog-testsuite/combinators.egg: not implemented
+    ( query-extract ( Comb test ) )
 
     comparative-test/egglog-testsuite/combinators.egg: while parsing this toplevel expression
-    ( rewrite ( CAbs v1 ( CVar v2 ) ) ( CApp K ( CVar v2 ) ) :when ( ( != v1 v2 ) ) )
+    ( query-extract ( Comb test ) )
 
     comparative-test/egglog-testsuite/combinators.egg: while reading comparative-test/egglog-testsuite/combinators.egg
     ( include "comparative-test/egglog-testsuite/combinators.egg" )
@@ -325,11 +327,11 @@ egglog_test!(nogenerate, combinators, expect![[r#"
 
 "#]], r#"(include "comparative-test/egglog-testsuite/combinators.egg")"#);// !=
 egglog_test!(nogenerate, combined_nested, expect![[r#"
-    comparative-test/egglog-testsuite/combined-nested.egg: will not implement, this only makes sense for an interpreter
-    ( unstable-combined-ruleset rules1and2 myrules1 myrules2 )
+    comparative-test/egglog-testsuite/combined-nested.egg: rule premise must contain at least one table relation or global
+    ( rule ( ) ( ( number 1 ) ) :ruleset myrules1 )
 
     comparative-test/egglog-testsuite/combined-nested.egg: while parsing this toplevel expression
-    ( unstable-combined-ruleset rules1and2 myrules1 myrules2 )
+    ( rule ( ) ( ( number 1 ) ) :ruleset myrules1 )
 
     comparative-test/egglog-testsuite/combined-nested.egg: while reading comparative-test/egglog-testsuite/combined-nested.egg
     ( include "comparative-test/egglog-testsuite/combined-nested.egg" )
@@ -339,11 +341,14 @@ egglog_test!(nogenerate, combined_nested, expect![[r#"
 
 "#]], r#"(include "comparative-test/egglog-testsuite/combined-nested.egg")"#);// needs unstable-combine-ruleset (won't implement)
 egglog_test!(nogenerate, container_rebuild, expect![[r#"
-    comparative-test/egglog-testsuite/container-rebuild.egg: not implemented yet
-    ( push )
+    comparative-test/egglog-testsuite/container-rebuild.egg: type Math already defined
+    Math
+
+    comparative-test/egglog-testsuite/container-rebuild.egg: type Math originally defined here
+    Math
 
     comparative-test/egglog-testsuite/container-rebuild.egg: while parsing this toplevel expression
-    ( push )
+    ( datatype Math ( Num i64 ) )
 
     comparative-test/egglog-testsuite/container-rebuild.egg: while reading comparative-test/egglog-testsuite/container-rebuild.egg
     ( include "comparative-test/egglog-testsuite/container-rebuild.egg" )
@@ -353,11 +358,11 @@ egglog_test!(nogenerate, container_rebuild, expect![[r#"
 
 "#]], r#"(include "comparative-test/egglog-testsuite/container-rebuild.egg")"#);// needs push/pop
 egglog_test!(nogenerate, cyk, expect![[r#"
-    comparative-test/egglog-testsuite/cyk.egg: not implemented yet
-    ( push )
+    comparative-test/egglog-testsuite/cyk.egg: not implemented
+    ( query-extract test1 )
 
     comparative-test/egglog-testsuite/cyk.egg: while parsing this toplevel expression
-    ( push )
+    ( query-extract test1 )
 
     comparative-test/egglog-testsuite/cyk.egg: while reading comparative-test/egglog-testsuite/cyk.egg
     ( include "comparative-test/egglog-testsuite/cyk.egg" )
@@ -380,40 +385,20 @@ egglog_test!(nogenerate, cykjson, expect![[r#"
     ( include "comparative-test/egglog-testsuite/cykjson.egg" )
 
 "#]], r#"(include "comparative-test/egglog-testsuite/cykjson.egg")"#);// needs primitive functions
-egglog_test!(nogenerate, datatypes, expect![[r#"
-    comparative-test/egglog-testsuite/datatypes.egg: TODO: forward declarations
-    ( datatype* ( Math ( Add Math Math ) ( Sum MathVec ) ( B Bool ) ) ( sort MathVec ( Vec Math ) ) ( Bool ( True ) ( False ) ) )
-
-    comparative-test/egglog-testsuite/datatypes.egg: while parsing this toplevel expression
-    ( datatype* ( Math ( Add Math Math ) ( Sum MathVec ) ( B Bool ) ) ( sort MathVec ( Vec Math ) ) ( Bool ( True ) ( False ) ) )
-
-    comparative-test/egglog-testsuite/datatypes.egg: while reading comparative-test/egglog-testsuite/datatypes.egg
-    ( include "comparative-test/egglog-testsuite/datatypes.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/datatypes.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/datatypes.egg")"#);//needs datatype*
-egglog_test!(nogenerate, delete, expect![[r#"
-    comparative-test/egglog-testsuite/delete.egg: not implemented yet
-    ( set ( foo 1 ) 7 )
-
-    comparative-test/egglog-testsuite/delete.egg: while parsing this toplevel expression
-    ( set ( foo 1 ) 7 )
-
-    comparative-test/egglog-testsuite/delete.egg: while reading comparative-test/egglog-testsuite/delete.egg
-    ( include "comparative-test/egglog-testsuite/delete.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/delete.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/delete.egg")"#);//needs delete
+egglog_test!(allcorrect, datatypes, expect![[r#"
+    Add: 1
+    B: 2
+    False: 1
+    Sum: 1
+    True: 1
+"#]], r#"(include "comparative-test/egglog-testsuite/datatypes.egg")"#);
+egglog_test!(zrocorrect, delete, expect![], r#"(include "comparative-test/egglog-testsuite/delete.egg")"#);
 egglog_test!(nogenerate, eggcc_extraction, expect![[r#"
-    comparative-test/egglog-testsuite/eggcc-extraction.egg: collections are not supported yet: ("Vec", [Var("Operand")])
-    ( sort VecOperandBase ( Vec Operand ) )
+    comparative-test/egglog-testsuite/eggcc-extraction.egg: function call bool-< is not defined
+    bool-<
 
     comparative-test/egglog-testsuite/eggcc-extraction.egg: while parsing this toplevel expression
-    ( sort VecOperandBase ( Vec Operand ) )
+    ( rewrite ( blt output_type ( Node ( PureOp ( Const ty2 ( const ) ( Num n1 ) ) ) ) ( Node ( PureOp ( Const ty3 ( const ) ( Num n2 ) ) ) ) ) ( Const output_type ( const ) ( Bool ( bool-< n1 n2 ) ) ) )
 
     comparative-test/egglog-testsuite/eggcc-extraction.egg: while reading comparative-test/egglog-testsuite/eggcc-extraction.egg
     ( include "comparative-test/egglog-testsuite/eggcc-extraction.egg" )
@@ -429,8 +414,8 @@ egglog_test!(allcorrect, eqsat_basic, expect![[r#"
     Var: 1
 "#]], r#"(include "comparative-test/egglog-testsuite/eqsat-basic.egg")"#);// needs primitive functions
 egglog_test!(nogenerate, eqsat_basic_multiset, expect![[r#"
-    comparative-test/egglog-testsuite/eqsat-basic-multiset.egg: TODO: forward declarations
-    ( datatype* ( Math ( Num i64 ) ( Var String ) ( Add Math Math ) ( Mul Math Math ) ( Product MathMultiSet ) ( Sum MathMultiSet ) ) ( sort MathToMath ( UnstableFn ( Math ) Math ) ) ( sort MathMultiSet ( MultiSet Math ) ) )
+    comparative-test/egglog-testsuite/eqsat-basic-multiset.egg: unsupported container sort `UnstableFn` (expected Vec, Set, or Map)
+    UnstableFn
 
     comparative-test/egglog-testsuite/eqsat-basic-multiset.egg: while parsing this toplevel expression
     ( datatype* ( Math ( Num i64 ) ( Var String ) ( Add Math Math ) ( Mul Math Math ) ( Product MathMultiSet ) ( Sum MathMultiSet ) ) ( sort MathToMath ( UnstableFn ( Math ) Math ) ) ( sort MathMultiSet ( MultiSet Math ) ) )
@@ -451,21 +436,24 @@ egglog_test!(allcorrect, eqsolve, expect![[r#"
     Num: 14
     Var: 3
 "#]], r#"(include "comparative-test/egglog-testsuite/eqsolve.egg")"#, limit=5);//primitive functions
-egglog_test!(zrocorrect, f64, expect![], r#"(include "comparative-test/egglog-testsuite/f64.egg")"#);
-egglog_test!(nogenerate, fail_wrong_assertion, expect![[r#"
-    comparative-test/egglog-testsuite/fail_wrong_assertion.egg: not implemented yet
-    ( set ( f 1 ) 4 )
+egglog_test!(nogenerate, f64, expect![[r#"
+    comparative-test/egglog-testsuite/f64.egg: No function named ^ can be used here with input ["f64", "f64"] and output "f64"
+    ^
 
-    comparative-test/egglog-testsuite/fail_wrong_assertion.egg: while parsing this toplevel expression
-    ( set ( f 1 ) 4 )
+    comparative-test/egglog-testsuite/f64.egg: while parsing this toplevel expression
+    ( check ( = ( ^ 9.0 2.5 ) 243.0 ) )
 
-    comparative-test/egglog-testsuite/fail_wrong_assertion.egg: while reading comparative-test/egglog-testsuite/fail_wrong_assertion.egg
-    ( include "comparative-test/egglog-testsuite/fail_wrong_assertion.egg" )
+    comparative-test/egglog-testsuite/f64.egg: while reading comparative-test/egglog-testsuite/f64.egg
+    ( include "comparative-test/egglog-testsuite/f64.egg" )
 
     toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/fail_wrong_assertion.egg" )
+    ( include "comparative-test/egglog-testsuite/f64.egg" )
 
-"#]], r#"(include "comparative-test/egglog-testsuite/fail_wrong_assertion.egg")"#);//primtive functions
+"#]], r#"(include "comparative-test/egglog-testsuite/f64.egg")"#);// f64 ^ not implemented in check
+egglog_test!(allcorrect, fail_wrong_assertion, expect![[r#"
+    f: 0
+    g: 2
+"#]], r#"(include "comparative-test/egglog-testsuite/fail_wrong_assertion.egg")"#);
 // MODIFIED TO REMOVE EXTRACT
 egglog_test!(zrocorrect, fibonacci_demand, expect![""], r#"(include "comparative-test/egglog-testsuite/fibonacci-demand.egg")"#);//function call + is not defined
 // MODIFIED TO REMOVE TOPLEVEL ACTION
@@ -474,11 +462,11 @@ egglog_test!(allcorrect, fibonacci, expect![[r#"
     fib: 11
 "#]], r#"(include "comparative-test/egglog-testsuite/fibonacci.egg")"#);//primitive functions
 egglog_test!(nogenerate, fusion, expect![[r#"
-    comparative-test/egglog-testsuite/fusion.egg: collections are not supported yet: ("Set", [Var("Var")])
-    ( sort StringSet ( Set Var ) )
+    comparative-test/egglog-testsuite/fusion.egg: not implemented
+    ( query-extract ( freer expr ) )
 
     comparative-test/egglog-testsuite/fusion.egg: while parsing this toplevel expression
-    ( sort StringSet ( Set Var ) )
+    ( query-extract ( freer expr ) )
 
     comparative-test/egglog-testsuite/fusion.egg: while reading comparative-test/egglog-testsuite/fusion.egg
     ( include "comparative-test/egglog-testsuite/fusion.egg" )
@@ -515,7 +503,20 @@ egglog_test!(nogenerate, herbie_tutorial, expect![[r#"
     ( include "comparative-test/egglog-testsuite/herbie-tutorial.egg" )
 
 "#]], r#"(include "comparative-test/egglog-testsuite/herbie-tutorial.egg")"#);// needs big-rational numbers
-egglog_test!(zrocorrect, i64, expect![], r#"(include "comparative-test/egglog-testsuite/i64.egg")"#);
+egglog_test!(nogenerate, i64, expect![[r#"
+    comparative-test/egglog-testsuite/i64.egg: function call to-string is not defined
+    to-string
+
+    comparative-test/egglog-testsuite/i64.egg: while parsing this toplevel expression
+    ( check ( = ( to-string 20 ) "20" ) )
+
+    comparative-test/egglog-testsuite/i64.egg: while reading comparative-test/egglog-testsuite/i64.egg
+    ( include "comparative-test/egglog-testsuite/i64.egg" )
+
+    toplevel: while parsing this toplevel expression
+    ( include "comparative-test/egglog-testsuite/i64.egg" )
+
+"#]], r#"(include "comparative-test/egglog-testsuite/i64.egg")"#);// to-string not implemented in check
 egglog_test!(allcorrect, include, expect![[r#"
     edge: 3
     path: 6
@@ -540,27 +541,19 @@ egglog_test!(allcorrect, integer_math, expect![[r#"
     is-not-zero: 5
 "#]], r#"(include "comparative-test/egglog-testsuite/integer_math.egg")"#, limit=5);// needs !=
 // MODIFIED TO REMOVE TOPLEVEL ACTION, extract
-egglog_test!(nogenerate, intersection, expect![[r#"
-    comparative-test/egglog-testsuite/intersection.egg: not implemented yet
-    ( union ( f a1 ) fb1 )
-
-    comparative-test/egglog-testsuite/intersection.egg: while parsing this toplevel expression
-    ( union ( f a1 ) fb1 )
-
-    comparative-test/egglog-testsuite/intersection.egg: while reading comparative-test/egglog-testsuite/intersection.egg
-    ( include "comparative-test/egglog-testsuite/intersection.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/intersection.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/intersection.egg")"#);// needs query-extract
+egglog_test!(allcorrect, intersection, expect![[r#"
+    Init: 1
+    Var: 6
+    f: 11
+    intersect: 5
+"#]], r#"(include "comparative-test/egglog-testsuite/intersection.egg")"#);
 // -----------------------------------
 egglog_test!(nogenerate, interval, expect![[r#"
-    comparative-test/egglog-testsuite/interval.egg: not implemented yet
-    ( set ( lo x ) -10 )
+    comparative-test/egglog-testsuite/interval.egg: not implemented
+    ( query-extract ( lo e ) )
 
     comparative-test/egglog-testsuite/interval.egg: while parsing this toplevel expression
-    ( set ( lo x ) -10 )
+    ( query-extract ( lo e ) )
 
     comparative-test/egglog-testsuite/interval.egg: while reading comparative-test/egglog-testsuite/interval.egg
     ( include "comparative-test/egglog-testsuite/interval.egg" )
@@ -577,26 +570,13 @@ egglog_test!(allcorrect, knapsack, expect![[r#"
     NilConst: 1
     Num: 17
 "#]], r#"(include "comparative-test/egglog-testsuite/knapsack.egg")"#);// needs primitive functions
-egglog_test!(nogenerate, lambda, expect![[r#"
-    comparative-test/egglog-testsuite/lambda.egg: collections are not supported yet: ("Set", [Var("VarType")])
-    ( sort StringSet ( Set VarType ) )
-
-    comparative-test/egglog-testsuite/lambda.egg: while parsing this toplevel expression
-    ( sort StringSet ( Set VarType ) )
-
-    comparative-test/egglog-testsuite/lambda.egg: while reading comparative-test/egglog-testsuite/lambda.egg
-    ( include "comparative-test/egglog-testsuite/lambda.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/lambda.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/lambda.egg")"#);//needs sets
+egglog_test!(does_panic, lambda, expect!["index out of bounds: the len is 0 but the index is 0"], r#"(include "comparative-test/egglog-testsuite/lambda.egg")"#);
 egglog_test!(nogenerate, levenshtein_distance, expect![[r#"
-    comparative-test/egglog-testsuite/levenshtein-distance.egg: No function named != can be used here with input ["String", "String"] and output "?"
-    !=
+    comparative-test/egglog-testsuite/levenshtein-distance.egg: will not implement, this only makes sense for an interpreter
+    ( extract ( Unwrap Test1 ) )
 
     comparative-test/egglog-testsuite/levenshtein-distance.egg: while parsing this toplevel expression
-    ( rule ( ( = f ( EditDist ( Cons head1 rest1 ) ( Cons head2 rest2 ) ) ) ( != head1 head2 ) ) ( ( union ( EditDist ( Cons head1 rest1 ) ( Cons head2 rest2 ) ) ( Add ( Num 1 ) ( Min ( EditDist rest1 rest2 ) ( EditDist ( Cons head1 rest1 ) rest2 ) ( EditDist rest1 ( Cons head2 rest2 ) ) ) ) ) ) )
+    ( extract ( Unwrap Test1 ) )
 
     comparative-test/egglog-testsuite/levenshtein-distance.egg: while reading comparative-test/egglog-testsuite/levenshtein-distance.egg
     ( include "comparative-test/egglog-testsuite/levenshtein-distance.egg" )
@@ -605,26 +585,22 @@ egglog_test!(nogenerate, levenshtein_distance, expect![[r#"
     ( include "comparative-test/egglog-testsuite/levenshtein-distance.egg" )
 
 "#]], r#"(include "comparative-test/egglog-testsuite/levenshtein-distance.egg")"#);// needs primitive functions
-egglog_test!(nogenerate, list, expect![[r#"
-    comparative-test/egglog-testsuite/list.egg: not implemented yet
-    ( run-schedule ( saturate ( run list ) ) )
-
-    comparative-test/egglog-testsuite/list.egg: while parsing this toplevel expression
-    ( run-schedule ( saturate ( run list ) ) )
-
-    comparative-test/egglog-testsuite/list.egg: while reading comparative-test/egglog-testsuite/list.egg
-    ( include "comparative-test/egglog-testsuite/list.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/list.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/list.egg")"#);// primitive functions
+egglog_test!(allcorrect, list, expect![[r#"
+    Cons: 7
+    Nil: 1
+    list-append: 3
+    list-get: 3
+    list-get-demand: 3
+    list-length: 4
+    list-length-demand: 4
+    list-set: 2
+"#]], r#"(include "comparative-test/egglog-testsuite/list.egg")"#);
 egglog_test!(nogenerate, looking_up_global, expect![[r#"
-    comparative-test/egglog-testsuite/looking_up_global.egg: not implemented yet
-    ( set ( f ) 0 )
+    comparative-test/egglog-testsuite/looking_up_global.egg: `fail` is only supported for `(check ...)` statements
+    ( let y ( g ) )
 
     comparative-test/egglog-testsuite/looking_up_global.egg: while parsing this toplevel expression
-    ( set ( f ) 0 )
+    ( fail ( let y ( g ) ) )
 
     comparative-test/egglog-testsuite/looking_up_global.egg: while reading comparative-test/egglog-testsuite/looking_up_global.egg
     ( include "comparative-test/egglog-testsuite/looking_up_global.egg" )
@@ -636,11 +612,11 @@ egglog_test!(nogenerate, looking_up_global, expect![[r#"
 egglog_test!(zrocorrect, looking_up_nonconstructor_in_rewrite_good, expect![], r#"(include "comparative-test/egglog-testsuite/looking_up_nonconstructor_in_rewrite_good.egg" )"#);//primitive functions
 
 egglog_test!(nogenerate, map, expect![[r#"
-    comparative-test/egglog-testsuite/map.egg: collections are not supported yet: ("Map", [Var("i64"), Var("String")])
-    ( sort MyMap ( Map i64 String ) )
+    comparative-test/egglog-testsuite/map.egg: not implemented
+    ( query-extract my_map2 )
 
     comparative-test/egglog-testsuite/map.egg: while parsing this toplevel expression
-    ( sort MyMap ( Map i64 String ) )
+    ( query-extract my_map2 )
 
     comparative-test/egglog-testsuite/map.egg: while reading comparative-test/egglog-testsuite/map.egg
     ( include "comparative-test/egglog-testsuite/map.egg" )
@@ -650,11 +626,11 @@ egglog_test!(nogenerate, map, expect![[r#"
 
 "#]], r#"(include "comparative-test/egglog-testsuite/map.egg")"#);// needs map collections
 egglog_test!(nogenerate, math, expect![[r#"
-    comparative-test/egglog-testsuite/math.egg: No function named != can be used here with input ["String", "String"] and output "?"
-    !=
+    comparative-test/egglog-testsuite/math.egg: not implemented
+    ( query-extract start-expr2 )
 
     comparative-test/egglog-testsuite/math.egg: while parsing this toplevel expression
-    ( rule ( ( is-const-or-distinct-var-demand v w ) ( = v ( Var vv ) ) ( = w ( Var vw ) ) ( != vv vw ) ) ( ( is-const-or-distinct-var v w ) ) )
+    ( query-extract start-expr2 )
 
     comparative-test/egglog-testsuite/math.egg: while reading comparative-test/egglog-testsuite/math.egg
     ( include "comparative-test/egglog-testsuite/math.egg" )
@@ -678,34 +654,11 @@ egglog_test!(allcorrect, math_microbenchmark, expect![[r#"
     Sub: 35
     Var: 3
 "#]], r#"(include "comparative-test/egglog-testsuite/math-microbenchmark.egg")"#, limit = 5);
-egglog_test!(nogenerate, matrix, expect![[r#"
-    comparative-test/egglog-testsuite/matrix.egg: not implemented yet
-    ( union ( nrows A ) n )
-
-    comparative-test/egglog-testsuite/matrix.egg: while parsing this toplevel expression
-    ( union ( nrows A ) n )
-
-    comparative-test/egglog-testsuite/matrix.egg: while reading comparative-test/egglog-testsuite/matrix.egg
-    ( include "comparative-test/egglog-testsuite/matrix.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/matrix.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/matrix.egg")"#);// needs primitive functions
-egglog_test!(nogenerate, merge_during_rebuild, expect![[r#"
-    comparative-test/egglog-testsuite/merge-during-rebuild.egg: not implemented yet
-    ( set ( distance x y ) 1 )
-
-    comparative-test/egglog-testsuite/merge-during-rebuild.egg: while parsing this toplevel expression
-    ( set ( distance x y ) 1 )
-
-    comparative-test/egglog-testsuite/merge-during-rebuild.egg: while reading comparative-test/egglog-testsuite/merge-during-rebuild.egg
-    ( include "comparative-test/egglog-testsuite/merge-during-rebuild.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/merge-during-rebuild.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/merge-during-rebuild.egg")"#);// needs merge
+egglog_test!(does_panic, matrix, expect!["Global variables should have been desugared"], r#"(include "comparative-test/egglog-testsuite/matrix.egg")"#);
+egglog_test!(allcorrect, merge_during_rebuild, expect![[r#"
+    Node: 4
+    distance: 1
+"#]], r#"(include "comparative-test/egglog-testsuite/merge-during-rebuild.egg")"#);
 egglog_test!(nogenerate, merge_read, expect![[r#"
     comparative-test/egglog-testsuite/merge_read.egg: lattice computations must only take 2 arguments
     ( foo )
@@ -721,11 +674,11 @@ egglog_test!(nogenerate, merge_read, expect![[r#"
 
 "#]], r#"(include "comparative-test/egglog-testsuite/merge_read.egg")"#);// proc macro paniced
 egglog_test!(nogenerate, merge_saturates, expect![[r#"
-    comparative-test/egglog-testsuite/merge-saturates.egg: not implemented yet
-    ( set ( foo ) 0 )
+    comparative-test/egglog-testsuite/merge-saturates.egg: type Unit is not defined
+    Unit
 
     comparative-test/egglog-testsuite/merge-saturates.egg: while parsing this toplevel expression
-    ( set ( foo ) 0 )
+    ( function const ( Unit ) i64 :no-merge )
 
     comparative-test/egglog-testsuite/merge-saturates.egg: while reading comparative-test/egglog-testsuite/merge-saturates.egg
     ( include "comparative-test/egglog-testsuite/merge-saturates.egg" )
@@ -735,8 +688,8 @@ egglog_test!(nogenerate, merge_saturates, expect![[r#"
 
 "#]], r#"(include "comparative-test/egglog-testsuite/merge-saturates.egg")"#);// merge
 egglog_test!(nogenerate, multiset, expect![[r#"
-    comparative-test/egglog-testsuite/multiset.egg: collections are not supported yet: ("UnstableFn", [Call("Math", []), Var("Math")])
-    ( sort MathToMath ( UnstableFn ( Math ) Math ) )
+    comparative-test/egglog-testsuite/multiset.egg: unsupported container sort `UnstableFn` (expected Vec, Set, or Map)
+    UnstableFn
 
     comparative-test/egglog-testsuite/multiset.egg: while parsing this toplevel expression
     ( sort MathToMath ( UnstableFn ( Math ) Math ) )
@@ -748,20 +701,10 @@ egglog_test!(nogenerate, multiset, expect![[r#"
     ( include "comparative-test/egglog-testsuite/multiset.egg" )
 
 "#]], r#"(include "comparative-test/egglog-testsuite/multiset.egg")"#);// parse error?
-egglog_test!(nogenerate, name_resolution, expect![[r#"
-    comparative-test/egglog-testsuite/name-resolution.egg: not implemented yet
-    ( union b c )
-
-    comparative-test/egglog-testsuite/name-resolution.egg: while parsing this toplevel expression
-    ( union b c )
-
-    comparative-test/egglog-testsuite/name-resolution.egg: while reading comparative-test/egglog-testsuite/name-resolution.egg
-    ( include "comparative-test/egglog-testsuite/name-resolution.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/name-resolution.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/name-resolution.egg")"#);//panic support
+egglog_test!(allcorrect, name_resolution, expect![[r#"
+    Add: 2
+    Num: 5
+"#]], r#"(include "comparative-test/egglog-testsuite/name-resolution.egg")"#);
 egglog_test!(allcorrect, path, expect![[r#"
     edge: 3
     path: 6
@@ -772,20 +715,11 @@ egglog_test!(allcorrect, pathproof, expect![[r#"
     edge: 3
     path: 9
 "#]], r#"(include "comparative-test/egglog-testsuite/pathproof.egg")"#);// something is wrong with the permutation
-egglog_test!(nogenerate, path_union, expect![[r#"
-    comparative-test/egglog-testsuite/path-union.egg: not implemented yet
-    ( union ( mk 3 ) ( mk 5 ) )
-
-    comparative-test/egglog-testsuite/path-union.egg: while parsing this toplevel expression
-    ( union ( mk 3 ) ( mk 5 ) )
-
-    comparative-test/egglog-testsuite/path-union.egg: while reading comparative-test/egglog-testsuite/path-union.egg
-    ( include "comparative-test/egglog-testsuite/path-union.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/path-union.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/path-union.egg")"#); // REASON: missing union top-level action.
+egglog_test!(allcorrect, path_union, expect![[r#"
+    edge: 3
+    mk: 5
+    path: 6
+"#]], r#"(include "comparative-test/egglog-testsuite/path-union.egg")"#);
 egglog_test!(does_panic, points_to, expect!["Global variables should have been desugared"], r#"(include "comparative-test/egglog-testsuite/points-to.egg")"#);
 egglog_test!(zrocorrect, primitives, expect![], r#"(include "comparative-test/egglog-testsuite/primitives.egg")"#);
 egglog_test!(nogenerate, prims, expect![[r#"
@@ -802,20 +736,9 @@ egglog_test!(nogenerate, prims, expect![[r#"
     ( include "comparative-test/egglog-testsuite/prims.egg" )
 
 "#]], r#"(include "comparative-test/egglog-testsuite/prims.egg")"#);//merge
-egglog_test!(nogenerate, push_pop, expect![[r#"
-    comparative-test/egglog-testsuite/push-pop.egg: not implemented yet
-    ( set ( foo ) 1 )
-
-    comparative-test/egglog-testsuite/push-pop.egg: while parsing this toplevel expression
-    ( set ( foo ) 1 )
-
-    comparative-test/egglog-testsuite/push-pop.egg: while reading comparative-test/egglog-testsuite/push-pop.egg
-    ( include "comparative-test/egglog-testsuite/push-pop.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/push-pop.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/push-pop.egg")"#);//push, pop, merge
+egglog_test!(allcorrect, push_pop, expect![[r#"
+    foo: 1
+"#]], r#"(include "comparative-test/egglog-testsuite/push-pop.egg")"#);
 egglog_test!(nogenerate, rat_pow_eval, expect![[r#"
     comparative-test/egglog-testsuite/rat-pow-eval.egg: function bigrat is not defined
     bigrat
@@ -830,40 +753,21 @@ egglog_test!(nogenerate, rat_pow_eval, expect![[r#"
     ( include "comparative-test/egglog-testsuite/rat-pow-eval.egg" )
 
 "#]], r#"(include "comparative-test/egglog-testsuite/rat-pow-eval.egg")"#);// rational
-egglog_test!(nogenerate, repro_define, expect![[r#"
-    comparative-test/egglog-testsuite/repro-define.egg: not implemented yet
-    ( union two ( S ( S ( S Zero ) ) ) )
-
-    comparative-test/egglog-testsuite/repro-define.egg: while parsing this toplevel expression
-    ( union two ( S ( S ( S Zero ) ) ) )
-
-    comparative-test/egglog-testsuite/repro-define.egg: while reading comparative-test/egglog-testsuite/repro-define.egg
-    ( include "comparative-test/egglog-testsuite/repro-define.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/repro-define.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/repro-define.egg")"#); // REASON: missing toplevel union
-egglog_test!(nogenerate, repro_desugar_143, expect![[r#"
-    comparative-test/egglog-testsuite/repro-desugar-143.egg: not implemented yet
-    ( set ( f 0 ) 0 )
-
-    comparative-test/egglog-testsuite/repro-desugar-143.egg: while parsing this toplevel expression
-    ( set ( f 0 ) 0 )
-
-    comparative-test/egglog-testsuite/repro-desugar-143.egg: while reading comparative-test/egglog-testsuite/repro-desugar-143.egg
-    ( include "comparative-test/egglog-testsuite/repro-desugar-143.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/repro-desugar-143.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/repro-desugar-143.egg")"#);// primitive function
+egglog_test!(allcorrect, repro_define, expect![[r#"
+    S: 3
+    ZeroConst: 1
+"#]], r#"(include "comparative-test/egglog-testsuite/repro-define.egg")"#);
+egglog_test!(allcorrect, repro_desugar_143, expect![[r#"
+    Num: 56
+    f: 51
+    fib: 32
+"#]], r#"(include "comparative-test/egglog-testsuite/repro-desugar-143.egg")"#);
 egglog_test!(nogenerate, repro_empty_query, expect![[r#"
-    comparative-test/egglog-testsuite/repro-empty-query.egg: not implemented yet
-    ( set ( foo ) 10 )
+    comparative-test/egglog-testsuite/repro-empty-query.egg: rule premise must contain at least one table relation or global
+    ( rule ( ) ( ( set ( foo ) 4 ) ) )
 
     comparative-test/egglog-testsuite/repro-empty-query.egg: while parsing this toplevel expression
-    ( set ( foo ) 10 )
+    ( rule ( ) ( ( set ( foo ) 4 ) ) )
 
     comparative-test/egglog-testsuite/repro-empty-query.egg: while reading comparative-test/egglog-testsuite/repro-empty-query.egg
     ( include "comparative-test/egglog-testsuite/repro-empty-query.egg" )
@@ -872,80 +776,36 @@ egglog_test!(nogenerate, repro_empty_query, expect![[r#"
     ( include "comparative-test/egglog-testsuite/repro-empty-query.egg" )
 
 "#]], r#"(include "comparative-test/egglog-testsuite/repro-empty-query.egg")"#);// merge
-egglog_test!(nogenerate, repro_equal_constant2, expect![[r#"
-    comparative-test/egglog-testsuite/repro-equal-constant2.egg: not implemented yet
-    ( set ( foo ) 10 )
-
-    comparative-test/egglog-testsuite/repro-equal-constant2.egg: while parsing this toplevel expression
-    ( set ( foo ) 10 )
-
-    comparative-test/egglog-testsuite/repro-equal-constant2.egg: while reading comparative-test/egglog-testsuite/repro-equal-constant2.egg
-    ( include "comparative-test/egglog-testsuite/repro-equal-constant2.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/repro-equal-constant2.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/repro-equal-constant2.egg")"#);// merge
-egglog_test!(nogenerate, repro_equal_constant, expect![[r#"
-    comparative-test/egglog-testsuite/repro-equal-constant.egg: not implemented yet
-    ( set ( foo ) 10 )
-
-    comparative-test/egglog-testsuite/repro-equal-constant.egg: while parsing this toplevel expression
-    ( set ( foo ) 10 )
-
-    comparative-test/egglog-testsuite/repro-equal-constant.egg: while reading comparative-test/egglog-testsuite/repro-equal-constant.egg
-    ( include "comparative-test/egglog-testsuite/repro-equal-constant.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/repro-equal-constant.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/repro-equal-constant.egg")"#);// merge
-egglog_test!(nogenerate, repro_noteqbug, expect![[r#"
-    comparative-test/egglog-testsuite/repro-noteqbug.egg: not implemented yet
-    ( union ( R 1 ) ( R 2 ) )
-
-    comparative-test/egglog-testsuite/repro-noteqbug.egg: while parsing this toplevel expression
-    ( union ( R 1 ) ( R 2 ) )
-
-    comparative-test/egglog-testsuite/repro-noteqbug.egg: while reading comparative-test/egglog-testsuite/repro-noteqbug.egg
-    ( include "comparative-test/egglog-testsuite/repro-noteqbug.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/repro-noteqbug.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/repro-noteqbug.egg")"#); // REASON: toplevel union
-egglog_test!(nogenerate, repro_primitive_query, expect![[r#"
-    comparative-test/egglog-testsuite/repro-primitive-query.egg: panic not implemented
-    ( panic "should not have matched" )
-
-    comparative-test/egglog-testsuite/repro-primitive-query.egg: while parsing this toplevel expression
-    ( rule ( ( Num ?a ) ( Num ?b ) ( = ( + ?a ?b ) 5 ) ) ( ( panic "should not have matched" ) ) )
-
-    comparative-test/egglog-testsuite/repro-primitive-query.egg: while reading comparative-test/egglog-testsuite/repro-primitive-query.egg
-    ( include "comparative-test/egglog-testsuite/repro-primitive-query.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/repro-primitive-query.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/repro-primitive-query.egg")"#);// impl panic
+egglog_test!(allcorrect, repro_equal_constant2, expect![[r#"
+    foo: 1
+"#]], r#"(include "comparative-test/egglog-testsuite/repro-equal-constant2.egg")"#);
+egglog_test!(allcorrect, repro_equal_constant, expect![[r#"
+    foo: 1
+"#]], r#"(include "comparative-test/egglog-testsuite/repro-equal-constant.egg")"#);
+egglog_test!(allcorrect, repro_noteqbug, expect![[r#"
+    R: 2
+"#]], r#"(include "comparative-test/egglog-testsuite/repro-noteqbug.egg")"#);
+egglog_test!(allcorrect, repro_primitive_query, expect![[r#"
+    Num: 2
+"#]], r#"(include "comparative-test/egglog-testsuite/repro-primitive-query.egg")"#);
 egglog_test!(allcorrect, repro_querybug2, expect![[r#"
     Num: 1
     OtherNum: 1
 "#]], r#"(include "comparative-test/egglog-testsuite/repro-querybug2.egg")"#);// type error
-egglog_test!(nogenerate, repro_querybug3, expect![[r#"
-    comparative-test/egglog-testsuite/repro-querybug3.egg: collections are not supported yet: ("Set", [Var("VarT")])
-    ( sort StringSet ( Set VarT ) )
-
-    comparative-test/egglog-testsuite/repro-querybug3.egg: while parsing this toplevel expression
-    ( sort StringSet ( Set VarT ) )
-
-    comparative-test/egglog-testsuite/repro-querybug3.egg: while reading comparative-test/egglog-testsuite/repro-querybug3.egg
-    ( include "comparative-test/egglog-testsuite/repro-querybug3.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/repro-querybug3.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/repro-querybug3.egg")"#);// set primitive
+egglog_test!(allcorrect, repro_querybug3, expect![[r#"
+    Add: 1
+    App: 1
+    CaseSplit: 1
+    Cons: 0
+    Lam: 3
+    Let: 0
+    Nil: 0
+    Num: 1
+    V: 3
+    Var: 3
+    freer: 5
+    sum: 1
+"#]], r#"(include "comparative-test/egglog-testsuite/repro-querybug3.egg")"#);
 egglog_test!(allcorrect, repro_querybug4, expect![[r#"
     Num: 1
     OtherNum: 1
@@ -955,27 +815,16 @@ egglog_test!(allcorrect, repro_querybug, expect![[r#"
     EmptyConst: 1
     eq: 2
 "#]], r#"(include "comparative-test/egglog-testsuite/repro-querybug.egg")"#);// codegen syntax error
-egglog_test!(nogenerate, repro_should_saturate, expect![[r#"
-    comparative-test/egglog-testsuite/repro-should-saturate.egg: not implemented yet
-    ( set ( MyMap ) 1 )
-
-    comparative-test/egglog-testsuite/repro-should-saturate.egg: while parsing this toplevel expression
-    ( set ( MyMap ) 1 )
-
-    comparative-test/egglog-testsuite/repro-should-saturate.egg: while reading comparative-test/egglog-testsuite/repro-should-saturate.egg
-    ( include "comparative-test/egglog-testsuite/repro-should-saturate.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/repro-should-saturate.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/repro-should-saturate.egg")"#);// merge
+egglog_test!(allcorrect, repro_should_saturate, expect![[r#"
+    MyMap: 1
+"#]], r#"(include "comparative-test/egglog-testsuite/repro-should-saturate.egg")"#);
 egglog_test!(does_panic, repro_silly_panic, expect!["Global variables should have been desugared"], r#"(include "comparative-test/egglog-testsuite/repro-silly-panic.egg")"#);// fails internal assertions
 egglog_test!(nogenerate, repro_typechecking_schedule, expect![[r#"
-    comparative-test/egglog-testsuite/repro-typechecking-schedule.egg: not implemented yet
-    ( run-schedule ( seq ( run :until ( = a 1 ) ) ( run :until ( = a "s" ) ) ) )
+    comparative-test/egglog-testsuite/repro-typechecking-schedule.egg: rule premise must contain at least one table relation or global
+    ( rule ( ) ( ) )
 
     comparative-test/egglog-testsuite/repro-typechecking-schedule.egg: while parsing this toplevel expression
-    ( run-schedule ( seq ( run :until ( = a 1 ) ) ( run :until ( = a "s" ) ) ) )
+    ( rule ( ) ( ) )
 
     comparative-test/egglog-testsuite/repro-typechecking-schedule.egg: while reading comparative-test/egglog-testsuite/repro-typechecking-schedule.egg
     ( include "comparative-test/egglog-testsuite/repro-typechecking-schedule.egg" )
@@ -985,56 +834,74 @@ egglog_test!(nogenerate, repro_typechecking_schedule, expect![[r#"
 
 "#]], r#"(include "comparative-test/egglog-testsuite/repro-typechecking-schedule.egg")"#);// index OOB
 egglog_test!(allcorrect, repro_unsound, expect![[r#"
+    Acos: 0
     Add: 1
+    And: 0
+    Asin: 0
+    Atan: 0
+    Atan2: 0
+    Cbrt: 0
+    Ceil: 0
+    Cos: 0
+    Cosh: 0
     Div: 8654
+    E: 0
+    Eq: 0
     Exp: 2
     Expm1: 2
+    FALSE: 0
+    Fabs: 0
+    Floor: 0
     Fma: 416
+    Greater: 0
+    GreaterEq: 0
+    Hypot: 0
+    INFINITY: 0
     If: 1
+    Less: 0
+    LessEq: 0
+    Log: 0
+    Log1p: 0
     Mul: 2811
     Neg: 186
+    Not: 0
     NotEq: 1
     Num: 3
+    Or: 0
+    PI: 0
+    Pow: 0
+    Round: 0
+    Sin: 0
+    Sinh: 0
+    Sqrt: 0
     Sub: 8580
+    TRUE: 0
+    Tan: 0
+    Tanh: 0
     Type: 1
     Var: 1
     universe: 2
 "#]], r#"(include "comparative-test/egglog-testsuite/repro-unsound.egg")"#, limit = 0);
 egglog_test!(allcorrect, repro_unsound_htutorial, expect![[r#"
     Add: 1
+    Div: 0
+    Mul: 0
+    Num: 0
     Var: 3
 "#]], r#"(include "comparative-test/egglog-testsuite/repro-unsound-htutorial.egg")"#);
-egglog_test!(nogenerate, repro_vec_unequal, expect![[r#"
-    comparative-test/egglog-testsuite/repro-vec-unequal.egg: collections are not supported yet: ("Vec", [Var("Math")])
-    ( sort MathVec ( Vec Math ) )
-
-    comparative-test/egglog-testsuite/repro-vec-unequal.egg: while parsing this toplevel expression
-    ( sort MathVec ( Vec Math ) )
-
-    comparative-test/egglog-testsuite/repro-vec-unequal.egg: while reading comparative-test/egglog-testsuite/repro-vec-unequal.egg
-    ( include "comparative-test/egglog-testsuite/repro-vec-unequal.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/repro-vec-unequal.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/repro-vec-unequal.egg")"#);//needs vec
-egglog_test!(nogenerate, resolution, expect![[r#"
-    comparative-test/egglog-testsuite/resolution.egg: not implemented yet
-    ( union ( negate False ) True )
-
-    comparative-test/egglog-testsuite/resolution.egg: while parsing this toplevel expression
-    ( union ( negate False ) True )
-
-    comparative-test/egglog-testsuite/resolution.egg: while reading comparative-test/egglog-testsuite/resolution.egg
-    ( include "comparative-test/egglog-testsuite/resolution.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/resolution.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/resolution.egg")"#);// type error(bool)
+egglog_test!(allcorrect, repro_vec_unequal, expect![[r#"
+    Num: 2
+"#]], r#"(include "comparative-test/egglog-testsuite/repro-vec-unequal.egg")"#);
+egglog_test!(allcorrect, resolution, expect![[r#"
+    FalseConst: 1
+    TrueConst: 1
+    myor: 3
+    negate: 2
+    p: 3
+"#]], r#"(include "comparative-test/egglog-testsuite/resolution.egg")"#);
 egglog_test!(nogenerate, rw_analysis, expect![[r#"
-    comparative-test/egglog-testsuite/rw-analysis.egg: lattice function is not a primitive function
-    ( merge-val old new )
+    comparative-test/egglog-testsuite/rw-analysis.egg: lattice function `merge-val` is not a primitive function
+    merge-val
 
     comparative-test/egglog-testsuite/rw-analysis.egg: while parsing this toplevel expression
     ( function const-prop ( Loc VarT ) Val :merge ( merge-val old new ) )
@@ -1046,26 +913,16 @@ egglog_test!(nogenerate, rw_analysis, expect![[r#"
     ( include "comparative-test/egglog-testsuite/rw-analysis.egg" )
 
 "#]], r#"(include "comparative-test/egglog-testsuite/rw-analysis.egg")"#);// !=
-egglog_test!(nogenerate, schedule_demo, expect![[r#"
-    comparative-test/egglog-testsuite/schedule-demo.egg: not implemented yet
-    ( run-schedule ( repeat 10 ( saturate step-right ) ( saturate step-left ) ) )
-
-    comparative-test/egglog-testsuite/schedule-demo.egg: while parsing this toplevel expression
-    ( run-schedule ( repeat 10 ( saturate step-right ) ( saturate step-left ) ) )
-
-    comparative-test/egglog-testsuite/schedule-demo.egg: while reading comparative-test/egglog-testsuite/schedule-demo.egg
-    ( include "comparative-test/egglog-testsuite/schedule-demo.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/schedule-demo.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/schedule-demo.egg")"#);//primitive functions
+egglog_test!(allcorrect, schedule_demo, expect![[r#"
+    left: 11
+    right: 10
+"#]], r#"(include "comparative-test/egglog-testsuite/schedule-demo.egg")"#);
 egglog_test!(nogenerate, set, expect![[r#"
-    comparative-test/egglog-testsuite/set.egg: collections are not supported yet: ("Set", [Var("i64")])
-    ( sort ISetBase ( Set i64 ) )
+    comparative-test/egglog-testsuite/set.egg: function call set-get is not defined
+    set-get
 
     comparative-test/egglog-testsuite/set.egg: while parsing this toplevel expression
-    ( sort ISetBase ( Set i64 ) )
+    ( check ( = 1 ( set-get ( set-of 1 -1 2 4 1 ) 0 ) ) )
 
     comparative-test/egglog-testsuite/set.egg: while reading comparative-test/egglog-testsuite/set.egg
     ( include "comparative-test/egglog-testsuite/set.egg" )
@@ -1075,11 +932,11 @@ egglog_test!(nogenerate, set, expect![[r#"
 
 "#]], r#"(include "comparative-test/egglog-testsuite/set.egg")"#);// set-length primitive function
 egglog_test!(nogenerate, set_sort_function, expect![[r#"
-    comparative-test/egglog-testsuite/set_sort_function.egg: not implemented yet
-    ( set ( bar ) ( baz ) )
+    comparative-test/egglog-testsuite/set_sort_function.egg: `fail` is only supported for `(check ...)` statements
+    ( set ( bar ) ( quux ) )
 
     comparative-test/egglog-testsuite/set_sort_function.egg: while parsing this toplevel expression
-    ( set ( bar ) ( baz ) )
+    ( fail ( set ( bar ) ( quux ) ) )
 
     comparative-test/egglog-testsuite/set_sort_function.egg: while reading comparative-test/egglog-testsuite/set_sort_function.egg
     ( include "comparative-test/egglog-testsuite/set_sort_function.egg" )
@@ -1088,21 +945,24 @@ egglog_test!(nogenerate, set_sort_function, expect![[r#"
     ( include "comparative-test/egglog-testsuite/set_sort_function.egg" )
 
 "#]], r#"(include "comparative-test/egglog-testsuite/set_sort_function.egg")"#); // REASON: function unit -> value not supported properly.
-egglog_test!(nogenerate, stratified, expect![[r#"
-    comparative-test/egglog-testsuite/stratified.egg: not implemented yet
-    ( run path-rules 1 )
+egglog_test!(allcorrect, stratified, expect![[r#"
+    edge: 4
+    path: 7
+"#]], r#"(include "comparative-test/egglog-testsuite/stratified.egg")"#);
+egglog_test!(nogenerate, string, expect![[r#"
+    comparative-test/egglog-testsuite/string.egg: No function named + can be used here with input ["String", "String", "String"] and output "String"
+    +
 
-    comparative-test/egglog-testsuite/stratified.egg: while parsing this toplevel expression
-    ( run path-rules 1 )
+    comparative-test/egglog-testsuite/string.egg: while parsing this toplevel expression
+    ( check ( = ( + "a" "bc" "de" ) "abcde" ) )
 
-    comparative-test/egglog-testsuite/stratified.egg: while reading comparative-test/egglog-testsuite/stratified.egg
-    ( include "comparative-test/egglog-testsuite/stratified.egg" )
+    comparative-test/egglog-testsuite/string.egg: while reading comparative-test/egglog-testsuite/string.egg
+    ( include "comparative-test/egglog-testsuite/string.egg" )
 
     toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/stratified.egg" )
+    ( include "comparative-test/egglog-testsuite/string.egg" )
 
-"#]], r#"(include "comparative-test/egglog-testsuite/stratified.egg")"#);//running specific ruleset
-egglog_test!(zrocorrect, string, expect![], r#"(include "comparative-test/egglog-testsuite/string.egg")"#);
+"#]], r#"(include "comparative-test/egglog-testsuite/string.egg")"#);// variadic String + not implemented in check
 egglog_test!(nogenerate, string_quotes, expect![[r#"
     comparative-test/egglog-testsuite/string_quotes.egg: will not implement, this only makes sense for an interpreter
     ( input f "tests/string_quotes.csv" )
@@ -1118,11 +978,11 @@ egglog_test!(nogenerate, string_quotes, expect![[r#"
 
 "#]], r#"(include "comparative-test/egglog-testsuite/string_quotes.egg")"#);// input directive
 egglog_test!(nogenerate, subsume, expect![[r#"
-    comparative-test/egglog-testsuite/subsume.egg: subsume not implemented
-    ( rewrite ( Mul ( Num 3 ) x ) ( Add x ( Add x x ) ) :subsume )
+    comparative-test/egglog-testsuite/subsume.egg: will not implement, this only makes sense for an interpreter
+    ( extract x )
 
     comparative-test/egglog-testsuite/subsume.egg: while parsing this toplevel expression
-    ( rewrite ( Mul ( Num 3 ) x ) ( Add x ( Add x x ) ) :subsume )
+    ( extract x )
 
     comparative-test/egglog-testsuite/subsume.egg: while reading comparative-test/egglog-testsuite/subsume.egg
     ( include "comparative-test/egglog-testsuite/subsume.egg" )
@@ -1160,11 +1020,11 @@ egglog_test!(nogenerate, test_combined_steps, expect![[r#"
 
 "#]], r#"(include "comparative-test/egglog-testsuite/test-combined-steps.egg")"#);// primitive functions
 egglog_test!(nogenerate, towers_of_hanoi, expect![[r#"
-    comparative-test/egglog-testsuite/towers-of-hanoi.egg: not implemented yet
-    ( set ( Config ( Cons 1 ( Cons 2 ( Cons 3 e ) ) ) e e ) 0 )
+    comparative-test/egglog-testsuite/towers-of-hanoi.egg: not implemented
+    ( query-extract ( Config e e ( Cons 1 ( Cons 2 ( Cons 3 e ) ) ) ) )
 
     comparative-test/egglog-testsuite/towers-of-hanoi.egg: while parsing this toplevel expression
-    ( set ( Config ( Cons 1 ( Cons 2 ( Cons 3 e ) ) ) e e ) 0 )
+    ( query-extract ( Config e e ( Cons 1 ( Cons 2 ( Cons 3 e ) ) ) ) )
 
     comparative-test/egglog-testsuite/towers-of-hanoi.egg: while reading comparative-test/egglog-testsuite/towers-of-hanoi.egg
     ( include "comparative-test/egglog-testsuite/towers-of-hanoi.egg" )
@@ -1174,11 +1034,17 @@ egglog_test!(nogenerate, towers_of_hanoi, expect![[r#"
 
 "#]], r#"(include "comparative-test/egglog-testsuite/towers-of-hanoi.egg")"#);// merge
 egglog_test!(nogenerate, tricky_type_checking, expect![[r#"
-    comparative-test/egglog-testsuite/tricky-type-checking.egg: not implemented yet
-    ( push )
+    comparative-test/egglog-testsuite/tricky-type-checking.egg: ambigious call to R, with input ["i64"] and output "?"
+    R
+
+    comparative-test/egglog-testsuite/tricky-type-checking.egg: R defined here
+    R
+
+    comparative-test/egglog-testsuite/tricky-type-checking.egg: R defined here
+    R
 
     comparative-test/egglog-testsuite/tricky-type-checking.egg: while parsing this toplevel expression
-    ( push )
+    ( rule ( ( = x ( + y 1 ) ) ( = y 1 ) ) ( ( R x ) ) )
 
     comparative-test/egglog-testsuite/tricky-type-checking.egg: while reading comparative-test/egglog-testsuite/tricky-type-checking.egg
     ( include "comparative-test/egglog-testsuite/tricky-type-checking.egg" )
@@ -1188,11 +1054,11 @@ egglog_test!(nogenerate, tricky_type_checking, expect![[r#"
 
 "#]], r#"(include "comparative-test/egglog-testsuite/tricky-type-checking.egg")"#); // push/pop
 egglog_test!(nogenerate, typecheck, expect![[r#"
-    comparative-test/egglog-testsuite/typecheck.egg: No function named Cons can be used here with input ["i64", "?", "?"] and output "?"
-    Cons
+    comparative-test/egglog-testsuite/typecheck.egg: not implemented
+    ( query-extract t-id )
 
     comparative-test/egglog-testsuite/typecheck.egg: while parsing this toplevel expression
-    ( rewrite ( typeof ( Cons y ty ctx ) ( Var x ) ) ( typeof ctx ( Var x ) ) :when ( ( != x y ) ) )
+    ( query-extract t-id )
 
     comparative-test/egglog-testsuite/typecheck.egg: while reading comparative-test/egglog-testsuite/typecheck.egg
     ( include "comparative-test/egglog-testsuite/typecheck.egg" )
@@ -1201,34 +1067,8 @@ egglog_test!(nogenerate, typecheck, expect![[r#"
     ( include "comparative-test/egglog-testsuite/typecheck.egg" )
 
 "#]], r#"(include "comparative-test/egglog-testsuite/typecheck.egg")"#); // !=
-egglog_test!(nogenerate, type_constraints_tests, expect![[r#"
-    comparative-test/egglog-testsuite/type-constraints-tests.egg: collections are not supported yet: ("Vec", [Var("Operand")])
-    ( sort VecOperandBase ( Vec Operand ) )
-
-    comparative-test/egglog-testsuite/type-constraints-tests.egg: while parsing this toplevel expression
-    ( sort VecOperandBase ( Vec Operand ) )
-
-    comparative-test/egglog-testsuite/type-constraints-tests.egg: while reading comparative-test/egglog-testsuite/type-constraints-tests.egg
-    ( include "comparative-test/egglog-testsuite/type-constraints-tests.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/type-constraints-tests.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/type-constraints-tests.egg")"#); // impl vec
-egglog_test!(nogenerate, typeinfer, expect![[r#"
-    comparative-test/egglog-testsuite/typeinfer.egg: collections are not supported yet: ("Set", [Var("Ident")])
-    ( sort QuantifiedVs ( Set Ident ) )
-
-    comparative-test/egglog-testsuite/typeinfer.egg: while parsing this toplevel expression
-    ( sort QuantifiedVs ( Set Ident ) )
-
-    comparative-test/egglog-testsuite/typeinfer.egg: while reading comparative-test/egglog-testsuite/typeinfer.egg
-    ( include "comparative-test/egglog-testsuite/typeinfer.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/typeinfer.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/typeinfer.egg")"#);// primitive functions
+egglog_test!(zrocorrect, type_constraints_tests, expect![], r#"(include "comparative-test/egglog-testsuite/type-constraints-tests.egg")"#);
+egglog_test!(does_panic, typeinfer, expect!["unset global variable"], r#"(include "comparative-test/egglog-testsuite/typeinfer.egg")"#);
 egglog_test!(nogenerate, unification_points_to, expect![[r#"
     comparative-test/egglog-testsuite/unification-points-to.egg: not implemented
     ( query-extract :variants 100 ( AllocVar ( Expr "u" ) ) )
@@ -1251,8 +1091,8 @@ egglog_test!(nogenerate, unify, expect![[r#"
 
 "#]], r#"(include "comparative-test/egglog-testsuite/unify.egg")"#); // toplevel atom
 egglog_test!(nogenerate, unstable_fn, expect![[r#"
-    comparative-test/egglog-testsuite/unstable-fn.egg: collections are not supported yet: ("UnstableFn", [Call("Math", []), Var("Math")])
-    ( sort MathFn ( UnstableFn ( Math ) Math ) )
+    comparative-test/egglog-testsuite/unstable-fn.egg: unsupported container sort `UnstableFn` (expected Vec, Set, or Map)
+    UnstableFn
 
     comparative-test/egglog-testsuite/unstable-fn.egg: while parsing this toplevel expression
     ( sort MathFn ( UnstableFn ( Math ) Math ) )
@@ -1264,34 +1104,8 @@ egglog_test!(nogenerate, unstable_fn, expect![[r#"
     ( include "comparative-test/egglog-testsuite/unstable-fn.egg" )
 
 "#]], r#"(include "comparative-test/egglog-testsuite/unstable-fn.egg")"#);// primitive functions
-egglog_test!(nogenerate, until, expect![[r#"
-    comparative-test/egglog-testsuite/until.egg: not implemented yet
-    ( run 10000 :until ( = A8 I ) )
-
-    comparative-test/egglog-testsuite/until.egg: while parsing this toplevel expression
-    ( run 10000 :until ( = A8 I ) )
-
-    comparative-test/egglog-testsuite/until.egg: while reading comparative-test/egglog-testsuite/until.egg
-    ( include "comparative-test/egglog-testsuite/until.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/until.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/until.egg")"#); // run until
-egglog_test!(nogenerate, vec, expect![[r#"
-    comparative-test/egglog-testsuite/vec.egg: collections are not supported yet: ("Vec", [Var("i64")])
-    ( sort IVec ( Vec i64 ) )
-
-    comparative-test/egglog-testsuite/vec.egg: while parsing this toplevel expression
-    ( sort IVec ( Vec i64 ) )
-
-    comparative-test/egglog-testsuite/vec.egg: while reading comparative-test/egglog-testsuite/vec.egg
-    ( include "comparative-test/egglog-testsuite/vec.egg" )
-
-    toplevel: while parsing this toplevel expression
-    ( include "comparative-test/egglog-testsuite/vec.egg" )
-
-"#]], r#"(include "comparative-test/egglog-testsuite/vec.egg")"#); // collections
+egglog_test!(nogenerate, until, expect!["PANIC: assertion failed: var_map[a].is_none_or(|a_mapped| a_mapped == b)"], r#"(include "comparative-test/egglog-testsuite/until.egg")"#); // run until
+egglog_test!(zrocorrect, vec, expect![], r#"(include "comparative-test/egglog-testsuite/vec.egg")"#);
 }
 #[cfg(test)]
 mod additional {
@@ -1308,6 +1122,7 @@ egglog_test!(allcorrect, quadratic, expect![[r#"
     Sqrt: 1
     Sub: 2
     Var: 3
+    Zero: 0
 "#]], r#"
 (datatype Math
     (Mul Math Math)

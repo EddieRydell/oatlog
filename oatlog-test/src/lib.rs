@@ -942,8 +942,7 @@ mod test {
                 let e2 = t.get_num(2).unwrap();
                 let e3 = t.get_num(3).unwrap();
                 let live_id = t.get_live(e1).expect("live set");
-                let live_elems: Vec<i64> = t.get_int_set(live_id).iter().copied().collect();
-                assert_eq!(live_elems, vec![1, 2, 3]);
+                assert_eq!(t.get_int_set(live_id), &[1, 2, 3]);
 
                 // Before unioning e1 and e3, Call([e1, e2]) != Call([e3, e2])
                 let ev1 = t.intern_expr_vec([e1, e2]);
@@ -961,6 +960,8 @@ mod test {
                 let va = t.get_num(100).unwrap();
                 let vb = t.get_num(200).unwrap();
                 assert_ne!(t.find(va), t.find(vb));
+                let m_id = t.intern_expr_map([(e3, vb), (e1, va)]);
+                assert_eq!(t.get_expr_map(m_id).len(), 2);
 
                 // Now union e1 == e3 and canonicalize!
                 t.union(e1, e3);
@@ -975,10 +976,12 @@ mod test {
 
                 // 2. Symbolic Set shrunk from 2 elements to 1 and unified with singleton set!
                 assert_eq!(t.find(es), t.find(es_single));
-                assert_eq!(t.get_expr_set(es).len(), 1);
+                assert_eq!(t.get_expr_set(es), &[e1_r]);
 
                 // 3. Symbolic Map merged colliding keys e1 & e3 AND unified their symbolic values va == vb!
-                assert_eq!(t.find(va), t.find(vb));
+                let va_r = t.find(va);
+                assert_eq!(va_r, t.find(vb));
+                assert_eq!(t.get_expr_map(m_id), &[(e1_r, va_r)]);
 
                 // Primitive Rust intern/get API
                 let pv = t.intern_int_vec([4, 5, 6]);
@@ -995,8 +998,7 @@ mod test {
                 let mut restored: Theory =
                     serde_json::from_str(&json).expect("deserialize container Theory");
                 let live_id = restored.get_live(e1).expect("live set after serde");
-                let elems: Vec<i64> = restored.get_int_set(live_id).iter().copied().collect();
-                assert_eq!(elems, vec![1, 2, 3]);
+                assert_eq!(restored.get_int_set(live_id), &[1, 2, 3]);
             }
         }
 
@@ -1677,14 +1679,20 @@ mod test {
                             (Mul meta-mul)
                         ))
 
-                    (confluent Expr
-                        :analysis val-meta
-                        :on-insert (
-                            (Add simp-add-id -> id)
-                            (Add simp-add-const -> Num)
-                            (Mul simp-mul-id -> id)
-                            (Mul simp-mul-const -> Num)
-                        ))
+                    (ruleset simplify :confluent)
+
+                    (rule ((= t (Add a b)) (= ma (val-meta a)) (= mb (val-meta b)) (= r (simp-add-id a ma b mb)))
+                          ((union t r) (subsume (Add a b)))
+                          :ruleset simplify)
+                    (rule ((= t (Add a b)) (= ma (val-meta a)) (= mb (val-meta b)) (= c (simp-add-const ma mb)))
+                          ((union t (Num c)) (subsume (Add a b)))
+                          :ruleset simplify)
+                    (rule ((= t (Mul a b)) (= ma (val-meta a)) (= mb (val-meta b)) (= r (simp-mul-id a ma b mb)))
+                          ((union t r) (subsume (Mul a b)))
+                          :ruleset simplify)
+                    (rule ((= t (Mul a b)) (= ma (val-meta a)) (= mb (val-meta b)) (= c (simp-mul-const ma mb)))
+                          ((union t (Num c)) (subsume (Mul a b)))
+                          :ruleset simplify)
                 )
             );
 
@@ -1693,7 +1701,7 @@ mod test {
                 let mut t = Theory::new();
 
                 // Insert Mul(Add(Var(1), Num(0)), Num(1)) — must collapse to Var(1) in ONE canonicalize()
-                // with ZERO live rows in Add/Mul and ZERO secondary indexes!
+                // with ZERO live rows in Add/Mul!
                 let x = t.make_var(1);
                 let z = t.make_num(0);
                 let one = t.make_num(1);
@@ -1703,9 +1711,6 @@ mod test {
                 assert_eq!(t.find(p), t.find(x));
                 assert_eq!(t.add_.len(), 0);
                 assert_eq!(t.mul_.len(), 0);
-                // Because all rows in Add/Mul were subsumed before update_finalize, last_modified stays 0!
-                assert_eq!(t.add_.last_modified().0, 0);
-                assert_eq!(t.mul_.last_modified().0, 0);
 
                 // Now build Add(Var(2), Num(3)), then union Var(2) with Num(4) -> analysis tightens -> folds to Num(7)!
                 let y = t.make_var(2);
@@ -1717,7 +1722,7 @@ mod test {
                 let n4 = t.make_num(4);
                 t.union(y, n4);
                 assert!(t.canonicalize());
-                let n7 = t.get_num(7).expect("confluent hook folded 4 + 3 -> 7");
+                let n7 = t.get_num(7).expect("confluent rule folded 4 + 3 -> 7");
                 assert_eq!(t.find(sum), t.find(n7));
                 assert_eq!(t.add_.len(), 0);
             }
@@ -1746,8 +1751,7 @@ mod test {
 
                 (schedule run_and_clear
                     (saturate build)
-                    (saturate read_scratch)
-                    (clear Scratch tag-of))
+                    (saturate read_scratch))
             ));
 
             #[test]
@@ -1758,6 +1762,8 @@ mod test {
                 }
                 t.canonicalize();
                 t.run_run_and_clear();
+                t.release_scratch();
+                t.release_tag_of();
                 assert_eq!(t.kept_.len(), 16);
                 assert_eq!(t.scratch_.len(), 0);
                 assert_eq!(t.tag_of_.len(), 0);
@@ -1766,6 +1772,8 @@ mod test {
                 let e = t.make_num(99);
                 t.canonicalize();
                 t.run_run_and_clear();
+                t.release_scratch();
+                t.release_tag_of();
                 assert_eq!(t.kept_.len(), 17);
                 assert_eq!(t.scratch_.len(), 0);
                 assert_eq!(t.tag_of_.len(), 0);
@@ -2526,7 +2534,6 @@ mod test {
 
                 oatlog::compile_egraph_strict!(
                     (
-                        (no-budget)
                         (datatype Term :slotted
                             (Num i64 :cost 1)
                             (Var Slot :cost 1)
@@ -2640,7 +2647,6 @@ mod test {
 
             oatlog::compile_egraph_strict!(
                 (
-                    (no-budget)
                     (datatype Term :slotted
                         (Var Slot :cost 1)
                         (Num i64 :cost 1)
@@ -2786,7 +2792,6 @@ mod test {
 
             oatlog::compile_egraph_strict!(
                 (
-                    (no-budget)
                     (extern-context "CustomCtx")
                     (datatype Term :slotted
                         (Var Slot :cost 1)
@@ -2796,15 +2801,6 @@ mod test {
                         (Lam (bind Slot) Term :cost 4)
                     )
                     (best-enode Term)
-                    (relation SubstReq (Term Term Term))
-                    (relation SubstOut (Term Term Term Term))
-                    (ruleset do_subst)
-                    (ruleset custom_pass)
-                    (rule ((SubstReq r g val))
-                          ((let fast (subst-best-term r g val))
-                           (SubstOut r g val fast))
-                          :ruleset do_subst)
-                    (custom-rule "custom_double_nums" :ruleset custom_pass :triggers (Num))
                 )
             );
 
@@ -2822,30 +2818,38 @@ mod test {
                 let root = t.make_add(lam, seven);
                 t.canonicalize(&mut ctx);
 
-                // Custom rule fires once on Num, unions 7 -> 14, then early-skips on unchanged Num.
-                assert!(t.step_custom_pass(&mut ctx));
+                // Custom Rust helper gated on `t.num_.last_modified() > since`:
+                // fires once on Num, unions 7 -> 14, then early-skips on unchanged Num.
+                let mut since = TimeStamp(0);
+                let run_custom_pass = |t: &mut Theory, since: &mut TimeStamp, ctx: &mut CustomCtx| -> bool {
+                    if t.num_.last_modified() <= *since {
+                        return false;
+                    }
+                    let prev = *since;
+                    *since = t.num_.last_modified();
+                    custom_double_nums(t, prev, ctx);
+                    t.canonicalize(ctx)
+                };
+
+                assert!(run_custom_pass(&mut t, &mut since, &mut ctx));
                 assert_eq!(ctx.custom_calls, 1);
                 let fourteen = t.make_num(14);
                 t.canonicalize(&mut ctx);
                 assert_eq!(t.find(seven), t.find(fourteen));
                 // Step 1 inserted Num(14), so step 2 sees the new Num row and runs once more
                 // without changing anything; step 3 then early-skips without calling the fn!
-                assert!(!t.step_custom_pass(&mut ctx));
+                assert!(!run_custom_pass(&mut t, &mut since, &mut ctx));
                 assert_eq!(ctx.custom_calls, 2);
-                assert!(!t.step_custom_pass(&mut ctx));
+                assert!(!run_custom_pass(&mut t, &mut since, &mut ctx));
                 assert_eq!(ctx.custom_calls, 2);
 
-                // Declarative rule invokes `(subst-best-term r g val)` inside its action.
+                // Direct Rust `t.subst_best_term(root, &[(from, to)])` call.
                 let r_c = t.find(root);
                 let g_c = t.find(g);
                 let z_c = t.find(z);
-                t.insert_subst_req((r_c, g_c, z_c));
+                let fast = t.subst_best_term(r_c, &[(g_c, z_c)]);
                 t.canonicalize(&mut ctx);
-                assert!(t.step_do_subst(&mut ctx));
 
-                let outs: Vec<_> = t.subst_out_.iter_all().collect();
-                assert_eq!(outs.len(), 1);
-                let (_, _, _, fast) = outs[0];
                 let expected = {
                     let s2 = t.fresh_slot();
                     let v2 = t.make_var(s2);
@@ -2869,7 +2873,6 @@ mod test {
 
             oatlog::compile_egraph_strict!(
                 (
-                    (no-budget)
                     (extern-context "ShardCtx")
                     (datatype Expr
                         (Num i64)
@@ -2880,6 +2883,7 @@ mod test {
                         (Op16 Expr) (Op17 Expr)
                     )
                     (relation Tag (Expr i64))
+                    (ruleset simplify :confluent)
                     (ruleset extra)
                 )
                 {
@@ -2899,9 +2903,9 @@ mod test {
                     (analysis depth (Expr) i64
                         :merge (c-merge old new)
                         :on-insert ((Num c-num) (Op0 c-op)))
-                    (confluent Expr
-                        :analysis depth
-                        :on-insert ((Op0 c-simp -> Num)))
+                    (rule ((= e (Op0 x)) (= d (depth x)) (= c (c-simp d)))
+                          ((union e (Num c)) (subsume (Op0 x)))
+                          :ruleset simplify)
                     // 18 independent rule branches -> triggers CGU sharding (NUM_CGU_SHARDS = 16).
                     (rule ((= e (Op0 x))) ((Tag e 0)))
                     (rule ((= e (Op1 x))) ((Tag e 1)))
@@ -2946,7 +2950,6 @@ mod test {
             use oatlog::runtime::{EclassProvider, Relation};
 
             oatlog::compile_egraph_strict!((
-                (no-budget)
                 (datatype Expr
                     (Num i64)
                     (Add Expr Expr)
@@ -3020,7 +3023,6 @@ mod test {
             use oatlog::runtime::{EclassProvider, Relation};
 
             oatlog::compile_egraph_strict!((
-                (no-budget)
                 (datatype Term :slotted
                     (Var Slot)
                     (Num i64)
@@ -3083,7 +3085,6 @@ mod test {
             use oatlog::runtime::EclassProvider;
 
             oatlog::compile_egraph_strict!((
-                (no-budget)
                 (datatype Term
                     (Num i64 :cost 1)
                     (Add Term Term :cost 3)
@@ -3137,6 +3138,821 @@ mod test {
                 assert!(t.step_watch());
                 let seen: Vec<_> = t.iter_seen_best().collect();
                 assert!(seen.contains(&(t.find(n99),)));
+            }
+        }
+
+        mod regression_slotted_unary_fd_subsume_and_uproot {
+            use oatlog::runtime::{EclassProvider, Relation};
+
+            oatlog::compile_egraph_strict!((
+                (datatype Term :slotted
+                    (Var Slot)
+                    (Num i64)
+                )
+                (datatype Target
+                    (T i64)
+                )
+                (function tag (Term) i64 :merge (min old new))
+                (constructor link (Term) Target)
+                (relation SawTag (Term i64))
+                (relation SawLink (Term Target))
+                (ruleset sub_tag_10)
+                (ruleset sub_tag_20)
+                (ruleset query_tag)
+                (ruleset sub_link_zero)
+                (ruleset query_link)
+                (rule ((= v (tag x)) (= v 10))
+                      ((subsume (tag x)))
+                      :ruleset sub_tag_10)
+                (rule ((= v (tag x)) (= v 20))
+                      ((subsume (tag x)))
+                      :ruleset sub_tag_20)
+                (rule ((= v (tag x)))
+                      ((SawTag x v))
+                      :ruleset query_tag)
+                (rule ((= dst (link src)) (= dst (T 0)))
+                      ((subsume (link src)))
+                      :ruleset sub_link_zero)
+                (rule ((= dst (link src)))
+                      ((SawLink src dst))
+                      :ruleset query_link)
+            ));
+
+            fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {
+                v.sort();
+                v
+            }
+
+            #[test]
+            fn test_slotted_unary_fd_rollback_with_subsume() {
+                let mut t = Theory::new();
+                let t1 = t.make_num(1);
+                let t2 = t.make_num(2);
+                let t3 = t.make_num(3);
+                let t4 = t.make_num(4);
+                t.insert_tag((t1, 10));
+                t.insert_tag((t2, 20));
+                t.insert_tag((t3, 30));
+                t.insert_tag((t4, 40));
+                t.canonicalize();
+
+                // Subsume (t1, 10) BEFORE checkpoint (subsume-only rule returns false from step).
+                t.step_sub_tag_10();
+                let pre_cp_tags = sorted(t.tag_.iter_all().collect());
+                assert_eq!(
+                    pre_cp_tags,
+                    sorted(vec![(t.find(t2), 20), (t.find(t3), 30), (t.find(t4), 40)])
+                );
+
+                // Checkpoint -> subsume t2 AND union t3 == t4 (forces uproot + all rebuild).
+                t.checkpoint();
+                t.step_sub_tag_20();
+                t.union(t3, t4);
+                t.canonicalize();
+                let during_cp_tags = sorted(t.tag_.iter_all().collect());
+                assert_eq!(during_cp_tags, vec![(t.find(t3), 30)]);
+
+                // Rollback: t1 (subsumed pre-checkpoint) MUST NOT resurrect, while
+                // t2 (subsumed post-checkpoint) and t3/t4 MUST be restored as live.
+                assert!(t.rollback());
+                assert_ne!(t.find(t3), t.find(t4));
+                assert_eq!(sorted(t.tag_.iter_all().collect()), pre_cp_tags);
+
+                // Queries against `tag` must also see only live rows (never resurrected t1).
+                assert!(t.step_query_tag());
+                let saw = sorted(t.saw_tag_.iter_all().collect());
+                assert_eq!(saw, pre_cp_tags);
+                assert!(!saw.iter().any(|&(k, _)| k == t.find(t1)));
+            }
+
+            #[test]
+            fn test_slotted_unary_fd_symbolic_value_uprooting_with_subsume() {
+                let mut t = Theory::new();
+                let a = t.make_num(10);
+                let b = t.make_num(20);
+                let c = t.make_num(30);
+                let z0 = t.make_t(0);
+                let z1 = t.make_t(1);
+                let z2 = t.make_t(2);
+                let z3 = t.make_t(3);
+
+                t.insert_link((a, z1));
+                t.insert_link((b, z0));
+                t.insert_link((c, z2));
+                t.canonicalize();
+
+                // Subsume link(b) = T(0).
+                t.step_sub_link_zero();
+                assert_eq!(
+                    sorted(t.link_.iter_all().collect()),
+                    sorted(vec![(t.find(a), t.find(z1)), (t.find(c), t.find(z2))])
+                );
+
+                // Uproot ONLY symbolic value z1 (key `a` stays a root!) while :subsume is active.
+                t.union(z1, z3);
+                t.canonicalize();
+                let z13 = t.find(z1);
+                assert_eq!(z13, t.find(z3));
+                assert_eq!(t.get_link(a), Some(z13));
+                assert_eq!(
+                    sorted(t.link_.iter_all().collect()),
+                    sorted(vec![(t.find(a), z13), (t.find(c), t.find(z2))])
+                );
+
+                // Checkpoint -> uproot values of both live `c` and subsumed `b` -> rollback.
+                t.checkpoint();
+                t.union(z2, z3);
+                t.union(z0, z3);
+                t.canonicalize();
+                // Subsumed `b` must remain hidden even when its symbolic value uproots.
+                assert_eq!(
+                    sorted(t.link_.iter_all().collect()),
+                    sorted(vec![(t.find(a), t.find(z3)), (t.find(c), t.find(z3))])
+                );
+
+                assert!(t.rollback());
+                assert_ne!(t.find(z2), t.find(z3));
+                assert_ne!(t.find(z0), t.find(z3));
+                assert_eq!(t.get_link(a), Some(t.find(z1)));
+                assert_eq!(t.get_link(c), Some(t.find(z2)));
+                assert_eq!(
+                    sorted(t.link_.iter_all().collect()),
+                    sorted(vec![(t.find(a), t.find(z1)), (t.find(c), t.find(z2))])
+                );
+
+                // Query must see only live links with updated symbolic roots and never subsumed `b`.
+                assert!(t.step_query_link());
+                assert_eq!(
+                    sorted(t.saw_link_.iter_all().collect()),
+                    sorted(vec![(t.find(a), t.find(z1)), (t.find(c), t.find(z2))])
+                );
+
+                // Key uprooting collision: union live `a` with subsumed `b` -> live wins & merges values.
+                t.union(a, b);
+                t.canonicalize();
+                assert_eq!(t.find(z0), t.find(z1));
+                assert_eq!(
+                    sorted(t.link_.iter_all().collect()),
+                    sorted(vec![(t.find(a), t.find(z1)), (t.find(c), t.find(z2))])
+                );
+            }
+        }
+
+        mod regression_slotted_unary_nested_checkpoints {
+            use oatlog::runtime::{EclassProvider, Relation};
+
+            oatlog::compile_egraph_strict!((
+                (datatype Term :slotted
+                    (Var Slot)
+                    (Num i64)
+                )
+                (function score (Term) i64 :merge (min old new))
+                (relation Marked (Term))
+                (relation SeenScore (Term i64))
+                (relation SeenMarked (Term))
+                (ruleset query_pass)
+                (rule ((= v (score x))) ((SeenScore x v)) :ruleset query_pass)
+                (rule ((Marked x)) ((SeenMarked x)) :ruleset query_pass)
+            ));
+
+            fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {
+                v.sort();
+                v
+            }
+
+            #[test]
+            fn test_slotted_unary_fd_and_rel_nested_checkpoints() {
+                let mut t = Theory::new();
+                let n1 = t.make_num(1);
+                let n2 = t.make_num(2);
+                let n3 = t.make_num(3);
+                let n4 = t.make_num(4);
+
+                t.insert_score((n1, 100));
+                t.insert_marked((n1,));
+                t.canonicalize();
+
+                let snap0_score = sorted(t.score_.iter_all().collect());
+                let snap0_marked = sorted(t.marked_.iter_all().collect());
+                assert_eq!(snap0_score, vec![(t.find(n1), 100)]);
+                assert_eq!(snap0_marked, vec![(t.find(n1),)]);
+
+                // Outer checkpoint -> mutate (insert n2, n3 without uprooting).
+                t.checkpoint();
+                t.insert_score((n2, 50));
+                t.insert_score((n3, 60));
+                t.insert_marked((n2,));
+                t.insert_marked((n3,));
+                t.canonicalize();
+
+                let snap1_score = sorted(t.score_.iter_all().collect());
+                let snap1_marked = sorted(t.marked_.iter_all().collect());
+                assert_eq!(snap1_score.len(), 3);
+                assert_eq!(snap1_marked.len(), 3);
+
+                // Inner checkpoint -> insert n4 + uproot/retain both slotted_unary_fd and slotted_unary_rel.
+                t.checkpoint();
+                t.insert_score((n4, 10));
+                t.insert_marked((n4,));
+                t.union(n2, n3);
+                t.union(n1, n4);
+                t.canonicalize();
+
+                assert_eq!(t.find(n2), t.find(n3));
+                assert_eq!(t.find(n1), t.find(n4));
+                assert_eq!(t.get_score(n2), Some(50));
+                assert_eq!(t.get_score(n1), Some(10));
+                assert_eq!(t.score_.iter_all().count(), 2);
+                assert_eq!(t.marked_.iter_all().count(), 2);
+
+                // Rollback INNER checkpoint -> verify live_keys & queries match snap1 exactly.
+                assert!(t.rollback());
+                assert_ne!(t.find(n2), t.find(n3));
+                assert_ne!(t.find(n1), t.find(n4));
+                assert_eq!(sorted(t.score_.iter_all().collect()), snap1_score);
+                assert_eq!(sorted(t.marked_.iter_all().collect()), snap1_marked);
+                assert_eq!(t.get_score(n1), Some(100));
+                assert_eq!(t.get_score(n2), Some(50));
+                assert_eq!(t.get_score(n3), Some(60));
+                assert_eq!(t.get_score(n4), None);
+
+                // Queries after inner rollback must observe exact snap1 state.
+                assert!(t.step_query_pass());
+                assert_eq!(sorted(t.seen_score_.iter_all().collect()), snap1_score);
+                assert_eq!(sorted(t.seen_marked_.iter_all().collect()), snap1_marked);
+
+                // Rollback OUTER checkpoint -> verify live_keys & queries match snap0 exactly.
+                assert!(t.rollback());
+                assert_eq!(sorted(t.score_.iter_all().collect()), snap0_score);
+                assert_eq!(sorted(t.marked_.iter_all().collect()), snap0_marked);
+                assert!(t.seen_score_.iter_all().next().is_none());
+                assert!(t.seen_marked_.iter_all().next().is_none());
+                assert_eq!(t.get_score(n2), None);
+                assert_eq!(t.get_score(n3), None);
+
+                assert!(t.step_query_pass());
+                assert_eq!(sorted(t.seen_score_.iter_all().collect()), snap0_score);
+                assert_eq!(sorted(t.seen_marked_.iter_all().collect()), snap0_marked);
+
+                // Subsequent checkpoint + uproot + rollback still works cleanly.
+                t.checkpoint();
+                t.insert_score((n2, 7));
+                t.insert_marked((n2,));
+                t.union(n1, n2);
+                t.canonicalize();
+                assert_eq!(t.get_score(n1), Some(7));
+                assert!(t.rollback());
+                assert_eq!(sorted(t.score_.iter_all().collect()), snap0_score);
+                assert_eq!(sorted(t.marked_.iter_all().collect()), snap0_marked);
+            }
+        }
+
+        mod regression_slotted_five_bound_slots_and_s5_symmetry {
+            use oatlog::runtime::EclassProvider;
+
+            oatlog::compile_egraph_strict!((
+                (datatype Term :slotted
+                    (Var Slot)
+                    (Pair Term Term)
+                    (Bind6 (bind Slot) (bind Slot) (bind Slot) (bind Slot) (bind Slot) (bind Slot) Term)
+                    (Tuple5 Term Term Term Term Term)
+                    (Alt5 Term Term Term Term Term)
+                )
+                (ruleset sym5)
+                // Adjacent swap (0 1) and 5-cycle (0 1 2 3 4) generate S_5 (order 120).
+                (rewrite (Tuple5 a b c d e) (Tuple5 b a c d e) :ruleset sym5)
+                (rewrite (Tuple5 a b c d e) (Tuple5 b c d e a) :ruleset sym5)
+            ));
+
+            fn generate_perms(cur: &mut [usize; 5], k: usize, out: &mut Vec<[usize; 5]>) {
+                if k == 1 {
+                    out.push(*cur);
+                    return;
+                }
+                generate_perms(cur, k - 1, out);
+                for i in 0..(k - 1) {
+                    if k.is_multiple_of(2) {
+                        cur.swap(i, k - 1);
+                    } else {
+                        cur.swap(0, k - 1);
+                    }
+                    generate_perms(cur, k - 1, out);
+                }
+            }
+
+            #[test]
+            fn test_five_plus_bound_slots_and_s5_symmetry() {
+                let mut t = Theory::new();
+
+                // 1. Regression for SlotNormalizer::finish OOB panic with 5+ bound slots:
+                //    (a) 6 bound slots + 0 free slots (total = 6 <= 8, bound_spill non-empty)
+                let slots_a: [_; 6] = std::array::from_fn(|_| t.fresh_slot());
+                let slots_b: [_; 6] = std::array::from_fn(|_| t.fresh_slot());
+                let va: [_; 6] = std::array::from_fn(|i| t.make_var(slots_a[i]));
+                let vb: [_; 6] = std::array::from_fn(|i| t.make_var(slots_b[i]));
+
+                let build_chain = |t: &mut Theory, vs: &[oatlog::runtime::Applied<Term>]| {
+                    let mut acc = vs[0];
+                    for &v in &vs[1..] {
+                        acc = t.make_pair(acc, v);
+                    }
+                    acc
+                };
+
+                let body_a = build_chain(&mut t, &va);
+                let body_b = build_chain(&mut t, &vb);
+                let bind_closed_a = t.make_bind6(
+                    slots_a[0], slots_a[1], slots_a[2], slots_a[3], slots_a[4], slots_a[5], body_a,
+                );
+                let bind_closed_b = t.make_bind6(
+                    slots_b[0], slots_b[1], slots_b[2], slots_b[3], slots_b[4], slots_b[5], body_b,
+                );
+                t.canonicalize();
+                assert_eq!(
+                    t.find(bind_closed_a),
+                    t.find(bind_closed_b),
+                    "6-binder alpha-equivalence (total <= 8) must canonicalize identically"
+                );
+
+                //    (b) 6 bound slots + 4 free slots (total = 10 > 8, both spills non-empty)
+                let free_slots: [_; 4] = std::array::from_fn(|_| t.fresh_slot());
+                let vf: [_; 4] = std::array::from_fn(|i| t.make_var(free_slots[i]));
+                let free_chain = build_chain(&mut t, &vf);
+                let free_chain_swapped = build_chain(&mut t, &[vf[1], vf[0], vf[2], vf[3]]);
+                let open_body_a = t.make_pair(body_a, free_chain);
+                let open_body_b = t.make_pair(body_b, free_chain);
+                let open_body_diff = t.make_pair(body_b, free_chain_swapped);
+                let bind_open_a = t.make_bind6(
+                    slots_a[0],
+                    slots_a[1],
+                    slots_a[2],
+                    slots_a[3],
+                    slots_a[4],
+                    slots_a[5],
+                    open_body_a,
+                );
+                let bind_open_b = t.make_bind6(
+                    slots_b[0],
+                    slots_b[1],
+                    slots_b[2],
+                    slots_b[3],
+                    slots_b[4],
+                    slots_b[5],
+                    open_body_b,
+                );
+                let bind_open_diff = t.make_bind6(
+                    slots_b[0],
+                    slots_b[1],
+                    slots_b[2],
+                    slots_b[3],
+                    slots_b[4],
+                    slots_b[5],
+                    open_body_diff,
+                );
+                t.canonicalize();
+                assert_eq!(
+                    t.find(bind_open_a),
+                    t.find(bind_open_b),
+                    "6-binder alpha-equivalence with 4 free slots (total = 10 > 8)"
+                );
+                assert_ne!(t.find(bind_open_a), t.find(bind_open_diff));
+
+                // 2. 5-way symmetry (S_5, 120 elements): canonicalization & equality transitivity.
+                let sym_slots: [_; 5] = std::array::from_fn(|_| t.fresh_slot());
+                let sym_vars: [_; 5] = std::array::from_fn(|i| t.make_var(sym_slots[i]));
+                let t_id = t.make_tuple5(
+                    sym_vars[0],
+                    sym_vars[1],
+                    sym_vars[2],
+                    sym_vars[3],
+                    sym_vars[4],
+                );
+                t.canonicalize();
+
+                let mut steps = 0;
+                while t.step_sym5() && steps < 10 {
+                    steps += 1;
+                }
+                let canon_root = t.find(t_id);
+
+                let mut perms = Vec::with_capacity(120);
+                generate_perms(&mut [0, 1, 2, 3, 4], 5, &mut perms);
+                assert_eq!(perms.len(), 120);
+
+                for p in &perms {
+                    let tp = t.make_tuple5(
+                        sym_vars[p[0]],
+                        sym_vars[p[1]],
+                        sym_vars[p[2]],
+                        sym_vars[p[3]],
+                        sym_vars[p[4]],
+                    );
+                    assert_eq!(
+                        t.find(tp),
+                        canon_root,
+                        "S_5 permutation {p:?} must canonicalize to the same Applied<Term>"
+                    );
+                }
+
+                // Transitivity across fresh outer slots and cross-class symmetry transfer onto Alt5.
+                let alt_slots: [_; 5] = std::array::from_fn(|_| t.fresh_slot());
+                let vw: [_; 5] = std::array::from_fn(|i| t.make_var(alt_slots[i]));
+                let u1 = t.make_tuple5(vw[2], vw[0], vw[4], vw[1], vw[3]);
+                let u2 = t.make_tuple5(vw[4], vw[3], vw[2], vw[1], vw[0]);
+                let u3 = t.make_tuple5(vw[0], vw[1], vw[2], vw[3], vw[4]);
+                assert_eq!(t.find(u1), t.find(u2));
+                assert_eq!(t.find(u2), t.find(u3));
+                assert_eq!(t.find(u1), t.find(u3));
+
+                let alt_orig = t.make_alt5(
+                    sym_vars[0],
+                    sym_vars[1],
+                    sym_vars[2],
+                    sym_vars[3],
+                    sym_vars[4],
+                );
+                let alt_rev = t.make_alt5(
+                    sym_vars[4],
+                    sym_vars[3],
+                    sym_vars[2],
+                    sym_vars[1],
+                    sym_vars[0],
+                );
+                let alt_rot = t.make_alt5(
+                    sym_vars[3],
+                    sym_vars[4],
+                    sym_vars[0],
+                    sym_vars[1],
+                    sym_vars[2],
+                );
+                t.union(alt_orig, t_id);
+                t.canonicalize();
+                assert_eq!(t.find(alt_orig), t.find(t_id));
+                assert_eq!(t.find(alt_rev), t.find(t_id));
+                assert_eq!(t.find(alt_rot), t.find(alt_rev));
+            }
+        }
+
+        mod regression_explain_forest_rollback {
+            use oatlog::runtime::{EclassProvider, ProofStepReason};
+
+            oatlog::compile_egraph_strict!((
+                (datatype Expr
+                    (Var i64)
+                    (Add Expr Expr)
+                )
+                (ruleset step12)
+                (ruleset step23)
+                (rule ((= x (Var 1)) (= y (Var 2)))
+                      ((union x y))
+                      :name "r12"
+                      :ruleset step12)
+                (rule ((= x (Var 2)) (= y (Var 3)))
+                      ((union x y))
+                      :name "r23"
+                      :ruleset step23)
+            ));
+
+            #[test]
+            fn test_explain_forest_rollback_and_post_rollback_unions() {
+                let mut t = Theory::new_with_explanations();
+                let v1 = t.make_var(1);
+                let v2 = t.make_var(2);
+                let v3 = t.make_var(3);
+                let v4 = t.make_var(4);
+                let c = t.make_var(99);
+                let add1 = t.make_add(v1, c);
+                let add2 = t.make_add(v2, c);
+                let add3 = t.make_add(v3, c);
+                let add4 = t.make_add(v4, c);
+                t.canonicalize();
+
+                // Pre-checkpoint union via rule r12.
+                assert!(t.step_step12());
+                let pre_ex = t.explain(v1, v2).expect("pre-checkpoint explanation");
+                assert_eq!(pre_ex.steps.len(), 1);
+                assert_eq!(
+                    pre_ex.steps[0].reason,
+                    ProofStepReason::Rule("r12".to_owned())
+                );
+                assert!(t.explain(add1, add2).is_some());
+
+                // Checkpoint -> speculative union via rule r23 -> verify explanation exists.
+                t.checkpoint();
+                assert!(t.step_step23());
+                assert_eq!(t.find(v1), t.find(v3));
+                assert!(t.explain(v2, v3).is_some());
+                assert!(t.explain(v1, v3).is_some());
+                assert!(t.explain(add1, add3).is_some());
+
+                // Rollback -> rolled-back unions must return None from explain().
+                assert!(t.rollback());
+                assert_ne!(t.find(v2), t.find(v3));
+                assert_ne!(t.find(add1), t.find(add3));
+                assert!(t.explain(v2, v3).is_none());
+                assert!(t.explain(v1, v3).is_none());
+                assert!(t.explain(add1, add3).is_none());
+                // Pre-checkpoint explanations must remain intact.
+                assert!(t.explain(v1, v2).is_some());
+                assert!(t.explain(add1, add2).is_some());
+
+                // Post-rollback new union must still explain cleanly (direct, transitive, congruence).
+                t.union(v2, v4);
+                t.canonicalize();
+                assert_eq!(t.find(v1), t.find(v4));
+                assert_eq!(t.find(add1), t.find(add4));
+                let ex_v2_v4 = t.explain(v2, v4).expect("post-rollback direct explanation");
+                assert_eq!(ex_v2_v4.steps.len(), 1);
+                let ex_v1_v4 = t
+                    .explain(v1, v4)
+                    .expect("post-rollback transitive explanation");
+                assert_eq!(ex_v1_v4.steps.len(), 2);
+                let ex_cong = t
+                    .explain(add1, add4)
+                    .expect("post-rollback congruence explanation");
+                assert!(ex_cong.to_flat_string().contains("congruence on Add"));
+                assert!(t.explain(v1, v3).is_none());
+            }
+        }
+
+        mod regression_containers_pre_op_canonicalization {
+            use oatlog::runtime::{EclassProvider, TimeStamp};
+
+            oatlog::compile_egraph_strict!((
+                (datatype Expr
+                    (Num i64)
+                )
+                (sort ExprSet (Set Expr))
+                (sort ExprVec (Vec Expr))
+                (relation PairSet (ExprSet ExprSet))
+                (relation PairVec (ExprVec ExprVec))
+                (relation UnionReq (Expr Expr))
+                (relation Pair2 (ExprSet ExprSet ExprVec ExprVec))
+                (relation OutUnion (ExprSet))
+                (relation OutInter (ExprSet))
+                (relation OutDiff (ExprSet))
+                (relation OutAppend (ExprVec))
+                (relation Out2Union (ExprSet))
+                (relation Out2Inter (ExprSet))
+                (relation Out2Diff (ExprSet))
+                (relation Out2Append (ExprVec))
+                (ruleset ops)
+                (ruleset do_union)
+                (ruleset ops2)
+                (rule ((PairSet sa sb))
+                      ((OutUnion (set-union sa sb))
+                       (OutInter (set-intersect sa sb))
+                       (OutDiff (set-diff sa sb)))
+                      :ruleset ops)
+                (rule ((PairVec va vb))
+                      ((OutAppend (vec-append va vb)))
+                      :ruleset ops)
+                (rule ((UnionReq x y))
+                      ((union x y))
+                      :ruleset do_union)
+                (rule ((Pair2 sa sb va vb))
+                      ((Out2Union (set-union sa sb))
+                       (Out2Inter (set-intersect sa sb))
+                       (Out2Diff (set-diff sa sb))
+                       (Out2Append (vec-append va vb)))
+                      :ruleset ops2)
+            ));
+
+            #[test]
+            fn test_containers_pre_op_canonicalization_before_canonicalize() {
+                let mut t = Theory::new();
+                let e1 = t.make_num(1);
+                let e2 = t.make_num(2);
+                let e3 = t.make_num(3);
+                let sa = t.intern_expr_set([e1, e2]);
+                let sb = t.intern_expr_set([e3]);
+                let va = t.intern_expr_vec([e1]);
+                let vb = t.intern_expr_vec([e3, e2]);
+                t.insert_pair_set((sa, sb));
+                t.insert_pair_vec((va, vb));
+                t.canonicalize();
+
+                // Case 1: Fresh union e1 == e3 WITHOUT calling canonicalize() before container ops.
+                t.union(e1, e3);
+                assert!(t.step_ops());
+
+                let r1 = t.find(e1);
+                let r2 = t.find(e2);
+                assert_eq!(r1, t.find(e3));
+                let mut expected_union = vec![r1, r2];
+                expected_union.sort();
+
+                let out_u: Vec<_> = t.iter_out_union().collect();
+                assert_eq!(out_u.len(), 1);
+                assert_eq!(t.get_expr_set(out_u[0].0), expected_union.as_slice());
+
+                let out_i: Vec<_> = t.iter_out_inter().collect();
+                assert_eq!(out_i.len(), 1);
+                assert_eq!(t.get_expr_set(out_i[0].0), &[r1]);
+
+                let out_d: Vec<_> = t.iter_out_diff().collect();
+                assert_eq!(out_d.len(), 1);
+                assert_eq!(t.get_expr_set(out_d[0].0), &[r2]);
+
+                let out_a: Vec<_> = t.iter_out_append().collect();
+                assert_eq!(out_a.len(), 1);
+                assert_eq!(t.get_expr_vec(out_a[0].0), &[r1, r1, r2]);
+
+                // Case 2: Rule-driven union via apply_do_union (WITHOUT canonicalize()) followed
+                // immediately by container ops in ops2.
+                let e4 = t.make_num(4);
+                let e5 = t.make_num(5);
+                let e6 = t.make_num(6);
+                let sc = t.intern_expr_set([e4, e5]);
+                let sd = t.intern_expr_set([e6]);
+                let vc = t.intern_expr_vec([e4]);
+                let vd = t.intern_expr_vec([e6, e5]);
+                t.insert_union_req((e4, e6));
+                t.insert_pair2((sc, sd, vc, vd));
+                t.canonicalize();
+
+                t.apply_do_union(TimeStamp(0));
+                assert!(t.step_ops2());
+                let r4 = t.find(e4);
+                let r5 = t.find(e5);
+                assert_eq!(r4, t.find(e6));
+                let mut expected_union2 = vec![r4, r5];
+                expected_union2.sort();
+
+                let su: Vec<_> = t.iter_out2_union().collect();
+                assert_eq!(su.len(), 1);
+                assert_eq!(t.get_expr_set(su[0].0), expected_union2.as_slice());
+
+                let si: Vec<_> = t.iter_out2_inter().collect();
+                assert_eq!(si.len(), 1);
+                assert_eq!(t.get_expr_set(si[0].0), &[r4]);
+
+                let sd_out: Vec<_> = t.iter_out2_diff().collect();
+                assert_eq!(sd_out.len(), 1);
+                assert_eq!(t.get_expr_set(sd_out[0].0), &[r5]);
+
+                let sa_out: Vec<_> = t.iter_out2_append().collect();
+                assert_eq!(sa_out.len(), 1);
+                assert_eq!(t.get_expr_vec(sa_out[0].0), &[r4, r4, r5]);
+            }
+        }
+
+        mod relaxed_fork_features_integration {
+            use oatlog::runtime::{EclassProvider, Relation, SlotMapId};
+
+            oatlog::compile_egraph_relaxed!(
+                (
+                    (datatype Term :slotted
+                        (Var Slot :cost 1)
+                        (Num i64 :cost 1)
+                        (Add Term Term :commutative :cost 3)
+                        (Mul Term Term :commutative :cost 5)
+                        (Lam (bind Slot) Term :cost 4)
+                    )
+                )
+                {
+                    #[prim_func(name = "meta-num")]
+                    fn meta_num(v: i64) -> i64 {
+                        v
+                    }
+                    #[prim_func(name = "meta-add")]
+                    fn meta_add(a: i64, b: i64) -> i64 {
+                        a.saturating_add(b)
+                    }
+                    #[prim_func(name = "meta-mul")]
+                    fn meta_mul(a: i64, b: i64) -> i64 {
+                        a.saturating_mul(b)
+                    }
+                    #[prim_func(name = "merge-min")]
+                    fn merge_min(a: i64, b: i64) -> i64 {
+                        a.min(b)
+                    }
+                }
+                (
+                    (analysis const-val (Term) i64
+                        :merge (merge-min old new)
+                        :on-insert (
+                            (Num meta-num)
+                            (Add meta-add)
+                            (Mul meta-mul)
+                        ))
+                    (best-enode Term)
+                    (relation Score (Term i64))
+                    (aggregate TermTotal ((x Term)) i64
+                        :from (Score x w)
+                        :sum w)
+                    (aggregate TopTerm () ((x Term))
+                        :from (TermTotal x total)
+                        :top-k 1 :by total)
+                    (relation SeenBestAdd (Term))
+                    (ruleset simplify :confluent)
+                    (ruleset explore)
+                    (ruleset watch)
+
+                    (rewrite (Add a (Num 0)) a :ruleset simplify :subsume)
+                    (rewrite (Mul a (Num 1)) a :ruleset simplify :subsume)
+                    (rewrite (Mul a (Num 0)) (Num 0) :ruleset simplify :subsume)
+                    (rule ((= e (Add a b)) (= v (const-val e)))
+                          ((union e (Num v)) (subsume (Add a b)))
+                          :ruleset simplify)
+                    (rewrite (Add (Add a b) c) (Add a (Add b c)) :ruleset explore)
+                    (rule ((= e (Add :best a b)))
+                          ((SeenBestAdd e))
+                          :ruleset watch)
+                )
+            );
+
+            #[test]
+            fn test_relaxed_combined_fork_features_and_checkpoints() {
+                let mut t = Theory::new();
+                let s0 = t.fresh_slot();
+                let s1 = t.fresh_slot();
+                let s2 = t.fresh_slot();
+                let v0 = t.make_var(s0);
+                let v1 = t.make_var(s1);
+                let v2 = t.make_var(s2);
+                let z0 = t.make_num(0);
+                let n2 = t.make_num(2);
+                let n3 = t.make_num(3);
+
+                // 1. :slotted + :commutative canonicalization & binder alpha-equivalence.
+                let a01 = t.make_add(v0, v1);
+                let a10 = t.make_add(v1, v0);
+                let body_a = t.make_add(v0, v2);
+                let body_b = t.make_add(v2, v1);
+                let lam_a = t.make_lam(s0, body_a);
+                let lam_b = t.make_lam(s1, body_b);
+                t.canonicalize();
+                assert_eq!(t.find(a01), t.find(a10));
+                assert_eq!(t.find(lam_a), t.find(lam_b));
+
+                // 2. Eager analysis + :confluent constant folding & slot-dropping redundancy.
+                let sum23 = t.make_add(n2, n3);
+                let add_zero = t.make_add(v0, z0);
+                let mul_zero = t.make_mul(v0, z0);
+                let n5 = t.make_num(5);
+                t.canonicalize();
+                assert_eq!(t.get_const_val(sum23), Some(5));
+                assert_eq!(t.find(sum23), t.find(n5));
+                assert_eq!(t.find(add_zero), t.find(v0));
+                assert_eq!(t.find(mul_zero), t.find(z0));
+                assert_eq!(t.find(mul_zero).map, SlotMapId::EMPTY);
+
+                // 3. Grouped aggregate (TermTotal + chained TopTerm).
+                let a_nested = t.make_add(a01, v2);
+                t.insert_score((a01, 10));
+                t.insert_score((a_nested, 4));
+                t.canonicalize();
+                assert_eq!(t.get_term_total(a01), Some(10));
+                assert_eq!(t.get_term_total(a_nested), Some(4));
+                assert_eq!(t.top_term_.iter_all().collect::<Vec<_>>(), vec![(t.find(a01),)]);
+
+                // 4. Incremental best-enode + :best premise.
+                let (best_cost_before, _, _) = t.best_term(a_nested.id).expect("best_term");
+                assert_eq!(best_cost_before, 9); // Add(3) + Add(3) + 3*Var(1)
+                assert!(t.step_watch());
+                let best_adds: Vec<_> = t.seen_best_add_.iter_all().collect();
+                let a01_id = t.find(a01).id;
+                let a_nested_id = t.find(a_nested).id;
+                assert!(best_adds.iter().any(|&(e,)| e.id == a01_id));
+                assert!(best_adds.iter().any(|&(e,)| e.id == a_nested_id));
+
+                // 5. Checkpoints + rollback over slotted/commutative/analysis/aggregate/best-enode.
+                let snap_uf = t.get_total_uf_count();
+                let snap_adds: Vec<_> = t.add_.iter_all().collect();
+                let snap_top: Vec<_> = t.top_term_.iter_all().collect();
+                let snap_best = t.best_term(a_nested.id);
+
+                t.checkpoint();
+                t.step_explore();
+                t.insert_score((a_nested, 100));
+                let n42 = t.make_num(42);
+                t.union(a_nested, n42);
+                t.canonicalize();
+                assert_eq!(t.best_term(a_nested.id).map(|(c, _, _)| c), Some(1));
+                assert_eq!(t.get_const_val(a_nested), Some(42));
+                assert_eq!(
+                    t.top_term_.iter_all().collect::<Vec<_>>(),
+                    vec![(t.find(a_nested),)]
+                );
+
+                assert!(t.rollback());
+                assert_eq!(t.get_total_uf_count(), snap_uf);
+                assert_eq!(t.add_.iter_all().collect::<Vec<_>>(), snap_adds);
+                assert_eq!(t.top_term_.iter_all().collect::<Vec<_>>(), snap_top);
+                assert_eq!(t.best_term(a_nested.id), snap_best);
+                assert_eq!(t.get_const_val(a_nested), None);
+
+                // 6. Commit checkpoint keeps new aggregate & union updates.
+                t.checkpoint();
+                t.insert_score((a_nested, 50));
+                t.canonicalize();
+                t.commit_checkpoint();
+                assert_eq!(t.get_term_total(a_nested), Some(54));
+                assert_eq!(
+                    t.top_term_.iter_all().map(|(e,)| e.id).collect::<Vec<_>>(),
+                    vec![t.find(a_nested).id]
+                );
             }
         }
     }

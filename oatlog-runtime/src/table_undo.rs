@@ -6,57 +6,79 @@
 use crate::{HashMap, TimeStamp};
 use std::hash::Hash;
 
-/// Copy-on-write snapshot stack used by non-slotted relation tables.
-#[derive(Debug)]
-pub struct TableSnapshots<T>(Vec<Option<Box<T>>>);
-
-impl<T> Default for TableSnapshots<T> {
-    #[inline]
-    fn default() -> Self {
-        Self(Vec::new())
-    }
+/// Checkpoint frame for flat `Vec`-backed unary FD tables.
+#[derive(Clone, Debug)]
+pub struct StdFdCheckpointFrame<K, S> {
+    pub cp_ts: TimeStamp,
+    pub saved_fd_len: usize,
+    pub saved_live_len: usize,
+    pub saved_dead: usize,
+    pub saved_all_len: usize,
+    pub saved_last_mod: TimeStamp,
+    pub undo_vec_pos: usize,
+    pub undo_all_pos: usize,
+    pub undo_rep_pos: usize,
+    pub prev_all_rebuilt: bool,
+    pub max_sym: S,
+    pub saved_live_keys: Option<Vec<K>>,
 }
 
-impl<T> Clone for TableSnapshots<T> {
-    /// Cloning a relation always starts with an empty checkpoint stack.
+impl<K: Clone, S> StdFdCheckpointFrame<K, S> {
+    /// Snapshot `live_keys` once on the first destructive mutation inside this checkpoint.
     #[inline]
-    fn clone(&self) -> Self {
-        Self(Vec::new())
-    }
-}
-
-impl<T> TableSnapshots<T> {
-    #[inline]
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    #[inline]
-    pub fn checkpoint(&mut self) {
-        self.0.push(None);
-    }
-
-    #[inline]
-    pub fn commit(&mut self) {
-        self.0.pop();
-    }
-
-    #[inline]
-    pub fn needs_touch(&self) -> bool {
-        matches!(self.0.last(), Some(None))
-    }
-
-    #[inline]
-    pub fn store_snapshot(&mut self, snap: T) {
-        if let Some(slot) = self.0.last_mut() {
-            *slot = Some(Box::new(snap));
+    pub fn snapshot_live_keys(&mut self, live_keys: &[K]) {
+        if self.saved_live_keys.is_none() {
+            self.saved_live_keys = Some(live_keys.to_vec());
         }
     }
+}
 
+/// Checkpoint frame for flat `Vec`-backed unary relation tables.
+#[derive(Clone, Debug)]
+pub struct UnaryRelCheckpointFrame<K, S> {
+    pub cp_ts: TimeStamp,
+    pub saved_present_len: usize,
+    pub saved_live_len: usize,
+    pub saved_all_len: usize,
+    pub saved_last_mod: TimeStamp,
+    pub undo_vec_pos: usize,
+    pub prev_all_rebuilt: bool,
+    pub max_sym: S,
+    pub saved_live_keys: Option<Vec<K>>,
+}
+
+impl<K: Clone, S> UnaryRelCheckpointFrame<K, S> {
+    /// Snapshot `live_keys` once on the first destructive mutation inside this checkpoint.
     #[inline]
-    pub fn pop_snapshot(&mut self) -> Option<Box<T>> {
-        self.0.pop().flatten()
+    pub fn snapshot_live_keys(&mut self, live_keys: &[K]) {
+        if self.saved_live_keys.is_none() {
+            self.saved_live_keys = Some(live_keys.to_vec());
+        }
     }
+}
+
+/// Checkpoint frame for `HashMap`-backed FD tables.
+#[derive(Clone, Debug)]
+pub struct HashMapFdCheckpointFrame<S> {
+    pub cp_ts: TimeStamp,
+    pub saved_all_len: usize,
+    pub saved_last_mod: TimeStamp,
+    pub undo_map_pos: usize,
+    pub undo_all_pos: usize,
+    pub undo_rep_pos: usize,
+    pub prev_all_rebuilt: bool,
+    pub max_sym: S,
+}
+
+/// Checkpoint frame for `HashMap`-backed non-FD relation tables.
+#[derive(Clone, Debug)]
+pub struct HashMapRelCheckpointFrame<S> {
+    pub cp_ts: TimeStamp,
+    pub saved_all_len: usize,
+    pub saved_last_mod: TimeStamp,
+    pub undo_map_pos: usize,
+    pub prev_all_rebuilt: bool,
+    pub max_sym: S,
 }
 
 /// Undo log for flat `Vec<V>` primary storage (unary FD / unary Rel tables).
@@ -195,11 +217,11 @@ pub trait TimestampedRow: Copy {
 
 impl TimestampedRow for (TimeStamp,) {
     type Row = ();
-    #[inline(always)]
+    #[inline]
     fn timestamp(self) -> TimeStamp {
         self.0
     }
-    #[inline(always)]
+    #[inline]
     fn strip_timestamp(self) -> Self::Row {}
 }
 
@@ -207,11 +229,11 @@ macro_rules! impl_timestamped_row {
     ($($idx:tt : $T:ident),+ ; $ts_idx:tt) => {
         impl<$($T: Copy),+> TimestampedRow for ($($T,)+ TimeStamp,) {
             type Row = ($($T,)+);
-            #[inline(always)]
+            #[inline]
             fn timestamp(self) -> TimeStamp {
                 self.$ts_idx
             }
-            #[inline(always)]
+            #[inline]
             fn strip_timestamp(self) -> Self::Row {
                 ($(self.$idx,)+)
             }
@@ -314,18 +336,25 @@ pub fn rollback_all_log<RowTs: Copy + PartialEq>(
                 }
             }
         }
+        let pre_push_len = all.len();
         let mut min_ts = TimeStamp(u32::MAX);
+        let mut prev_ts = all.last().map_or(TimeStamp(0), |&r| row_ts(r));
+        let mut already_sorted = true;
         for row in undo_all.drain(undo_all_pos..) {
             let ts = row_ts(row);
             if ts <= cp_ts {
                 if ts.0 < min_ts.0 {
                     min_ts = ts;
                 }
+                if ts.0 < prev_ts.0 {
+                    already_sorted = false;
+                }
+                prev_ts = ts;
                 all.push(row);
             }
         }
-        if min_ts.0 != u32::MAX {
-            let sort_start = all.partition_point(|&r| row_ts(r) < min_ts);
+        if min_ts.0 != u32::MAX && !already_sorted {
+            let sort_start = all[..pre_push_len].partition_point(|&r| row_ts(r) < min_ts);
             all[sort_start..].sort_unstable_by_key(|&r| row_ts(r).0);
         }
     } else if all.len() > saved_all_len {
@@ -408,7 +437,7 @@ mod tests {
 
     #[test]
     fn rollback_all_log_restores_removed_and_replaced_rows() {
-        let mut all = vec![(1u32, TimeStamp(1)), (2, TimeStamp(2)), (3, TimeStamp(2))];
+        let mut all = vec![(1_u32, TimeStamp(1)), (2, TimeStamp(2)), (3, TimeStamp(2))];
         let cp_ts = TimeStamp(2);
         let saved_len = all.len();
         let mut undo_all = vec![(2, TimeStamp(2))];
@@ -447,8 +476,8 @@ mod tests {
 
         fn vec_op_strategy() -> impl Strategy<Value = VecOp> {
             prop_oneof![
-                4 => (0usize..16, 0u32..1000).prop_map(|(i, v)| VecOp::Write(i, v)),
-                3 => (0u32..1000).prop_map(VecOp::Push),
+                4 => (0_usize..16, 0_u32..1000).prop_map(|(i, v)| VecOp::Write(i, v)),
+                3 => (0_u32..1000).prop_map(VecOp::Push),
                 2 => Just(VecOp::Checkpoint),
                 1 => Just(VecOp::Commit),
                 2 => Just(VecOp::Rollback),
@@ -466,8 +495,8 @@ mod tests {
 
         fn map_op_strategy() -> impl Strategy<Value = MapOp> {
             prop_oneof![
-                5 => (0u32..16, 0u32..1000).prop_map(|(k, v)| MapOp::Insert(k, v)),
-                3 => (0u32..16).prop_map(MapOp::Remove),
+                5 => (0_u32..16, 0_u32..1000).prop_map(|(k, v)| MapOp::Insert(k, v)),
+                3 => (0_u32..16).prop_map(MapOp::Remove),
                 2 => Just(MapOp::Checkpoint),
                 1 => Just(MapOp::Commit),
                 2 => Just(MapOp::Rollback),

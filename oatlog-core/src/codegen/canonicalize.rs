@@ -1,10 +1,10 @@
 use crate::{
     codegen::{
         CodegenCtx, aggregate, analysis, best_enode, ident, query,
-        rules::{CguShards, combine_trigger_with_custom, trigger_condition},
+        rules::{CguShards, trigger_condition},
     },
     ids::{GlobalId, RelationId, TypeId},
-    lir::{IndexInfo, RelationData, RelationKind, TypeKind},
+    lir::{RelationData, RelationKind, TypeKind},
     typed_vec::TVec,
 };
 use itertools::Itertools as _;
@@ -47,9 +47,9 @@ pub(crate) fn codegen_canonicalize(
     best_direct: &BTreeMap<RelationId, query::BestRelDirectInfo>,
     named_ruleset_last_run_fields: &[Ident],
     init_strings: &[&str],
-    agg_force_sync_idents: &[Ident],
+    agg_ctrl_idents: &[Ident],
     agg_limit_resets: &[TokenStream],
-    best_needs_sync_idents: &[Ident],
+    best_state_idents: &[Ident],
     best_enode_resets: &[TokenStream],
     shards: &mut CguShards<'_>,
 ) -> TokenStream {
@@ -93,13 +93,11 @@ pub(crate) fn codegen_canonicalize(
     let mut subsume_raw_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
     let mut update_begin_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
     let mut update_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
-    let mut fd_clear_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
     let mut subsume_deferred_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
     let mut delete_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
     let mut finalize_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
     let mut has_new_arms: Vec<Vec<TokenStream>> = vec![Vec::new(); num_mask_words];
 
-    let mut fd_rel_mask = vec![0u64; num_mask_words];
     let mut analysis_target_mask = vec![0u64; num_mask_words];
     let mut agg_src_mask = vec![0u64; num_mask_words];
     let mut sort_rel_masks: BTreeMap<TypeId, Vec<u64>> = BTreeMap::new();
@@ -111,7 +109,6 @@ pub(crate) fn codegen_canonicalize(
         let rel_var = ident::rel_var(rel);
         let d_row = ident::delta_row(rel);
         let RelationKind::Table {
-            index_to_info,
             can_subsume,
             can_delete,
             is_analysis_target,
@@ -149,10 +146,6 @@ pub(crate) fn codegen_canonicalize(
             delete_arms[w].push(quote! {
                 #b => { any_deleted |= self.#rel_var.apply_deletes(&mut self.delta.#d_field, &mut self.uf); }
             });
-        }
-        if index_to_info.iter().any(|info| matches!(info, IndexInfo::Fd { .. })) {
-            fd_rel_mask[w] |= bit;
-            fd_clear_arms[w].push(quote! { #b => self.delta.#d_row.clear(), });
         }
         if *is_analysis_target {
             analysis_target_mask[w] |= bit;
@@ -219,7 +212,6 @@ pub(crate) fn codegen_canonicalize(
     let dispatch_subsume_raw = emit_mask_dispatch(&format_ident!("__sm"), &subsume_raw_arms);
     let dispatch_update_begin = emit_mask_dispatch(&format_ident!("__im"), &update_begin_arms);
     let dispatch_update = emit_mask_dispatch(&format_ident!("__iter_mask"), &update_arms);
-    let dispatch_fd_clear = emit_mask_dispatch(&format_ident!("__fd_clear_mask"), &fd_clear_arms);
     let dispatch_subsume_deferred =
         emit_mask_dispatch(&format_ident!("__deferred_subsume_mask"), &subsume_deferred_arms);
     let dispatch_delete = emit_mask_dispatch(&format_ident!("__dm"), &delete_arms);
@@ -238,38 +230,10 @@ pub(crate) fn codegen_canonicalize(
         })
         .collect();
 
-    let confluent_analysis_rels: BTreeSet<_> =
-        theory.confluents.iter().map(|c| c.analysis_rel).collect();
-    let analysis_propagate = analysis::codegen_analysis_propagate(theory, &confluent_analysis_rels);
-    let (confluent_snapshots, confluent_propagate) = analysis::codegen_confluent_propagate(theory);
+    let analysis_propagate = analysis::codegen_analysis_propagate(theory);
     let best_enode_propagate =
         best_enode::codegen_best_enode_propagate(theory, best_direct, table_bit_index);
     let aggregate_propagate = aggregate::codegen_aggregate_propagate(theory, table_bit_index);
-
-    let has_confluents = !theory.confluents.is_empty();
-    let track_uprooted_init = if has_confluents {
-        quote! { let mut __uprooted_in_iter = [0u64; #num_mask_words]; }
-    } else {
-        quote! {}
-    };
-    let track_uprooted_or = if has_confluents {
-        quote! { __uprooted_in_iter[__wi] |= __iter_mask[__wi]; }
-    } else {
-        quote! {}
-    };
-    let fd_clear_step = if has_confluents {
-        quote! {
-            // FD tables have already consumed their delta rows; clear them before confluent hooks push new ones.
-            const __FD_REL_MASK: [u64; #num_mask_words] = [#(#fd_rel_mask),*];
-            let mut __fd_clear_mask = [0u64; #num_mask_words];
-            for __wi in 0..#num_mask_words {
-                __fd_clear_mask[__wi] = (__im[__wi] | __uprooted_in_iter[__wi]) & __FD_REL_MASK[__wi];
-            }
-            #dispatch_fd_clear
-        }
-    } else {
-        quote! {}
-    };
 
     let settle_core = quote! {
         // apply explicit subsumes on raw pre-uproot keys so cross-key merges stay live-wins
@@ -290,7 +254,6 @@ pub(crate) fn codegen_canonicalize(
         #dispatch_update_begin
 
         // fixpoint
-        #track_uprooted_init
         loop {
             let mut __iter_mask = [0u64; #num_mask_words];
             #(#collect_iter_mask_stmts)*
@@ -303,7 +266,6 @@ pub(crate) fn codegen_canonicalize(
             if __any_active {
                 for __wi in 0..#num_mask_words {
                     __touched_mask[__wi] |= __iter_mask[__wi];
-                    #track_uprooted_or
                 }
                 #dispatch_update
             }
@@ -314,8 +276,6 @@ pub(crate) fn codegen_canonicalize(
                 break;
             }
         }
-
-        #fd_clear_step
 
         // apply deferred subsumes (for rows inserted+subsumed in this tick) and deletes
         let __deferred_subsume_mask = __sm;
@@ -328,108 +288,74 @@ pub(crate) fn codegen_canonicalize(
         #dispatch_delete
     };
 
-    let inner_settle_body = if !has_confluents {
-        let call_analyses = if theory.analyses.is_empty() {
-            quote! {}
-        } else {
-            let fn_ident = format_ident!("settle_analyses");
-            let body = quote! {
-                #ctx_local_bind
-                #analysis_propagate
-            };
-            let call = shards.emit_helper(
-                quote! { #[allow(unused_mut, unused_variables)] },
-                &fn_ident,
-                ctx_param_decl.clone(),
-                quote! {},
-                body,
-                ctx_arg_pass.clone(),
-                false,
-            );
-            if shards.enabled {
-                quote! { #call; }
-            } else {
-                quote! { self.#fn_ident(#ctx_arg_sole); }
-            }
-        };
-        quote! {
-            let mut __touched_mask = [0u64; #num_mask_words];
-            #(#seen_uprooted_inits)*
-            let mut any_deleted = false;
-            #settle_core
-            // eager e-class analyses
-            #call_analyses
-            #(#mark_analysis_targets)*
-        }
+    let call_analyses = if theory.analyses.is_empty() {
+        quote! {}
     } else {
-        let fn_ident = format_ident!("settle_analyses_and_confluents");
+        let fn_ident = format_ident!("settle_analyses");
         let body = quote! {
             #ctx_local_bind
-            // snapshot newly inserted/re-canonicalized rows before analysis_propagate drains `analysis_new`
-            #confluent_snapshots
-            // eager e-class analyses
             #analysis_propagate
-            if !run_confluent {
-                return false;
-            }
-            let mut __confluent_hook_fired = false;
-            #confluent_propagate
-            __confluent_hook_fired
         };
         let call = shards.emit_helper(
             quote! { #[allow(unused_mut, unused_variables)] },
             &fn_ident,
-            quote! { , run_confluent: bool #ctx_param_decl },
-            quote! { -> bool },
+            ctx_param_decl.clone(),
+            quote! {},
             body,
-            quote! { , __hook_iter < 15 #ctx_arg_pass },
+            ctx_arg_pass.clone(),
             false,
         );
-        let call_expr = if shards.enabled {
-            call
+        if shards.enabled {
+            quote! { #call; }
         } else {
-            quote! { self.#fn_ident(__hook_iter < 15 #ctx_arg_pass) }
-        };
-        quote! {
-            let mut __touched_mask = [0u64; #num_mask_words];
-            #(#seen_uprooted_inits)*
-            let mut any_deleted = false;
-            for __hook_iter in 0..16usize {
-                #settle_core
-                let __confluent_hook_fired = #call_expr;
-                #(#mark_analysis_targets)*
-                if !__confluent_hook_fired {
-                    break;
-                }
-            }
+            quote! { self.#fn_ident(#ctx_arg_sole); }
         }
+    };
+    let inner_settle_body = quote! {
+        let mut __touched_mask = [0u64; #num_mask_words];
+        #(#seen_uprooted_inits)*
+        let mut any_deleted = false;
+        #settle_core
+        // eager e-class analyses
+        #call_analyses
+        #(#mark_analysis_targets)*
     };
 
     let confluent_steps: Vec<TokenStream> = theory
         .named_rulesets
         .iter()
-        .filter(|plan| plan.confluent && (!plan.rule_tries.is_empty() || !plan.custom_rules.is_empty()))
+        .filter(|plan| plan.confluent && !plan.rule_tries.is_empty())
         .map(|plan| {
             let last_run_field = ident::ruleset_last_run(plan.name);
             let apply_fn = ident::ruleset_apply(plan.name);
-            let cond = combine_trigger_with_custom(
-                trigger_condition(&plan.rule_tries, &plan.rule_variables, theory, global_idx, best_direct),
-                plan.rule_tries.is_empty(),
-                &plan.custom_rules,
+            let cond = trigger_condition(
+                &plan.rule_tries,
+                &plan.rule_variables,
                 theory,
+                global_idx,
+                best_direct,
             )
             .unwrap_or_else(|| quote! { true });
+            let apply_confluent = if theory.features.stats {
+                quote! {
+                    let __t0 = runtime::STATS_ENABLED.then(runtime::MonotonicTimer::now);
+                    self.#apply_fn(since #ctx_arg_pass);
+                    if let Some(__t0) = __t0 {
+                        let __dt = __t0.elapsed();
+                        self.stats.confluent_time += __dt;
+                    }
+                }
+            } else {
+                quote! {
+                    self.#apply_fn(since #ctx_arg_pass);
+                }
+            };
             quote! {
                 {
                     let since = self.#last_run_field;
                     if #cond {
                         self.#last_run_field = self.latest_timestamp;
-                        let __t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
-                        self.#apply_fn(since #ctx_arg_pass);
-                        if let Some(__t0) = __t0 {
-                            let __dt = __t0.elapsed();
-                            self.stats.confluent_time += __dt;
-                        }
+                        #apply_confluent
                         __confluent_fired = true;
                     }
                 }
@@ -470,19 +396,100 @@ pub(crate) fn codegen_canonicalize(
         }
     };
 
+    let (
+        stats_canon_start,
+        stats_settle_start,
+        stats_settle_end,
+        stats_fin_start,
+        stats_fin_end,
+        stats_best_start,
+        stats_best_end,
+        stats_agg_start,
+        stats_agg_end,
+        stats_canon_end,
+        stats_reset,
+    ) = if theory.features.stats {
+        (
+            quote! {
+                let __canon_t0 = runtime::STATS_ENABLED.then(runtime::MonotonicTimer::now);
+                if runtime::STATS_ENABLED {
+                    self.stats.canonicalize_calls += 1;
+                }
+            },
+            quote! { let __settle_t0 = runtime::STATS_ENABLED.then(runtime::MonotonicTimer::now); },
+            quote! {
+                if let Some(__t) = __settle_t0 {
+                    self.stats.settle_time += __t.elapsed();
+                }
+            },
+            quote! { let __fin_t0 = runtime::STATS_ENABLED.then(runtime::MonotonicTimer::now); },
+            quote! {
+                if let Some(__t) = __fin_t0 {
+                    self.stats.finalize_time += __t.elapsed();
+                }
+            },
+            quote! { let __best_t0 = runtime::STATS_ENABLED.then(runtime::MonotonicTimer::now); },
+            quote! {
+                if let Some(__t) = __best_t0 {
+                    self.stats.best_sync_time += __t.elapsed();
+                }
+            },
+            quote! { let __agg_t0 = runtime::STATS_ENABLED.then(runtime::MonotonicTimer::now); },
+            quote! {
+                if let Some(__t) = __agg_t0 {
+                    self.stats.aggregate_time += __t.elapsed();
+                }
+            },
+            quote! {
+                if let Some(__t) = __canon_t0 {
+                    self.stats.canonicalize_time += __t.elapsed();
+                }
+                if runtime::STATS_ENABLED && changed {
+                    self.stats.canonicalize_changed += 1;
+                }
+            },
+            quote! {
+                if runtime::STATS_ENABLED {
+                    self.stats.clear();
+                }
+            },
+        )
+    } else {
+        (
+            quote! {},
+            quote! {},
+            quote! {},
+            quote! {},
+            quote! {},
+            quote! {},
+            quote! {},
+            quote! {},
+            quote! {},
+            quote! {},
+            quote! {},
+        )
+    };
+    let match_cap_reset = theory.features.match_cap.then(|| {
+        quote! {
+            self.match_cap = 0;
+            self.match_count = 0;
+        }
+    });
+    let cp_stack_reset = theory
+        .features
+        .checkpoints
+        .then(|| quote! { self.cp_stack.clear(); });
+
     quote! {
         #confluent_driver
         #[allow(unused_mut, unused_variables)]
         #[inline(never)]
         fn canonicalize_once(&mut self #ctx_param_decl) -> bool {
             #ctx_local_bind
-            let __canon_t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
-            if runtime::STATS_ENABLED {
-                self.stats.canonicalize_calls += 1;
-            }
+            #stats_canon_start
             let has_pending_globals = false #(|| self.#global_type.has_pending())*;
-            let has_pending_agg = false #(|| self.#agg_force_sync_idents)*;
-            let has_pending_best = false #(|| self.#best_needs_sync_idents)*;
+            let has_pending_agg = false #(|| self.#agg_ctrl_idents.force_sync)*;
+            let has_pending_best = false #(|| self.#best_state_idents.needs_sync)*;
             if !self.delta.has_new_inserts() && self.uf.num_uprooted() == 0 && !has_pending_globals && !has_pending_agg && !has_pending_best {
                 return false;
             }
@@ -491,11 +498,9 @@ pub(crate) fn codegen_canonicalize(
             self.needs_clear_mask = [0u64; #num_mask_words];
             #dispatch_clear_new
 
-            let __settle_t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
+            #stats_settle_start
             #inner_settle_body
-            if let Some(__t) = __settle_t0 {
-                self.stats.settle_time += __t.elapsed();
-            }
+            #stats_settle_end
 
             // finalize
             const __AGG_SRC_MASK: [u64; #num_mask_words] = [#(#agg_src_mask),*];
@@ -504,35 +509,25 @@ pub(crate) fn codegen_canonicalize(
                 __finalize_mask[__wi] = __touched_mask[__wi] | (__prev_clear[__wi] & __AGG_SRC_MASK[__wi]);
                 self.needs_clear_mask[__wi] |= __finalize_mask[__wi];
             }
-            let __fin_t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
+            #stats_fin_start
             #dispatch_finalize
-            if let Some(__t) = __fin_t0 {
-                self.stats.finalize_time += __t.elapsed();
-            }
+            #stats_fin_end
 
             #(#global_type_update_stmts)*
             let mut changed = self.uf.num_uprooted() > 0 || any_deleted;
-            let __best_t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
+            #stats_best_start
             #best_enode_propagate
-            if let Some(__t) = __best_t0 {
-                self.stats.best_sync_time += __t.elapsed();
-            }
-            let __agg_t0 = runtime::STATS_ENABLED.then(std::time::Instant::now);
+            #stats_best_end
+            #stats_agg_start
             #aggregate_propagate
-            if let Some(__t) = __agg_t0 {
-                self.stats.aggregate_time += __t.elapsed();
-            }
+            #stats_agg_end
             #( changed |= self.#global_type.update_finalize(self.latest_timestamp); )*
             #dispatch_has_new
             self.uf.reset_num_uprooted();
-            if let Some(__t) = __canon_t0 {
-                self.stats.canonicalize_time += __t.elapsed();
-            }
-            if runtime::STATS_ENABLED && changed {
-                self.stats.canonicalize_changed += 1;
-            }
+            #stats_canon_end
             changed
         }
+        #[allow(dead_code)]
         fn deferred_update(&mut self) {
             #(self.#relation_ident.deferred_update();)*
         }
@@ -561,14 +556,11 @@ pub(crate) fn codegen_canonicalize(
             self.needs_clear_mask = [0u64; #num_mask_words];
             #(#agg_limit_resets)*
             #(#best_enode_resets)*
-            self.match_cap = 0;
-            self.match_count = 0;
-            self.cp_stack.clear();
+            #match_cap_reset
+            #cp_stack_reset
             self.snapshots.clear();
             self.init(#ctx_arg_sole);
-            if runtime::STATS_ENABLED {
-                self.stats.clear();
-            }
+            #stats_reset
         }
         #[allow(unreachable_pub)]
         pub fn sync_all_rulesets(&mut self) {

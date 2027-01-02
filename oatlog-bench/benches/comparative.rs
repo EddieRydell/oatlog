@@ -8,14 +8,16 @@ fn quick_bench() {
     let mut criterion: Criterion<WallTime> =
         Criterion::default().sample_size(10).configure_from_args();
 
-    for (name, limit, oatlog, _egglog) in oatlog_bench::BENCHMARKS.into_iter() {
-        // for i in 0..=limit {
+    for (name, _limit, oatlog, _egglog) in oatlog_bench::BENCHMARKS {
         let i = 11;
         criterion.bench_function(&format!("oatlog_{name}{i}"), |b| b.iter(|| oatlog(i)));
-        // }
     }
 
-    for (name, oatlog, _egglog) in oatlog_bench::SATURATING_BENCHMARKS.into_iter() {
+    for (name, oatlog, _egglog) in oatlog_bench::SATURATING_BENCHMARKS {
         criterion.bench_function(&format!("oatlog_{name}"), |b| b.iter(oatlog));
+    }
+
+    for (name, oatlog) in oatlog_bench::EXTENSION_BENCHMARKS {
+        criterion.bench_function(&format!("oatlog_ext_{name}"), |b| b.iter(oatlog));
     }
 }
