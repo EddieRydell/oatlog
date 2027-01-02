@@ -287,6 +287,7 @@ mod ast {
             sort: Str,
             output: Str,
             merge: Option<Spanned<Expr>>,
+            modify: Option<Str>,
             on_insert: Vec<(Str, Str)>,
         },
         /// Declare an incremental grouped aggregate or top-K / bottom-K selection relation
@@ -714,8 +715,8 @@ mod parse {
                 }
             ),
             "analysis" => usage!(
-                "(analysis <name> (<sort>) <output sort> :merge <expr> :on-insert ((<ctor> <make-fn>)*))",
-                "(analysis <name> (<sort>) <output sort> :no-merge :on-insert ((<ctor> <make-fn>)*))",
+                "(analysis <name> (<sort>) <output sort> :merge <expr> (:modify \"<rust_fn>\")? :on-insert ((<ctor> <make-fn>)*))",
+                "(analysis <name> (<sort>) <output sort> :no-merge (:modify \"<rust_fn>\")? :on-insert ((<ctor> <make-fn>)*))",
                 {
                     pattern!(args, [(Atom name), (List input (|x| x.atom("sort"))), (Atom output), (options @ ..)]);
                     let [sort] = input.as_slice() else {
@@ -723,10 +724,20 @@ mod parse {
                     };
                     let sort = *sort;
                     let mut merge = None;
+                    let mut modify = None;
                     let mut on_insert = Vec::new();
                     options!(options,
                         (":merge", [x]) => { merge = Some(parse_expr(*x)?); }
                         (":no-merge", []) => {}
+                        (":modify", [x]) => {
+                            let Sexp::Literal(lit) = **x else {
+                                return err_!(x.span, "expected string literal for :modify");
+                            };
+                            let Literal::String(s) = *lit else {
+                                return err_!(x.span, "expected string literal for :modify");
+                            };
+                            modify = Some(Spanned::new(s, x.span));
+                        }
                         (":on-insert", [x]) => {
                             let Sexp::List(pairs) = **x else {
                                 return err_!(x.span, "expected list of (<ctor> <make-fn>) pairs for :on-insert");
@@ -745,6 +756,7 @@ mod parse {
                         sort,
                         output,
                         merge,
+                        modify,
                         on_insert,
                     }
                 }
@@ -1623,11 +1635,16 @@ mod roundtrip {
                     sort,
                     output,
                     merge,
+                    modify,
                     on_insert,
                 } => {
                     let merge = match merge {
                         Some(expr) => format!(":merge {expr}"),
                         None => ":no-merge".to_string(),
+                    };
+                    let modify_s = match modify {
+                        Some(m) => format!(" :modify \"{m}\""),
+                        None => String::new(),
                     };
                     let hooks = on_insert
                         .iter()
@@ -1635,7 +1652,7 @@ mod roundtrip {
                         .join(" ");
                     write!(
                         f,
-                        "(analysis {name} ({sort}) {output} {merge} :on-insert ({hooks}))"
+                        "(analysis {name} ({sort}) {output} {merge}{modify_s} :on-insert ({hooks}))"
                     )
                 }
                 Statement::Aggregate {
@@ -2058,6 +2075,7 @@ mod shrink {
                     sort: _,
                     output: _,
                     merge: _,
+                    modify: _,
                     on_insert: _,
                 }
                 | Statement::Aggregate { .. }

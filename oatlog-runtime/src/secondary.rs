@@ -138,7 +138,12 @@ impl<K: Copy + Ord + Hash, V: Copy + Ord> DeferredSecondaryIndex<K, V> {
     /// [`Self::apply_diff`], or `false` if the index was never built, invalidated, or too far
     /// behind (in which case [`Self::apply_diff`] will invalidate it for lazy rebuild).
     #[inline(never)]
-    pub fn catchup<R>(&mut self, all: &[R], old_all_len: usize, extract: impl Fn(&R) -> (K, V)) -> bool {
+    pub fn catchup<R>(
+        &mut self,
+        all: &[R],
+        old_all_len: usize,
+        extract: impl Fn(&R) -> (K, V),
+    ) -> bool {
         if self.indexed_len == old_all_len {
             return true;
         }
@@ -378,7 +383,14 @@ mod tests {
         all.push((2, 2002));
         let new_all_len = all.len();
 
-        idx.apply_diff(&removed, &readded, &all, old_all_len, new_all_len, |&(k, v)| (k, v));
+        idx.apply_diff(
+            &removed,
+            &readded,
+            &all,
+            old_all_len,
+            new_all_len,
+            |&(k, v)| (k, v),
+        );
         assert_eq!(idx.indexed_len, new_all_len);
         assert!(!sorted_vals(&idx, 0).contains(&0));
         assert!(!sorted_vals(&idx, 1).contains(&1));
@@ -388,7 +400,14 @@ mod tests {
 
         // Large diff invalidates instead of applying incrementally
         let big_removed: Vec<(u32, u32)> = all[..10].to_vec();
-        idx.apply_diff(&big_removed, &[], &all, new_all_len, new_all_len, |&(k, v)| (k, v));
+        idx.apply_diff(
+            &big_removed,
+            &[],
+            &all,
+            new_all_len,
+            new_all_len,
+            |&(k, v)| (k, v),
+        );
         assert!(idx.is_invalidated());
 
         // Clear and release reset indexed_len

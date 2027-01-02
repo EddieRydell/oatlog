@@ -74,8 +74,7 @@ pub(crate) fn emit_lir_theory(theory: hir::Theory) -> (hir::Theory, tir::Trie, l
                     rule_tries: Vec::new(),
                 }
             } else {
-                let (mut variables, trie) =
-                    tir::schedule_rules(rules.clone(), &theory.relations);
+                let (mut variables, trie) = tir::schedule_rules(rules.clone(), &theory.relations);
                 let (rule_tries, rule_variables) =
                     tir::lowering(&trie, &mut variables, &theory.relations, &mut table_uses);
                 lir::CheckPlan {

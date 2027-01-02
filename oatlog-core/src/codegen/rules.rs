@@ -1,7 +1,9 @@
 use crate::{
     codegen::{CodegenCtx, ident, query},
     ids::{ColumnId, GlobalId, IndexId, RelationId, TypeId, VariableId},
-    lir::{IndexInfo, Premise, PremiseKind, RelationData, RelationKind, RuleTrie, Theory, VariableData},
+    lir::{
+        IndexInfo, Premise, PremiseKind, RelationData, RelationKind, RuleTrie, Theory, VariableData,
+    },
     typed_vec::TVec,
 };
 use proc_macro2::{Group, Ident, TokenStream, TokenTree};
@@ -152,7 +154,11 @@ fn split_trie_rec(trie: &RuleTrie, max_size: usize, out: &mut Vec<RuleTrie>) {
 
     if trie.then.len() == 1 {
         let mut child_parts = Vec::new();
-        split_trie_rec(&trie.then[0], max_size.saturating_sub(1).max(1), &mut child_parts);
+        split_trie_rec(
+            &trie.then[0],
+            max_size.saturating_sub(1).max(1),
+            &mut child_parts,
+        );
         for part in child_parts {
             out.push(RuleTrie {
                 premise: trie.premise.clone(),
@@ -284,7 +290,13 @@ pub(crate) fn deferred_index_calls(
 ) -> Vec<TokenStream> {
     let mut needed_indexes = BTreeSet::new();
     let mut bound_vars = BTreeSet::new();
-    collect_non_fd_indexes(tries, relations, best_direct, &mut bound_vars, &mut needed_indexes);
+    collect_non_fd_indexes(
+        tries,
+        relations,
+        best_direct,
+        &mut bound_vars,
+        &mut needed_indexes,
+    );
     needed_indexes
         .into_iter()
         .filter_map(|(rel_id, idx_id)| {
@@ -434,7 +446,8 @@ pub(crate) fn codegen_ruleset_methods(
         }
     };
 
-    let early_skip_cond = trigger_condition(rule_tries, rule_variables, theory, global_idx, best_direct);
+    let early_skip_cond =
+        trigger_condition(rule_tries, rule_variables, theory, global_idx, best_direct);
     let early_skip = early_skip_cond.as_ref().map_or_else(
         || quote! {},
         |cond| {

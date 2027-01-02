@@ -2821,15 +2821,16 @@ mod test {
                 // Custom Rust helper gated on `t.num_.last_modified() > since`:
                 // fires once on Num, unions 7 -> 14, then early-skips on unchanged Num.
                 let mut since = TimeStamp(0);
-                let run_custom_pass = |t: &mut Theory, since: &mut TimeStamp, ctx: &mut CustomCtx| -> bool {
-                    if t.num_.last_modified() <= *since {
-                        return false;
-                    }
-                    let prev = *since;
-                    *since = t.num_.last_modified();
-                    custom_double_nums(t, prev, ctx);
-                    t.canonicalize(ctx)
-                };
+                let run_custom_pass =
+                    |t: &mut Theory, since: &mut TimeStamp, ctx: &mut CustomCtx| -> bool {
+                        if t.num_.last_modified() <= *since {
+                            return false;
+                        }
+                        let prev = *since;
+                        *since = t.num_.last_modified();
+                        custom_double_nums(t, prev, ctx);
+                        t.canonicalize(ctx)
+                    };
 
                 assert!(run_custom_pass(&mut t, &mut since, &mut ctx));
                 assert_eq!(ctx.custom_calls, 1);
@@ -3905,7 +3906,10 @@ mod test {
                 t.canonicalize();
                 assert_eq!(t.get_term_total(a01), Some(10));
                 assert_eq!(t.get_term_total(a_nested), Some(4));
-                assert_eq!(t.top_term_.iter_all().collect::<Vec<_>>(), vec![(t.find(a01),)]);
+                assert_eq!(
+                    t.top_term_.iter_all().collect::<Vec<_>>(),
+                    vec![(t.find(a01),)]
+                );
 
                 // 4. Incremental best-enode + :best premise.
                 let (best_cost_before, _, _) = t.best_term(a_nested.id).expect("best_term");
@@ -3955,5 +3959,152 @@ mod test {
                 );
             }
         }
+    }
+
+    #[test]
+    fn analysis_modify_constant_folding() {
+        fn modify_const(theory: &mut Theory, e: Expr, val: i64) {
+            if val != i64::MIN {
+                let c = theory.make_num(val);
+                if theory.find(e) != theory.find(c) {
+                    theory.union(e, c);
+                }
+            }
+        }
+
+        oatlog::compile_egraph_strict!(
+            (
+                (datatype Expr
+                    (Num i64)
+                    (Var i64)
+                    (Add Expr Expr)
+                    (Mul Expr Expr))
+            )
+            {
+                #[prim_func(name = "c-merge")]
+                fn c_merge(a: i64, b: i64) -> i64 {
+                    if a != i64::MIN { a } else { b }
+                }
+
+                #[prim_func(name = "c-num")]
+                fn c_num(x: i64) -> i64 {
+                    x
+                }
+
+                #[prim_func(name = "c-var")]
+                fn c_var(_x: i64) -> i64 {
+                    i64::MIN
+                }
+
+                #[prim_func(name = "c-add")]
+                fn c_add(a: i64, b: i64) -> i64 {
+                    if a != i64::MIN && b != i64::MIN {
+                        a + b
+                    } else {
+                        i64::MIN
+                    }
+                }
+
+                #[prim_func(name = "c-mul")]
+                fn c_mul(a: i64, b: i64) -> i64 {
+                    if a != i64::MIN && b != i64::MIN {
+                        a * b
+                    } else {
+                        i64::MIN
+                    }
+                }
+            }
+            (
+                (analysis const-val (Expr) i64
+                    :merge (c-merge old new)
+                    :modify "modify_const"
+                    :on-insert (
+                        (Num c-num)
+                        (Var c-var)
+                        (Add c-add)
+                        (Mul c-mul)
+                    ))
+            )
+        );
+
+        let mut t = Theory::new();
+        let n2 = t.make_num(2);
+        let n3 = t.make_num(3);
+        let n4 = t.make_num(4);
+        let m = t.make_mul(n3, n4);
+        let s = t.make_add(n2, m);
+        t.canonicalize();
+        let n14 = t.make_num(14);
+        t.canonicalize();
+        assert_eq!(t.find(s), t.find(n14));
+
+        // Post-union propagation triggers `:modify` on parent too.
+        let v = t.make_var(0);
+        let p = t.make_add(v, n3);
+        t.canonicalize();
+        let n10 = t.make_num(10);
+        t.union(v, n10);
+        t.canonicalize();
+        let n13 = t.make_num(13);
+        t.canonicalize();
+        assert_eq!(t.find(p), t.find(n13));
+    }
+
+    #[test]
+    fn analysis_modify_slotted_constant_folding() {
+        fn modify_slotted(theory: &mut Theory, e: oatlog::runtime::Applied<Term>, val: i64) {
+            if val != i64::MIN && e.map == oatlog::runtime::SlotMapId::EMPTY {
+                let c = theory.make_num(val);
+                if theory.find(e) != theory.find(c) {
+                    theory.union(e, c);
+                }
+            }
+        }
+
+        oatlog::compile_egraph_strict!(
+            (
+                (datatype Term :slotted
+                    (Num i64)
+                    (Add Term Term))
+            )
+            {
+                #[prim_func(name = "sc-merge")]
+                fn sc_merge(a: i64, b: i64) -> i64 {
+                    if a != i64::MIN { a } else { b }
+                }
+
+                #[prim_func(name = "sc-num")]
+                fn sc_num(x: i64) -> i64 {
+                    x
+                }
+
+                #[prim_func(name = "sc-add")]
+                fn sc_add(a: i64, b: i64) -> i64 {
+                    if a != i64::MIN && b != i64::MIN {
+                        a + b
+                    } else {
+                        i64::MIN
+                    }
+                }
+            }
+            (
+                (analysis sconst (Term) i64
+                    :merge (sc-merge old new)
+                    :modify "modify_slotted"
+                    :on-insert (
+                        (Num sc-num)
+                        (Add sc-add)
+                    ))
+            )
+        );
+
+        let mut t = Theory::new();
+        let a = t.make_num(5);
+        let b = t.make_num(7);
+        let s = t.make_add(a, b);
+        t.canonicalize();
+        let n12 = t.make_num(12);
+        t.canonicalize();
+        assert_eq!(t.find(s), t.find(n12));
     }
 }

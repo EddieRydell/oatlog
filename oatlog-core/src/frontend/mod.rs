@@ -736,9 +736,10 @@ impl Parser {
                 sort,
                 output,
                 merge,
+                modify,
                 on_insert,
             } => {
-                self.add_analysis(name, sort, output, merge, on_insert)?;
+                self.add_analysis(name, sort, output, merge, modify, on_insert)?;
             }
             egglog_ast::Statement::Aggregate {
                 name,
@@ -2170,9 +2171,7 @@ impl Parser {
                             Expr::Var(..) => return err!("invalid lattice"),
                             Expr::Call(merge_name, args) => {
                                 let [a, b] = args.as_slice() else {
-                                    return err!(
-                                        "lattice computations must only take 2 arguments"
-                                    );
+                                    return err!("lattice computations must only take 2 arguments");
                                 };
 
                                 let mut has_old = false;
@@ -2403,6 +2402,7 @@ impl Parser {
         sort: Str,
         output: Str,
         merge: Option<Spanned<Expr>>,
+        modify: Option<Str>,
         on_insert: Vec<(Str, Str)>,
     ) -> MResult<()> {
         let sort_ty = self.type_ids.lookup(sort)?;
@@ -2535,6 +2535,7 @@ impl Parser {
             analysis_rel,
             sort: sort_ty,
             val_ty,
+            modify_fn: modify.map(|m| *m),
             hooks,
         });
         Ok(())

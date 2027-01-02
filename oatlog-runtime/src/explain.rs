@@ -307,12 +307,7 @@ impl ExplainForest {
         self.edges.entry(from).or_default().push((to, reason));
     }
 
-    fn record_union_internal(
-        &mut self,
-        ta: InternedId,
-        tb: InternedId,
-        reason: InternalReason,
-    ) {
+    fn record_union_internal(&mut self, ta: InternedId, tb: InternedId, reason: InternalReason) {
         if ta == tb {
             return;
         }
@@ -339,8 +334,14 @@ impl ExplainForest {
             return;
         }
         let sort_id = self.intern_sort(sort);
-        let ta = InternedId { sort: sort_id, id: a };
-        let tb = InternedId { sort: sort_id, id: b };
+        let ta = InternedId {
+            sort: sort_id,
+            id: a,
+        };
+        let tb = InternedId {
+            sort: sort_id,
+            id: b,
+        };
         let internal = match reason {
             RawReason::Explicit(s) => InternalReason::Explicit(s),
             RawReason::Rule(s) => InternalReason::Rule(s),

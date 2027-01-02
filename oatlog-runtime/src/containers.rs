@@ -47,9 +47,7 @@ fn normalize_map_vec<K: Copy + Ord, V: Copy>(val: &mut Vec<(K, V)>) {
 }
 
 #[cfg(feature = "serde")]
-fn rebuild_intern_table<Id: EclassRepr, E: Eq + Hash>(
-    entries: &[Option<Vec<E>>],
-) -> HashTable<Id> {
+fn rebuild_intern_table<Id: EclassRepr, E: Eq + Hash>(entries: &[Option<Vec<E>>]) -> HashTable<Id> {
     let mut intern: HashTable<Id> = HashTable::with_capacity(entries.len());
     for (idx, slot) in entries.iter().enumerate() {
         let Some(val) = slot else {
@@ -151,7 +149,9 @@ impl<Id: EclassRepr, T: Copy + Eq + Hash> VecArena<Id, T> {
     fn find_interned(&self, h: u64, val: &[T]) -> Option<Id> {
         let entries = &self.entries;
         self.intern
-            .find(h, |&id| entries[id.inner() as usize].as_deref() == Some(val))
+            .find(h, |&id| {
+                entries[id.inner() as usize].as_deref() == Some(val)
+            })
             .copied()
     }
 
@@ -346,7 +346,9 @@ impl<Id: EclassRepr, T: Copy + Eq + Ord + Hash> SetArena<Id, T> {
     fn find_interned(&self, h: u64, val: &[T]) -> Option<Id> {
         let entries = &self.entries;
         self.intern
-            .find(h, |&id| entries[id.inner() as usize].as_deref() == Some(val))
+            .find(h, |&id| {
+                entries[id.inner() as usize].as_deref() == Some(val)
+            })
             .copied()
     }
 
@@ -507,8 +509,12 @@ mod serde_map_arena {
         }
     }
 
-    impl<'de, Id: EclassRepr, K: Deserialize<'de> + Copy + Ord + Hash, V: Deserialize<'de> + Copy + Eq + Hash>
-        Deserialize<'de> for MapArena<Id, K, V>
+    impl<
+        'de,
+        Id: EclassRepr,
+        K: Deserialize<'de> + Copy + Ord + Hash,
+        V: Deserialize<'de> + Copy + Eq + Hash,
+    > Deserialize<'de> for MapArena<Id, K, V>
     {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
             let mut raw = RawMapArena::<K, V>::deserialize(deserializer)?;
@@ -546,7 +552,9 @@ impl<Id: EclassRepr, K: Copy + Eq + Ord + Hash, V: Copy + Eq + Hash> MapArena<Id
     fn find_interned(&self, h: u64, val: &[(K, V)]) -> Option<Id> {
         let entries = &self.entries;
         self.intern
-            .find(h, |&id| entries[id.inner() as usize].as_deref() == Some(val))
+            .find(h, |&id| {
+                entries[id.inner() as usize].as_deref() == Some(val)
+            })
             .copied()
     }
 
@@ -915,7 +923,8 @@ mod tests {
         assert_ne!(v0, v1);
 
         elem_uf.union(e0, e1);
-        let changed = arena.canonicalize_sym(&mut c_uf, elem_uf.num_uprooted(), |x| elem_uf.find(x));
+        let changed =
+            arena.canonicalize_sym(&mut c_uf, elem_uf.num_uprooted(), |x| elem_uf.find(x));
         assert!(changed);
         assert!(c_uf.are_equal(v0, v1));
         let root = c_uf.find(v0);
@@ -944,7 +953,8 @@ mod tests {
         assert_eq!(arena.intern_sym(&mut c_uf, vec![e0, e2]), s0);
 
         elem_uf.union(e0, e1);
-        let changed = arena.canonicalize_sym(&mut c_uf, elem_uf.num_uprooted(), |x| elem_uf.find(x));
+        let changed =
+            arena.canonicalize_sym(&mut c_uf, elem_uf.num_uprooted(), |x| elem_uf.find(x));
         assert!(changed);
         assert!(c_uf.are_equal(s0, s1));
         let root = c_uf.find(s0);
@@ -1013,7 +1023,10 @@ mod tests {
         assert_eq!(map_get(&m, &2), None);
         assert!(map_contains(&m, &5));
         assert!(!map_contains(&m, &4));
-        assert_eq!(map_insert(&m, 2, 20), vec![(1, 10), (2, 20), (3, 30), (5, 50)]);
+        assert_eq!(
+            map_insert(&m, 2, 20),
+            vec![(1, 10), (2, 20), (3, 30), (5, 50)]
+        );
         assert_eq!(map_insert(&m, 3, 300), vec![(1, 10), (3, 300), (5, 50)]);
         assert_eq!(map_remove(&m, &3), vec![(1, 10), (5, 50)]);
         assert_eq!(map_remove(&m, &4), vec![(1, 10), (3, 30), (5, 50)]);

@@ -581,7 +581,9 @@ mod serde_string_intern {
                     .find(h, |&existing| to_string[existing.0 as usize] == *s)
                     .is_none()
                 {
-                    to_id.insert_unique(h, id, |&existing| hash_str(&to_string[existing.0 as usize]));
+                    to_id.insert_unique(h, id, |&existing| {
+                        hash_str(&to_string[existing.0 as usize])
+                    });
                 }
             }
             Ok(Self { to_string, to_id })
@@ -605,8 +607,9 @@ impl StringIntern {
         let next_id = IString(u32::try_from(self.to_string.len()).expect("StringIntern overflow"));
         self.to_string.push(s);
         let to_string = &self.to_string;
-        self.to_id
-            .insert_unique(h, next_id, |&existing| hash_str(&to_string[existing.0 as usize]));
+        self.to_id.insert_unique(h, next_id, |&existing| {
+            hash_str(&to_string[existing.0 as usize])
+        });
         next_id
     }
     #[inline]
@@ -619,8 +622,9 @@ impl StringIntern {
         let next_id = IString(u32::try_from(self.to_string.len()).expect("StringIntern overflow"));
         self.to_string.push(s.to_owned());
         let to_string = &self.to_string;
-        self.to_id
-            .insert_unique(h, next_id, |&existing| hash_str(&to_string[existing.0 as usize]));
+        self.to_id.insert_unique(h, next_id, |&existing| {
+            hash_str(&to_string[existing.0 as usize])
+        });
         next_id
     }
     #[must_use]
@@ -1677,7 +1681,8 @@ mod tests {
                 key: &'static str,
                 v: &T,
             ) -> Result<(), ErrMsg> {
-                self.0.push((Val::Str(key.to_owned()), v.serialize(ValSer)?));
+                self.0
+                    .push((Val::Str(key.to_owned()), v.serialize(ValSer)?));
                 Ok(())
             }
             fn end(self) -> Result<Val, ErrMsg> {
@@ -1710,45 +1715,102 @@ mod tests {
             type SerializeStruct = StructSer;
             type SerializeStructVariant = StructSer;
 
-            fn serialize_bool(self, v: bool) -> Result<Val, ErrMsg> { Ok(Val::Bool(v)) }
-            fn serialize_i8(self, v: i8) -> Result<Val, ErrMsg> { Ok(Val::I64(i64::from(v))) }
-            fn serialize_i16(self, v: i16) -> Result<Val, ErrMsg> { Ok(Val::I64(i64::from(v))) }
-            fn serialize_i32(self, v: i32) -> Result<Val, ErrMsg> { Ok(Val::I64(i64::from(v))) }
-            fn serialize_i64(self, v: i64) -> Result<Val, ErrMsg> { Ok(Val::I64(v)) }
-            fn serialize_u8(self, v: u8) -> Result<Val, ErrMsg> { Ok(Val::U64(u64::from(v))) }
-            fn serialize_u16(self, v: u16) -> Result<Val, ErrMsg> { Ok(Val::U64(u64::from(v))) }
-            fn serialize_u32(self, v: u32) -> Result<Val, ErrMsg> { Ok(Val::U64(u64::from(v))) }
-            fn serialize_u64(self, v: u64) -> Result<Val, ErrMsg> { Ok(Val::U64(v)) }
-            fn serialize_f32(self, v: f32) -> Result<Val, ErrMsg> { Ok(Val::F64(f64::from(v))) }
-            fn serialize_f64(self, v: f64) -> Result<Val, ErrMsg> { Ok(Val::F64(v)) }
-            fn serialize_char(self, v: char) -> Result<Val, ErrMsg> { Ok(Val::Str(v.to_string())) }
-            fn serialize_str(self, v: &str) -> Result<Val, ErrMsg> { Ok(Val::Str(v.to_owned())) }
-            fn serialize_bytes(self, v: &[u8]) -> Result<Val, ErrMsg> {
-                Ok(Val::Seq(v.iter().map(|&b| Val::U64(u64::from(b))).collect()))
+            fn serialize_bool(self, v: bool) -> Result<Val, ErrMsg> {
+                Ok(Val::Bool(v))
             }
-            fn serialize_none(self) -> Result<Val, ErrMsg> { Ok(Val::None) }
+            fn serialize_i8(self, v: i8) -> Result<Val, ErrMsg> {
+                Ok(Val::I64(i64::from(v)))
+            }
+            fn serialize_i16(self, v: i16) -> Result<Val, ErrMsg> {
+                Ok(Val::I64(i64::from(v)))
+            }
+            fn serialize_i32(self, v: i32) -> Result<Val, ErrMsg> {
+                Ok(Val::I64(i64::from(v)))
+            }
+            fn serialize_i64(self, v: i64) -> Result<Val, ErrMsg> {
+                Ok(Val::I64(v))
+            }
+            fn serialize_u8(self, v: u8) -> Result<Val, ErrMsg> {
+                Ok(Val::U64(u64::from(v)))
+            }
+            fn serialize_u16(self, v: u16) -> Result<Val, ErrMsg> {
+                Ok(Val::U64(u64::from(v)))
+            }
+            fn serialize_u32(self, v: u32) -> Result<Val, ErrMsg> {
+                Ok(Val::U64(u64::from(v)))
+            }
+            fn serialize_u64(self, v: u64) -> Result<Val, ErrMsg> {
+                Ok(Val::U64(v))
+            }
+            fn serialize_f32(self, v: f32) -> Result<Val, ErrMsg> {
+                Ok(Val::F64(f64::from(v)))
+            }
+            fn serialize_f64(self, v: f64) -> Result<Val, ErrMsg> {
+                Ok(Val::F64(v))
+            }
+            fn serialize_char(self, v: char) -> Result<Val, ErrMsg> {
+                Ok(Val::Str(v.to_string()))
+            }
+            fn serialize_str(self, v: &str) -> Result<Val, ErrMsg> {
+                Ok(Val::Str(v.to_owned()))
+            }
+            fn serialize_bytes(self, v: &[u8]) -> Result<Val, ErrMsg> {
+                Ok(Val::Seq(
+                    v.iter().map(|&b| Val::U64(u64::from(b))).collect(),
+                ))
+            }
+            fn serialize_none(self) -> Result<Val, ErrMsg> {
+                Ok(Val::None)
+            }
             fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<Val, ErrMsg> {
                 Ok(Val::Some(Box::new(v.serialize(Self)?)))
             }
-            fn serialize_unit(self) -> Result<Val, ErrMsg> { Ok(Val::None) }
-            fn serialize_unit_struct(self, _: &'static str) -> Result<Val, ErrMsg> { Ok(Val::None) }
-            fn serialize_unit_variant(self, _: &'static str, _: u32, v: &'static str) -> Result<Val, ErrMsg> {
+            fn serialize_unit(self) -> Result<Val, ErrMsg> {
+                Ok(Val::None)
+            }
+            fn serialize_unit_struct(self, _: &'static str) -> Result<Val, ErrMsg> {
+                Ok(Val::None)
+            }
+            fn serialize_unit_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                v: &'static str,
+            ) -> Result<Val, ErrMsg> {
                 Ok(Val::Str(v.to_owned()))
             }
-            fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, v: &T) -> Result<Val, ErrMsg> {
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                v: &T,
+            ) -> Result<Val, ErrMsg> {
                 v.serialize(Self)
             }
-            fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, _: &'static str, v: &T) -> Result<Val, ErrMsg> {
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                v: &T,
+            ) -> Result<Val, ErrMsg> {
                 v.serialize(Self)
             }
             fn serialize_seq(self, len: Option<usize>) -> Result<SeqSer, ErrMsg> {
                 Ok(SeqSer(Vec::with_capacity(len.unwrap_or(0))))
             }
-            fn serialize_tuple(self, len: usize) -> Result<SeqSer, ErrMsg> { Ok(SeqSer(Vec::with_capacity(len))) }
+            fn serialize_tuple(self, len: usize) -> Result<SeqSer, ErrMsg> {
+                Ok(SeqSer(Vec::with_capacity(len)))
+            }
             fn serialize_tuple_struct(self, _: &'static str, len: usize) -> Result<SeqSer, ErrMsg> {
                 Ok(SeqSer(Vec::with_capacity(len)))
             }
-            fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, len: usize) -> Result<SeqSer, ErrMsg> {
+            fn serialize_tuple_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                len: usize,
+            ) -> Result<SeqSer, ErrMsg> {
                 Ok(SeqSer(Vec::with_capacity(len)))
             }
             fn serialize_map(self, len: Option<usize>) -> Result<MapSer, ErrMsg> {
@@ -1757,7 +1819,13 @@ mod tests {
             fn serialize_struct(self, _: &'static str, len: usize) -> Result<StructSer, ErrMsg> {
                 Ok(StructSer(Vec::with_capacity(len)))
             }
-            fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, len: usize) -> Result<StructSer, ErrMsg> {
+            fn serialize_struct_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                len: usize,
+            ) -> Result<StructSer, ErrMsg> {
                 Ok(StructSer(Vec::with_capacity(len)))
             }
         }
@@ -1765,7 +1833,10 @@ mod tests {
         struct SeqDe(std::vec::IntoIter<Val>);
         impl<'de> SeqAccess<'de> for SeqDe {
             type Error = ErrMsg;
-            fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, ErrMsg> {
+            fn next_element_seed<T: DeserializeSeed<'de>>(
+                &mut self,
+                seed: T,
+            ) -> Result<Option<T::Value>, ErrMsg> {
                 match self.0.next() {
                     Some(v) => seed.deserialize(v).map(Some),
                     None => Ok(None),
@@ -1775,7 +1846,10 @@ mod tests {
         struct MapDe(std::vec::IntoIter<(Val, Val)>, Option<Val>);
         impl<'de> MapAccess<'de> for MapDe {
             type Error = ErrMsg;
-            fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, ErrMsg> {
+            fn next_key_seed<K: DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, ErrMsg> {
                 match self.0.next() {
                     Some((k, v)) => {
                         self.1 = Some(v);
@@ -1784,7 +1858,10 @@ mod tests {
                     None => Ok(None),
                 }
             }
-            fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, ErrMsg> {
+            fn next_value_seed<V: DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, ErrMsg> {
                 seed.deserialize(self.1.take().unwrap())
             }
         }
@@ -1811,7 +1888,11 @@ mod tests {
                     other => v.visit_some(other),
                 }
             }
-            fn deserialize_newtype_struct<V: Visitor<'de>>(self, _: &'static str, v: V) -> Result<V::Value, ErrMsg> {
+            fn deserialize_newtype_struct<V: Visitor<'de>>(
+                self,
+                _: &'static str,
+                v: V,
+            ) -> Result<V::Value, ErrMsg> {
                 v.visit_newtype_struct(self)
             }
             serde::forward_to_deserialize_any! {
@@ -1839,15 +1920,31 @@ mod tests {
             assert_eq!(si2.lookup(c), "new");
 
             // Container arenas roundtrip (including empty + uprooted None slot!)
-            #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+            #[derive(
+                Copy,
+                Clone,
+                Debug,
+                Default,
+                Eq,
+                PartialEq,
+                Ord,
+                PartialOrd,
+                Hash,
+                Serialize,
+                Deserialize,
+            )]
             struct Cid(u32);
             impl RelationElement for Cid {
                 const MIN_ID: Self = Self(0);
                 const MAX_ID: Self = Self(u32::MAX);
             }
             impl EclassRepr for Cid {
-                fn new(x: u32) -> Self { Self(x) }
-                fn inner(self) -> u32 { self.0 }
+                fn new(x: u32) -> Self {
+                    Self(x)
+                }
+                fn inner(self) -> u32 {
+                    self.0
+                }
             }
 
             let mut elem_uf = UnionFind::<Cid>::new();
@@ -1882,16 +1979,32 @@ mod tests {
             let mut arena = SlotMapArena::new();
             let mut suf = SlottedUnionFind::<Cid>::new();
             let c = suf.add_eclass(&mut arena, 3);
-            let m_id = arena.intern_sorted(&[(Slot(0), Slot(10)), (Slot(1), Slot(20)), (Slot(2), Slot(30))]);
-            let m_sw = arena.intern_sorted(&[(Slot(0), Slot(20)), (Slot(1), Slot(10)), (Slot(2), Slot(30))]);
-            let m_cy = arena.intern_sorted(&[(Slot(0), Slot(20)), (Slot(1), Slot(30)), (Slot(2), Slot(10))]);
+            let m_id = arena.intern_sorted(&[
+                (Slot(0), Slot(10)),
+                (Slot(1), Slot(20)),
+                (Slot(2), Slot(30)),
+            ]);
+            let m_sw = arena.intern_sorted(&[
+                (Slot(0), Slot(20)),
+                (Slot(1), Slot(10)),
+                (Slot(2), Slot(30)),
+            ]);
+            let m_cy = arena.intern_sorted(&[
+                (Slot(0), Slot(20)),
+                (Slot(1), Slot(30)),
+                (Slot(2), Slot(10)),
+            ]);
             suf.union_applied(&mut arena, Applied::new(c, m_id), Applied::new(c, m_sw));
             suf.union_applied(&mut arena, Applied::new(c, m_id), Applied::new(c, m_cy));
 
             let mut arena2 = roundtrip(&arena);
             let suf2 = roundtrip(&suf);
             assert_eq!(suf2.symmetry_order(c), 6);
-            assert!(suf2.are_equal_applied(&mut arena2, Applied::new(c, m_id), Applied::new(c, m_cy)));
+            assert!(suf2.are_equal_applied(
+                &mut arena2,
+                Applied::new(c, m_id),
+                Applied::new(c, m_cy)
+            ));
         }
 
         #[test]
@@ -1910,7 +2023,10 @@ mod tests {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _: Vec<u32> = list.iter(1).collect();
             }));
-            assert!(res.is_err(), "corrupt OOB index must panic cleanly, never UB");
+            assert!(
+                res.is_err(),
+                "corrupt OOB index must panic cleanly, never UB"
+            );
         }
     }
 
@@ -1942,4 +2058,3 @@ mod tests {
         }
     }
 }
-

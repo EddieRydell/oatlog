@@ -66,6 +66,7 @@ pub(crate) struct AnalysisSpec {
     pub(crate) analysis_rel: RelationId,
     pub(crate) sort: TypeId,
     pub(crate) val_ty: TypeId,
+    pub(crate) modify_fn: Option<&'static str>,
     pub(crate) hooks: Vec<AnalysisHook>,
 }
 

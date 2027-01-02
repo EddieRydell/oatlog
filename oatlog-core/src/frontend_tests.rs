@@ -237,7 +237,10 @@ fn diag_check_and_until_any_of_compiles() {
         (run-schedule (repeat 2 (run :until (any-of ((= t (Add a b))) ((= t (Add b a)))))))
         "#,
     );
-    assert!(res.is_ok(), "expected any-of check/until to compile, got: {res:?}");
+    assert!(
+        res.is_ok(),
+        "expected any-of check/until to compile, got: {res:?}"
+    );
 }
 
 #[test]
@@ -255,7 +258,10 @@ fn diag_valid_slotted_best_compiles() {
         (rule ((= e (Add :best a b))) ((Seen e)) :ruleset watch)
         "#,
     );
-    assert!(res.is_ok(), "expected valid theory to compile, got: {res:?}");
+    assert!(
+        res.is_ok(),
+        "expected valid theory to compile, got: {res:?}"
+    );
 }
 
 #[test]
@@ -273,16 +279,26 @@ fn diag_egglog_ast_display_roundtrip() {
     "#;
     let sexp = crate::frontend::sexp::SexpSpan::parse_string(None, src).expect("parse sexp");
     let stmts = crate::frontend::egglog_ast::parse_program(sexp).expect("parse ast");
-    let printed: String = stmts
-        .iter()
-        .map(|s| format!("{}\n", s.x))
-        .collect();
-    assert!(printed.contains("(ruleset fast :confluent)"), "got:\n{printed}");
-    assert!(printed.contains("(Lam (bind Slot) Term :cost 4)"), "got:\n{printed}");
+    let printed: String = stmts.iter().map(|s| format!("{}\n", s.x)).collect();
+    assert!(
+        printed.contains("(ruleset fast :confluent)"),
+        "got:\n{printed}"
+    );
+    assert!(
+        printed.contains("(Lam (bind Slot) Term :cost 4)"),
+        "got:\n{printed}"
+    );
     assert!(printed.contains(":commutative"), "got:\n{printed}");
-    assert!(printed.contains(":ruleset fast :name \"comm\""), "got:\n{printed}");
-    assert!(printed.contains(":subsume :ruleset fast"), "got:\n{printed}");
+    assert!(
+        printed.contains(":ruleset fast :name \"comm\""),
+        "got:\n{printed}"
+    );
+    assert!(
+        printed.contains(":subsume :ruleset fast"),
+        "got:\n{printed}"
+    );
     // Re-parse printed output to verify valid egglog syntax.
-    let sexp2 = crate::frontend::sexp::SexpSpan::parse_string(None, printed.leak()).expect("reparse sexp");
+    let sexp2 =
+        crate::frontend::sexp::SexpSpan::parse_string(None, printed.leak()).expect("reparse sexp");
     let _stmts2 = crate::frontend::egglog_ast::parse_program(sexp2).expect("reparse ast");
 }

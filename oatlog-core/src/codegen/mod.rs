@@ -90,8 +90,16 @@ impl<'a> CodegenCtx<'a> {
             }
             None => quote! {},
         };
-        let ctx_arg_pass = if has_ctx { quote! { , ctx } } else { quote! {} };
-        let ctx_arg_sole = if has_ctx { quote! { ctx } } else { quote! {} };
+        let ctx_arg_pass = if has_ctx {
+            quote! { , ctx }
+        } else {
+            quote! {}
+        };
+        let ctx_arg_sole = if has_ctx {
+            quote! { ctx }
+        } else {
+            quote! {}
+        };
         let ctx_local_bind = if has_ctx {
             quote! {}
         } else {
@@ -304,7 +312,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         subst_best_methods_by_sort.insert(spec.sort, methods_tok);
     }
 
-    let default_split_tries = rules::split_large_tries(&theory.rule_tries, rules::MAX_BRANCH_TRIE_SIZE);
+    let default_split_tries =
+        rules::split_large_tries(&theory.rule_tries, rules::MAX_BRANCH_TRIE_SIZE);
     let named_split_tries: Vec<Vec<crate::lir::RuleTrie>> = theory
         .named_rulesets
         .iter()
@@ -345,7 +354,11 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
                 &best_direct,
                 &mut shards,
             );
-            (quote! { #last_run_field: TimeStamp, }, methods, last_run_field)
+            (
+                quote! { #last_run_field: TimeStamp, },
+                methods,
+                last_run_field,
+            )
         })
         .collect_vecs();
 
@@ -371,11 +384,8 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
     let init_strings: Vec<&str> = theory.interner.iter_strings().collect();
 
     let agg_state = aggregate::codegen_aggregate_state(theory);
-    let best_state = best_enode::codegen_best_enode_state(
-        theory,
-        &best_direct,
-        &mut subst_best_methods_by_sort,
-    );
+    let best_state =
+        best_enode::codegen_best_enode_state(theory, &best_direct, &mut subst_best_methods_by_sort);
 
     let canonicalize = canonicalize::codegen_canonicalize(
         &ctx,
@@ -533,7 +543,10 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
         .map(|ty| &theory.types[ty])
         .filter(|ty| !ty.is_zero_sized())
         .collect();
-    let cp_global_fields: Vec<Ident> = non_zst_global_tys.iter().map(|ty| ident::type_global(ty)).collect();
+    let cp_global_fields: Vec<Ident> = non_zst_global_tys
+        .iter()
+        .map(|ty| ident::type_global(ty))
+        .collect();
     let cp_global_decls: Vec<TokenStream> = non_zst_global_tys
         .iter()
         .map(|ty| {
@@ -542,9 +555,12 @@ pub(crate) fn codegen(theory: &Theory) -> TokenStream {
             quote! { #field: GlobalVars<#ty_tok>, }
         })
         .collect();
-    let cp_containers_decl = (!theory.containers.is_empty()).then(|| quote! { containers: Containers, });
-    let cp_containers_capture = (!theory.containers.is_empty()).then(|| quote! { containers: self.uf.containers.clone(), });
-    let cp_containers_restore = (!theory.containers.is_empty()).then(|| quote! { self.uf.containers = cp.containers; });
+    let cp_containers_decl =
+        (!theory.containers.is_empty()).then(|| quote! { containers: Containers, });
+    let cp_containers_capture =
+        (!theory.containers.is_empty()).then(|| quote! { containers: self.uf.containers.clone(), });
+    let cp_containers_restore =
+        (!theory.containers.is_empty()).then(|| quote! { self.uf.containers = cp.containers; });
     let theory_cp_ty = format_ident!("{theory_ty}Checkpoint");
 
     let emit_checkpoints = theory.features.checkpoints;

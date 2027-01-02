@@ -146,7 +146,6 @@ pub(crate) fn build_best_direct_map(
     map
 }
 
-
 pub(crate) fn codegen_best_enode_propagate(
     theory: &Theory,
     best_direct: &BTreeMap<crate::ids::RelationId, query::BestRelDirectInfo>,
@@ -473,17 +472,19 @@ pub(crate) fn codegen_best_enode_propagate(
             }
         };
 
-        let (cp_push_uproot, cp_push_inval, cp_push_parent_inval, cp_push_cand) =
-            if theory.features.checkpoints {
-                (
-                    quote! { self.#best_undo_field.record(__u, Some(__old)); },
-                    quote! { self.#best_undo_field.record(__r, self.#best_field.best[__r as usize]); },
-                    quote! { self.#best_undo_field.record(__p, self.#best_field.best[__p as usize]); },
-                    quote! { self.#best_undo_field.record(__r, __prev); },
-                )
-            } else {
-                (quote! {}, quote! {}, quote! {}, quote! {})
-            };
+        let (cp_push_uproot, cp_push_inval, cp_push_parent_inval, cp_push_cand) = if theory
+            .features
+            .checkpoints
+        {
+            (
+                quote! { self.#best_undo_field.record(__u, Some(__old)); },
+                quote! { self.#best_undo_field.record(__r, self.#best_field.best[__r as usize]); },
+                quote! { self.#best_undo_field.record(__p, self.#best_field.best[__p as usize]); },
+                quote! { self.#best_undo_field.record(__r, __prev); },
+            )
+        } else {
+            (quote! {}, quote! {}, quote! {}, quote! {})
+        };
 
         blocks.extend(quote! {
             if !self.#best_field.track {
@@ -718,7 +719,6 @@ pub(crate) fn codegen_best_enode_propagate(
         changed |= __best_any_changed;
     }
 }
-
 
 pub(crate) fn codegen_subst_best_method(
     theory: &Theory,

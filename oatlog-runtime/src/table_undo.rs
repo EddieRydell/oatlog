@@ -296,7 +296,14 @@ pub fn restore_new_at_ts_row<T: TimestampedRow>(
     cp_ts: TimeStamp,
     saved_last_mod: TimeStamp,
 ) {
-    restore_new_at_ts(all, new, cp_ts, saved_last_mod, T::timestamp, T::strip_timestamp);
+    restore_new_at_ts(
+        all,
+        new,
+        cp_ts,
+        saved_last_mod,
+        T::timestamp,
+        T::strip_timestamp,
+    );
 }
 
 /// Roll back timestamp-sorted `all` log using recorded removals (`undo_all`) and optional

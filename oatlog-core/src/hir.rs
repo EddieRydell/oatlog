@@ -1899,6 +1899,7 @@ impl Theory {
                 analysis_rel: remap_relations[a.analysis_rel].unwrap(),
                 sort: remap_types[a.sort].unwrap(),
                 val_ty: remap_types[a.val_ty].unwrap(),
+                modify_fn: a.modify_fn,
                 hooks: a
                     .hooks
                     .into_iter()

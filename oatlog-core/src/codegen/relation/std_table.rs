@@ -84,7 +84,10 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
     }
     if is_analysis_source {
         assert!(
-            matches!(primary, PrimaryKind::UnaryFd { .. } | PrimaryKind::HashMapFd { .. }),
+            matches!(
+                primary,
+                PrimaryKind::UnaryFd { .. } | PrimaryKind::HashMapFd { .. }
+            ),
             "analysis source must be an FD table"
         );
     }
@@ -269,7 +272,14 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
     let secondary_deferred_methods: TokenStream = secondary_non_fds
         .iter()
         .map(|(_, key_columns, value_columns, info)| {
-            codegen_secondary_deferred_method(rel, theory, key_columns, value_columns, info, commutative)
+            codegen_secondary_deferred_method(
+                rel,
+                theory,
+                key_columns,
+                value_columns,
+                info,
+                commutative,
+            )
         })
         .collect();
 
@@ -331,10 +341,24 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                     rollback,
                 )
             }
-            _ => (quote! {}, quote! {}, quote! {}, quote! {}, quote! {}, quote! {}),
+            _ => (
+                quote! {},
+                quote! {},
+                quote! {},
+                quote! {},
+                quote! {},
+                quote! {},
+            ),
         }
     } else {
-        (quote! {}, quote! {}, quote! {}, quote! {}, quote! {}, quote! {})
+        (
+            quote! {},
+            quote! {},
+            quote! {},
+            quote! {},
+            quote! {},
+            quote! {},
+        )
     };
     let (best_dirty_field, best_dirty_clone, best_dirty_clear) = if is_best_source
         && (can_subsume || can_delete)
@@ -1026,213 +1050,438 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
 
     let (cp_fields, cp_methods, cp_clear, cp_clone) = if emit_cp {
         match primary {
-        PrimaryKind::UnaryFd { .. } => {
-            let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
-            let v_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(1)]]);
-            let fd_entry_ty = if can_subsume {
-                quote! { (#v_ty, TimeStamp, bool,) }
-            } else {
-                quote! { (#v_ty, TimeStamp,) }
-            };
-            let rebuild_all_on_rollback = if can_subsume {
-                quote! {
-                    for &x0 in &self.live_keys {
-                        if let Some((x1, ts, subsumed,)) = self.fd_vec[x0.0 as usize] {
-                            if !subsumed {
+            PrimaryKind::UnaryFd { .. } => {
+                let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+                let v_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(1)]]);
+                let fd_entry_ty = if can_subsume {
+                    quote! { (#v_ty, TimeStamp, bool,) }
+                } else {
+                    quote! { (#v_ty, TimeStamp,) }
+                };
+                let rebuild_all_on_rollback = if can_subsume {
+                    quote! {
+                        for &x0 in &self.live_keys {
+                            if let Some((x1, ts, subsumed,)) = self.fd_vec[x0.0 as usize] {
+                                if !subsumed {
+                                    self.all.push((x0, x1, ts,));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    quote! {
+                        for &x0 in &self.live_keys {
+                            if let Some((x1, ts,)) = self.fd_vec[x0.0 as usize] {
                                 self.all.push((x0, x1, ts,));
                             }
                         }
                     }
-                }
-            } else {
-                quote! {
-                    for &x0 in &self.live_keys {
-                        if let Some((x1, ts,)) = self.fd_vec[x0.0 as usize] {
-                            self.all.push((x0, x1, ts,));
-                        }
-                    }
-                }
-            };
-            (
-                quote! {
-                    #serde_skip
-                    cp_frames: Vec<runtime::StdFdCheckpointFrame<#k_ty, (#(#max_sym_u32,)*)>>,
-                    #serde_skip
-                    cp_undo_vec: runtime::VecUndoLog<Option<#fd_entry_ty>>,
-                    #serde_skip
-                    cp_undo_all: Vec<(#(#col_ty,)* TimeStamp,)>,
-                    #serde_skip
-                    cp_undo_replaced: Vec<((#(#col_ty,)* TimeStamp,), (#(#col_ty,)* TimeStamp,))>,
-                    #serde_skip
-                    cp_all_rebuilt: bool,
-                },
-                quote! {
-                    #[allow(dead_code, unused_variables)]
-                    #[inline(never)]
-                    pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
-                        self.cp_frames.push(runtime::StdFdCheckpointFrame {
-                            cp_ts,
-                            saved_fd_len: self.fd_vec.len(),
-                            saved_live_len: self.live_keys.len(),
-                            saved_dead: self.dead_keys,
-                            saved_all_len: self.all.len(),
-                            saved_last_mod: self.last_modified,
-                            undo_vec_pos: self.cp_undo_vec.len(),
-                            undo_all_pos: self.cp_undo_all.len(),
-                            undo_rep_pos: self.cp_undo_replaced.len(),
-                            prev_all_rebuilt: self.cp_all_rebuilt,
-                            max_sym: (#(self.#max_sym_fields,)*),
-                            saved_live_keys: None,
-                        });
-                        #best_child_parents_cp
-                    }
-                    #[allow(dead_code)]
-                    #[inline(never)]
-                    pub(crate) fn commit_checkpoint(&mut self) {
-                        self.cp_frames.pop();
-                        if self.cp_frames.is_empty() {
-                            self.cp_undo_vec.clear();
-                            self.cp_undo_all.clear();
-                            self.cp_undo_replaced.clear();
-                            self.cp_all_rebuilt = false;
-                        }
-                        #best_child_parents_commit
-                    }
-                    #[allow(dead_code, unused_variables)]
-                    #[cold]
-                    #[inline(never)]
-                    pub(crate) fn rollback(&mut self, _uf: &Unification) {
-                        let Some(runtime::StdFdCheckpointFrame {
-                            cp_ts,
-                            saved_fd_len,
-                            saved_live_len,
-                            saved_dead,
-                            saved_all_len,
-                            saved_last_mod,
-                            undo_vec_pos,
-                            undo_all_pos,
-                            undo_rep_pos,
-                            prev_all_rebuilt,
-                            max_sym: (#(#max_sym_fields,)*),
-                            saved_live_keys,
-                        }) = self.cp_frames.pop()
-                        else {
-                            return;
-                        };
-                        let touched = self.cp_undo_vec.len() > undo_vec_pos
-                            || self.cp_undo_all.len() > undo_all_pos
-                            || self.cp_undo_replaced.len() > undo_rep_pos
-                            || self.all.len() != saved_all_len
-                            || self.cp_all_rebuilt;
-                        self.cp_undo_vec.rollback_into(&mut self.fd_vec, undo_vec_pos, saved_fd_len);
-                        if let Some(saved_live) = saved_live_keys {
-                            self.live_keys = saved_live;
-                        } else if self.live_keys.len() > saved_live_len {
-                            self.live_keys.truncate(saved_live_len);
-                        }
-                        self.dead_keys = saved_dead;
-                        if self.cp_all_rebuilt {
-                            self.all.clear();
-                            #rebuild_all_on_rollback
-                            runtime::sort_by_ts(&mut self.all);
-                            self.cp_undo_all.truncate(undo_all_pos);
-                            self.cp_undo_replaced.truncate(undo_rep_pos);
-                        } else {
-                            runtime::rollback_all_log_ts(
-                                &mut self.all,
-                                &mut self.cp_undo_all,
-                                undo_all_pos,
-                                Some((&mut self.cp_undo_replaced, undo_rep_pos)),
+                };
+                (
+                    quote! {
+                        #serde_skip
+                        cp_frames: Vec<runtime::StdFdCheckpointFrame<#k_ty, (#(#max_sym_u32,)*)>>,
+                        #serde_skip
+                        cp_undo_vec: runtime::VecUndoLog<Option<#fd_entry_ty>>,
+                        #serde_skip
+                        cp_undo_all: Vec<(#(#col_ty,)* TimeStamp,)>,
+                        #serde_skip
+                        cp_undo_replaced: Vec<((#(#col_ty,)* TimeStamp,), (#(#col_ty,)* TimeStamp,))>,
+                        #serde_skip
+                        cp_all_rebuilt: bool,
+                    },
+                    quote! {
+                        #[allow(dead_code, unused_variables)]
+                        #[inline(never)]
+                        pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
+                            self.cp_frames.push(runtime::StdFdCheckpointFrame {
                                 cp_ts,
-                                saved_all_len,
-                            );
+                                saved_fd_len: self.fd_vec.len(),
+                                saved_live_len: self.live_keys.len(),
+                                saved_dead: self.dead_keys,
+                                saved_all_len: self.all.len(),
+                                saved_last_mod: self.last_modified,
+                                undo_vec_pos: self.cp_undo_vec.len(),
+                                undo_all_pos: self.cp_undo_all.len(),
+                                undo_rep_pos: self.cp_undo_replaced.len(),
+                                prev_all_rebuilt: self.cp_all_rebuilt,
+                                max_sym: (#(self.#max_sym_fields,)*),
+                                saved_live_keys: None,
+                            });
+                            #best_child_parents_cp
                         }
-                        self.cp_all_rebuilt = prev_all_rebuilt;
-                        self.last_modified = saved_last_mod;
-                        runtime::restore_new_at_ts_row(
-                            &self.all,
-                            &mut self.new,
-                            cp_ts,
-                            saved_last_mod,
-                        );
-                        #(self.#max_sym_fields = #max_sym_fields;)*
-                        #(#reset_num_uprooted_cp)*
-                        self.dirty = false;
-                        self.all_needs_rebuild = false;
-                        self.dirty_since_ts = TimeStamp(0);
-                        #best_child_parents_rollback
-                        #clear_pending_subsumes
-                        #clear_analysis_target
-                        #clear_analysis_source
-                        #best_dirty_clear
-                        if touched {
-                            #(self.#secondary_field_idents.invalidate();)*
+                        #[allow(dead_code)]
+                        #[inline(never)]
+                        pub(crate) fn commit_checkpoint(&mut self) {
+                            self.cp_frames.pop();
+                            if self.cp_frames.is_empty() {
+                                self.cp_undo_vec.clear();
+                                self.cp_undo_all.clear();
+                                self.cp_undo_replaced.clear();
+                                self.cp_all_rebuilt = false;
+                            }
+                            #best_child_parents_commit
+                        }
+                        #[allow(dead_code, unused_variables)]
+                        #[cold]
+                        #[inline(never)]
+                        pub(crate) fn rollback(&mut self, _uf: &Unification) {
+                            let Some(runtime::StdFdCheckpointFrame {
+                                cp_ts,
+                                saved_fd_len,
+                                saved_live_len,
+                                saved_dead,
+                                saved_all_len,
+                                saved_last_mod,
+                                undo_vec_pos,
+                                undo_all_pos,
+                                undo_rep_pos,
+                                prev_all_rebuilt,
+                                max_sym: (#(#max_sym_fields,)*),
+                                saved_live_keys,
+                            }) = self.cp_frames.pop()
+                            else {
+                                return;
+                            };
+                            let touched = self.cp_undo_vec.len() > undo_vec_pos
+                                || self.cp_undo_all.len() > undo_all_pos
+                                || self.cp_undo_replaced.len() > undo_rep_pos
+                                || self.all.len() != saved_all_len
+                                || self.cp_all_rebuilt;
+                            self.cp_undo_vec.rollback_into(&mut self.fd_vec, undo_vec_pos, saved_fd_len);
+                            if let Some(saved_live) = saved_live_keys {
+                                self.live_keys = saved_live;
+                            } else if self.live_keys.len() > saved_live_len {
+                                self.live_keys.truncate(saved_live_len);
+                            }
+                            self.dead_keys = saved_dead;
+                            if self.cp_all_rebuilt {
+                                self.all.clear();
+                                #rebuild_all_on_rollback
+                                runtime::sort_by_ts(&mut self.all);
+                                self.cp_undo_all.truncate(undo_all_pos);
+                                self.cp_undo_replaced.truncate(undo_rep_pos);
+                            } else {
+                                runtime::rollback_all_log_ts(
+                                    &mut self.all,
+                                    &mut self.cp_undo_all,
+                                    undo_all_pos,
+                                    Some((&mut self.cp_undo_replaced, undo_rep_pos)),
+                                    cp_ts,
+                                    saved_all_len,
+                                );
+                            }
+                            self.cp_all_rebuilt = prev_all_rebuilt;
+                            self.last_modified = saved_last_mod;
+                            runtime::restore_new_at_ts_row(
+                                &self.all,
+                                &mut self.new,
+                                cp_ts,
+                                saved_last_mod,
+                            );
+                            #(self.#max_sym_fields = #max_sym_fields;)*
+                            #(#reset_num_uprooted_cp)*
+                            self.dirty = false;
+                            self.all_needs_rebuild = false;
+                            self.dirty_since_ts = TimeStamp(0);
+                            #best_child_parents_rollback
+                            #clear_pending_subsumes
+                            #clear_analysis_target
+                            #clear_analysis_source
+                            #best_dirty_clear
+                            if touched {
+                                #(self.#secondary_field_idents.invalidate();)*
+                            }
+                        }
+                    },
+                    quote! {
+                        self.cp_frames.clear();
+                        self.cp_undo_vec.clear();
+                        self.cp_undo_all.clear();
+                        self.cp_undo_replaced.clear();
+                        self.cp_all_rebuilt = false;
+                    },
+                    quote! {
+                        cp_frames: Vec::new(),
+                        cp_undo_vec: runtime::VecUndoLog::default(),
+                        cp_undo_all: Vec::new(),
+                        cp_undo_replaced: Vec::new(),
+                        cp_all_rebuilt: false,
+                    },
+                )
+            }
+            PrimaryKind::HashMapFd {
+                primary_index,
+                key_columns,
+                value_columns,
+                ..
+            } => {
+                let field_ident = ident::index_field(&index_to_info[primary_index]);
+                let key_ty = key_columns
+                    .iter()
+                    .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
+                    .collect_vec();
+                let val_ty = value_columns
+                    .keys()
+                    .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
+                    .collect_vec();
+                let key_idents = key_columns.iter().copied().map(ident::column).collect_vec();
+                let val_idents = value_columns
+                    .keys()
+                    .copied()
+                    .map(ident::column)
+                    .collect_vec();
+                let hm_val_ty = if can_subsume {
+                    quote! { (#(#val_ty,)* TimeStamp, bool,) }
+                } else {
+                    quote! { (#(#val_ty,)* TimeStamp,) }
+                };
+                let rebuild_all_on_rollback = if can_subsume {
+                    quote! {
+                        for (&(#(#key_idents,)*), &(#(#val_idents,)* ts, subsumed,)) in self.#field_ident.iter() {
+                            if !subsumed {
+                                self.all.push((#(#all_cols,)* ts,));
+                            }
                         }
                     }
-                },
-                quote! {
-                    self.cp_frames.clear();
-                    self.cp_undo_vec.clear();
-                    self.cp_undo_all.clear();
-                    self.cp_undo_replaced.clear();
-                    self.cp_all_rebuilt = false;
-                },
-                quote! {
-                    cp_frames: Vec::new(),
-                    cp_undo_vec: runtime::VecUndoLog::default(),
-                    cp_undo_all: Vec::new(),
-                    cp_undo_replaced: Vec::new(),
-                    cp_all_rebuilt: false,
-                },
-            )
-        }
-        PrimaryKind::HashMapFd {
-            primary_index,
-            key_columns,
-            value_columns,
-            ..
-        } => {
-            let field_ident = ident::index_field(&index_to_info[primary_index]);
-            let key_ty = key_columns
-                .iter()
-                .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
-                .collect_vec();
-            let val_ty = value_columns
-                .keys()
-                .map(|&col| ident::type_ty(&theory.types[rel.columns[col]]))
-                .collect_vec();
-            let key_idents = key_columns.iter().copied().map(ident::column).collect_vec();
-            let val_idents = value_columns.keys().copied().map(ident::column).collect_vec();
-            let hm_val_ty = if can_subsume {
-                quote! { (#(#val_ty,)* TimeStamp, bool,) }
-            } else {
-                quote! { (#(#val_ty,)* TimeStamp,) }
-            };
-            let rebuild_all_on_rollback = if can_subsume {
-                quote! {
-                    for (&(#(#key_idents,)*), &(#(#val_idents,)* ts, subsumed,)) in self.#field_ident.iter() {
-                        if !subsumed {
+                } else {
+                    quote! {
+                        for (&(#(#key_idents,)*), &(#(#val_idents,)* ts,)) in self.#field_ident.iter() {
                             self.all.push((#(#all_cols,)* ts,));
                         }
                     }
-                }
-            } else {
+                };
+                (
+                    quote! {
+                        #serde_skip
+                        cp_frames: Vec<runtime::HashMapFdCheckpointFrame<(#(#max_sym_u32,)*)>>,
+                        #serde_skip
+                        cp_undo_map: runtime::MapUndoLog<(#(#key_ty,)*), #hm_val_ty>,
+                        #serde_skip
+                        cp_undo_all: Vec<(#(#col_ty,)* TimeStamp,)>,
+                        #serde_skip
+                        cp_undo_replaced: Vec<((#(#col_ty,)* TimeStamp,), (#(#col_ty,)* TimeStamp,))>,
+                        #serde_skip
+                        cp_all_rebuilt: bool,
+                    },
+                    quote! {
+                        #[allow(dead_code, unused_variables)]
+                        #[inline(never)]
+                        pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
+                            self.cp_frames.push(runtime::HashMapFdCheckpointFrame {
+                                cp_ts,
+                                saved_all_len: self.all.len(),
+                                saved_last_mod: self.last_modified,
+                                undo_map_pos: self.cp_undo_map.len(),
+                                undo_all_pos: self.cp_undo_all.len(),
+                                undo_rep_pos: self.cp_undo_replaced.len(),
+                                prev_all_rebuilt: self.cp_all_rebuilt,
+                                max_sym: (#(self.#max_sym_fields,)*),
+                            });
+                            #best_child_parents_cp
+                        }
+                        #[allow(dead_code)]
+                        #[inline(never)]
+                        pub(crate) fn commit_checkpoint(&mut self) {
+                            self.cp_frames.pop();
+                            if self.cp_frames.is_empty() {
+                                self.cp_undo_map.clear();
+                                self.cp_undo_all.clear();
+                                self.cp_undo_replaced.clear();
+                                self.cp_all_rebuilt = false;
+                            }
+                            #best_child_parents_commit
+                        }
+                        #[allow(dead_code, unused_variables)]
+                        #[cold]
+                        #[inline(never)]
+                        pub(crate) fn rollback(&mut self, _uf: &Unification) {
+                            let Some(runtime::HashMapFdCheckpointFrame {
+                                cp_ts,
+                                saved_all_len,
+                                saved_last_mod,
+                                undo_map_pos,
+                                undo_all_pos,
+                                undo_rep_pos,
+                                prev_all_rebuilt,
+                                max_sym: (#(#max_sym_fields,)*),
+                            }) = self.cp_frames.pop()
+                            else {
+                                return;
+                            };
+                            let touched = self.cp_undo_map.len() > undo_map_pos
+                                || self.cp_undo_all.len() > undo_all_pos
+                                || self.cp_undo_replaced.len() > undo_rep_pos
+                                || self.all.len() != saved_all_len
+                                || self.cp_all_rebuilt;
+                            self.cp_undo_map.rollback_into(&mut self.#field_ident, undo_map_pos);
+                            if self.cp_all_rebuilt {
+                                self.all.clear();
+                                #rebuild_all_on_rollback
+                                runtime::sort_by_ts(&mut self.all);
+                                self.cp_undo_all.truncate(undo_all_pos);
+                                self.cp_undo_replaced.truncate(undo_rep_pos);
+                            } else {
+                                runtime::rollback_all_log_ts(
+                                    &mut self.all,
+                                    &mut self.cp_undo_all,
+                                    undo_all_pos,
+                                    Some((&mut self.cp_undo_replaced, undo_rep_pos)),
+                                    cp_ts,
+                                    saved_all_len,
+                                );
+                            }
+                            self.cp_all_rebuilt = prev_all_rebuilt;
+                            self.last_modified = saved_last_mod;
+                            runtime::restore_new_at_ts_row(
+                                &self.all,
+                                &mut self.new,
+                                cp_ts,
+                                saved_last_mod,
+                            );
+                            #(self.#max_sym_fields = #max_sym_fields;)*
+                            #(#reset_num_uprooted_cp)*
+                            self.dirty = false;
+                            self.all_needs_rebuild = false;
+                            self.dirty_since_ts = TimeStamp(0);
+                            #best_child_parents_rollback
+                            #clear_pending_subsumes
+                            #clear_analysis_target
+                            #clear_analysis_source
+                            #best_dirty_clear
+                            if touched {
+                                #(self.#secondary_field_idents.invalidate();)*
+                            }
+                        }
+                    },
+                    quote! {
+                        self.cp_frames.clear();
+                        self.cp_undo_map.clear();
+                        self.cp_undo_all.clear();
+                        self.cp_undo_replaced.clear();
+                        self.cp_all_rebuilt = false;
+                    },
+                    quote! {
+                        cp_frames: Vec::new(),
+                        cp_undo_map: runtime::MapUndoLog::default(),
+                        cp_undo_all: Vec::new(),
+                        cp_undo_replaced: Vec::new(),
+                        cp_all_rebuilt: false,
+                    },
+                )
+            }
+            PrimaryKind::UnaryRel { .. } => {
+                let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
+                (
+                    quote! {
+                        #serde_skip
+                        cp_frames: Vec<runtime::UnaryRelCheckpointFrame<#k_ty, (#(#max_sym_u32,)*)>>,
+                        #serde_skip
+                        cp_undo_vec: runtime::VecUndoLog<TimeStamp>,
+                        #serde_skip
+                        cp_all_rebuilt: bool,
+                    },
+                    quote! {
+                        #[allow(dead_code, unused_variables)]
+                        #[inline(never)]
+                        pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
+                            self.cp_frames.push(runtime::UnaryRelCheckpointFrame {
+                                cp_ts,
+                                saved_present_len: self.present.len(),
+                                saved_live_len: self.live_keys.len(),
+                                saved_all_len: self.all.len(),
+                                saved_last_mod: self.last_modified,
+                                undo_vec_pos: self.cp_undo_vec.len(),
+                                prev_all_rebuilt: self.cp_all_rebuilt,
+                                max_sym: (#(self.#max_sym_fields,)*),
+                                saved_live_keys: None,
+                            });
+                        }
+                        #[allow(dead_code)]
+                        #[inline(never)]
+                        pub(crate) fn commit_checkpoint(&mut self) {
+                            self.cp_frames.pop();
+                            if self.cp_frames.is_empty() {
+                                self.cp_undo_vec.clear();
+                                self.cp_all_rebuilt = false;
+                            }
+                        }
+                        #[allow(dead_code, unused_variables)]
+                        #[cold]
+                        #[inline(never)]
+                        pub(crate) fn rollback(&mut self, _uf: &Unification) {
+                            let Some(runtime::UnaryRelCheckpointFrame {
+                                cp_ts,
+                                saved_present_len,
+                                saved_live_len,
+                                saved_all_len,
+                                saved_last_mod,
+                                undo_vec_pos,
+                                prev_all_rebuilt,
+                                max_sym: (#(#max_sym_fields,)*),
+                                saved_live_keys,
+                            }) = self.cp_frames.pop()
+                            else {
+                                return;
+                            };
+                            let touched = self.cp_undo_vec.len() > undo_vec_pos
+                                || self.all.len() != saved_all_len
+                                || self.cp_all_rebuilt;
+                            self.cp_undo_vec.rollback_into(&mut self.present, undo_vec_pos, saved_present_len);
+                            if let Some(saved_live) = saved_live_keys {
+                                self.live_keys = saved_live;
+                            } else if self.live_keys.len() > saved_live_len {
+                                self.live_keys.truncate(saved_live_len);
+                            }
+                            if self.cp_all_rebuilt {
+                                self.all.clear();
+                                for &x0 in &self.live_keys {
+                                    let ts = self.present[x0.0 as usize];
+                                    if ts.0 != 0 {
+                                        self.all.push((x0, ts,));
+                                    }
+                                }
+                                runtime::sort_by_ts(&mut self.all);
+                            } else if self.all.len() > saved_all_len {
+                                self.all.truncate(saved_all_len);
+                            }
+                            self.cp_all_rebuilt = prev_all_rebuilt;
+                            self.last_modified = saved_last_mod;
+                            runtime::restore_new_at_ts_row(
+                                &self.all,
+                                &mut self.new,
+                                cp_ts,
+                                saved_last_mod,
+                            );
+                            #(self.#max_sym_fields = #max_sym_fields;)*
+                            #(#reset_num_uprooted_cp)*
+                            self.dirty = false;
+                            self.all_needs_rebuild = false;
+                            self.dirty_since_ts = TimeStamp(0);
+                            #clear_pending_deletes
+                            if touched {
+                                #(self.#secondary_field_idents.invalidate();)*
+                            }
+                        }
+                    },
+                    quote! {
+                        self.cp_frames.clear();
+                        self.cp_undo_vec.clear();
+                        self.cp_all_rebuilt = false;
+                    },
+                    quote! {
+                        cp_frames: Vec::new(),
+                        cp_undo_vec: runtime::VecUndoLog::default(),
+                        cp_all_rebuilt: false,
+                    },
+                )
+            }
+            PrimaryKind::HashMapRel { .. } => (
                 quote! {
-                    for (&(#(#key_idents,)*), &(#(#val_idents,)* ts,)) in self.#field_ident.iter() {
-                        self.all.push((#(#all_cols,)* ts,));
-                    }
-                }
-            };
-            (
-                quote! {
                     #serde_skip
-                    cp_frames: Vec<runtime::HashMapFdCheckpointFrame<(#(#max_sym_u32,)*)>>,
+                    cp_frames: Vec<runtime::HashMapRelCheckpointFrame<(#(#max_sym_u32,)*)>>,
                     #serde_skip
-                    cp_undo_map: runtime::MapUndoLog<(#(#key_ty,)*), #hm_val_ty>,
-                    #serde_skip
-                    cp_undo_all: Vec<(#(#col_ty,)* TimeStamp,)>,
-                    #serde_skip
-                    cp_undo_replaced: Vec<((#(#col_ty,)* TimeStamp,), (#(#col_ty,)* TimeStamp,))>,
+                    cp_undo_map: runtime::MapUndoLog<(#(#col_ty,)*), TimeStamp>,
                     #serde_skip
                     cp_all_rebuilt: bool,
                 },
@@ -1240,17 +1489,14 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                     #[allow(dead_code, unused_variables)]
                     #[inline(never)]
                     pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
-                        self.cp_frames.push(runtime::HashMapFdCheckpointFrame {
+                        self.cp_frames.push(runtime::HashMapRelCheckpointFrame {
                             cp_ts,
                             saved_all_len: self.all.len(),
                             saved_last_mod: self.last_modified,
                             undo_map_pos: self.cp_undo_map.len(),
-                            undo_all_pos: self.cp_undo_all.len(),
-                            undo_rep_pos: self.cp_undo_replaced.len(),
                             prev_all_rebuilt: self.cp_all_rebuilt,
                             max_sym: (#(self.#max_sym_fields,)*),
                         });
-                        #best_child_parents_cp
                     }
                     #[allow(dead_code)]
                     #[inline(never)]
@@ -1258,23 +1504,18 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                         self.cp_frames.pop();
                         if self.cp_frames.is_empty() {
                             self.cp_undo_map.clear();
-                            self.cp_undo_all.clear();
-                            self.cp_undo_replaced.clear();
                             self.cp_all_rebuilt = false;
                         }
-                        #best_child_parents_commit
                     }
                     #[allow(dead_code, unused_variables)]
                     #[cold]
                     #[inline(never)]
                     pub(crate) fn rollback(&mut self, _uf: &Unification) {
-                        let Some(runtime::HashMapFdCheckpointFrame {
+                        let Some(runtime::HashMapRelCheckpointFrame {
                             cp_ts,
                             saved_all_len,
                             saved_last_mod,
                             undo_map_pos,
-                            undo_all_pos,
-                            undo_rep_pos,
                             prev_all_rebuilt,
                             max_sym: (#(#max_sym_fields,)*),
                         }) = self.cp_frames.pop()
@@ -1282,136 +1523,13 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                             return;
                         };
                         let touched = self.cp_undo_map.len() > undo_map_pos
-                            || self.cp_undo_all.len() > undo_all_pos
-                            || self.cp_undo_replaced.len() > undo_rep_pos
                             || self.all.len() != saved_all_len
                             || self.cp_all_rebuilt;
-                        self.cp_undo_map.rollback_into(&mut self.#field_ident, undo_map_pos);
+                        self.cp_undo_map.rollback_into(&mut self.primary_set, undo_map_pos);
                         if self.cp_all_rebuilt {
                             self.all.clear();
-                            #rebuild_all_on_rollback
-                            runtime::sort_by_ts(&mut self.all);
-                            self.cp_undo_all.truncate(undo_all_pos);
-                            self.cp_undo_replaced.truncate(undo_rep_pos);
-                        } else {
-                            runtime::rollback_all_log_ts(
-                                &mut self.all,
-                                &mut self.cp_undo_all,
-                                undo_all_pos,
-                                Some((&mut self.cp_undo_replaced, undo_rep_pos)),
-                                cp_ts,
-                                saved_all_len,
-                            );
-                        }
-                        self.cp_all_rebuilt = prev_all_rebuilt;
-                        self.last_modified = saved_last_mod;
-                        runtime::restore_new_at_ts_row(
-                            &self.all,
-                            &mut self.new,
-                            cp_ts,
-                            saved_last_mod,
-                        );
-                        #(self.#max_sym_fields = #max_sym_fields;)*
-                        #(#reset_num_uprooted_cp)*
-                        self.dirty = false;
-                        self.all_needs_rebuild = false;
-                        self.dirty_since_ts = TimeStamp(0);
-                        #best_child_parents_rollback
-                        #clear_pending_subsumes
-                        #clear_analysis_target
-                        #clear_analysis_source
-                        #best_dirty_clear
-                        if touched {
-                            #(self.#secondary_field_idents.invalidate();)*
-                        }
-                    }
-                },
-                quote! {
-                    self.cp_frames.clear();
-                    self.cp_undo_map.clear();
-                    self.cp_undo_all.clear();
-                    self.cp_undo_replaced.clear();
-                    self.cp_all_rebuilt = false;
-                },
-                quote! {
-                    cp_frames: Vec::new(),
-                    cp_undo_map: runtime::MapUndoLog::default(),
-                    cp_undo_all: Vec::new(),
-                    cp_undo_replaced: Vec::new(),
-                    cp_all_rebuilt: false,
-                },
-            )
-        }
-        PrimaryKind::UnaryRel { .. } => {
-            let k_ty = ident::type_ty(&theory.types[rel.columns[ColumnId(0)]]);
-            (
-                quote! {
-                    #serde_skip
-                    cp_frames: Vec<runtime::UnaryRelCheckpointFrame<#k_ty, (#(#max_sym_u32,)*)>>,
-                    #serde_skip
-                    cp_undo_vec: runtime::VecUndoLog<TimeStamp>,
-                    #serde_skip
-                    cp_all_rebuilt: bool,
-                },
-                quote! {
-                    #[allow(dead_code, unused_variables)]
-                    #[inline(never)]
-                    pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
-                        self.cp_frames.push(runtime::UnaryRelCheckpointFrame {
-                            cp_ts,
-                            saved_present_len: self.present.len(),
-                            saved_live_len: self.live_keys.len(),
-                            saved_all_len: self.all.len(),
-                            saved_last_mod: self.last_modified,
-                            undo_vec_pos: self.cp_undo_vec.len(),
-                            prev_all_rebuilt: self.cp_all_rebuilt,
-                            max_sym: (#(self.#max_sym_fields,)*),
-                            saved_live_keys: None,
-                        });
-                    }
-                    #[allow(dead_code)]
-                    #[inline(never)]
-                    pub(crate) fn commit_checkpoint(&mut self) {
-                        self.cp_frames.pop();
-                        if self.cp_frames.is_empty() {
-                            self.cp_undo_vec.clear();
-                            self.cp_all_rebuilt = false;
-                        }
-                    }
-                    #[allow(dead_code, unused_variables)]
-                    #[cold]
-                    #[inline(never)]
-                    pub(crate) fn rollback(&mut self, _uf: &Unification) {
-                        let Some(runtime::UnaryRelCheckpointFrame {
-                            cp_ts,
-                            saved_present_len,
-                            saved_live_len,
-                            saved_all_len,
-                            saved_last_mod,
-                            undo_vec_pos,
-                            prev_all_rebuilt,
-                            max_sym: (#(#max_sym_fields,)*),
-                            saved_live_keys,
-                        }) = self.cp_frames.pop()
-                        else {
-                            return;
-                        };
-                        let touched = self.cp_undo_vec.len() > undo_vec_pos
-                            || self.all.len() != saved_all_len
-                            || self.cp_all_rebuilt;
-                        self.cp_undo_vec.rollback_into(&mut self.present, undo_vec_pos, saved_present_len);
-                        if let Some(saved_live) = saved_live_keys {
-                            self.live_keys = saved_live;
-                        } else if self.live_keys.len() > saved_live_len {
-                            self.live_keys.truncate(saved_live_len);
-                        }
-                        if self.cp_all_rebuilt {
-                            self.all.clear();
-                            for &x0 in &self.live_keys {
-                                let ts = self.present[x0.0 as usize];
-                                if ts.0 != 0 {
-                                    self.all.push((x0, ts,));
-                                }
+                            for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
+                                self.all.push((#(#all_cols,)* ts,));
                             }
                             runtime::sort_by_ts(&mut self.all);
                         } else if self.all.len() > saved_all_len {
@@ -1438,105 +1556,15 @@ pub(crate) fn codegen_std_table(cfg: &TableConfig<'_>) -> (TokenStream, TokenStr
                 },
                 quote! {
                     self.cp_frames.clear();
-                    self.cp_undo_vec.clear();
+                    self.cp_undo_map.clear();
                     self.cp_all_rebuilt = false;
                 },
                 quote! {
                     cp_frames: Vec::new(),
-                    cp_undo_vec: runtime::VecUndoLog::default(),
+                    cp_undo_map: runtime::MapUndoLog::default(),
                     cp_all_rebuilt: false,
                 },
-            )
-        }
-        PrimaryKind::HashMapRel { .. } => (
-            quote! {
-                #serde_skip
-                cp_frames: Vec<runtime::HashMapRelCheckpointFrame<(#(#max_sym_u32,)*)>>,
-                #serde_skip
-                cp_undo_map: runtime::MapUndoLog<(#(#col_ty,)*), TimeStamp>,
-                #serde_skip
-                cp_all_rebuilt: bool,
-            },
-            quote! {
-                #[allow(dead_code, unused_variables)]
-                #[inline(never)]
-                pub(crate) fn checkpoint(&mut self, cp_ts: TimeStamp) {
-                    self.cp_frames.push(runtime::HashMapRelCheckpointFrame {
-                        cp_ts,
-                        saved_all_len: self.all.len(),
-                        saved_last_mod: self.last_modified,
-                        undo_map_pos: self.cp_undo_map.len(),
-                        prev_all_rebuilt: self.cp_all_rebuilt,
-                        max_sym: (#(self.#max_sym_fields,)*),
-                    });
-                }
-                #[allow(dead_code)]
-                #[inline(never)]
-                pub(crate) fn commit_checkpoint(&mut self) {
-                    self.cp_frames.pop();
-                    if self.cp_frames.is_empty() {
-                        self.cp_undo_map.clear();
-                        self.cp_all_rebuilt = false;
-                    }
-                }
-                #[allow(dead_code, unused_variables)]
-                #[cold]
-                #[inline(never)]
-                pub(crate) fn rollback(&mut self, _uf: &Unification) {
-                    let Some(runtime::HashMapRelCheckpointFrame {
-                        cp_ts,
-                        saved_all_len,
-                        saved_last_mod,
-                        undo_map_pos,
-                        prev_all_rebuilt,
-                        max_sym: (#(#max_sym_fields,)*),
-                    }) = self.cp_frames.pop()
-                    else {
-                        return;
-                    };
-                    let touched = self.cp_undo_map.len() > undo_map_pos
-                        || self.all.len() != saved_all_len
-                        || self.cp_all_rebuilt;
-                    self.cp_undo_map.rollback_into(&mut self.primary_set, undo_map_pos);
-                    if self.cp_all_rebuilt {
-                        self.all.clear();
-                        for (&(#(#all_cols,)*), &ts) in self.primary_set.iter() {
-                            self.all.push((#(#all_cols,)* ts,));
-                        }
-                        runtime::sort_by_ts(&mut self.all);
-                    } else if self.all.len() > saved_all_len {
-                        self.all.truncate(saved_all_len);
-                    }
-                    self.cp_all_rebuilt = prev_all_rebuilt;
-                    self.last_modified = saved_last_mod;
-                    runtime::restore_new_at_ts_row(
-                        &self.all,
-                        &mut self.new,
-                        cp_ts,
-                        saved_last_mod,
-                    );
-                    #(self.#max_sym_fields = #max_sym_fields;)*
-                    #(#reset_num_uprooted_cp)*
-                    self.dirty = false;
-                    self.all_needs_rebuild = false;
-                    self.dirty_since_ts = TimeStamp(0);
-                    #clear_pending_deletes
-                    if touched {
-                        #(self.#secondary_field_idents.invalidate();)*
-                    }
-                }
-            },
-            quote! {
-                self.cp_frames.clear();
-                self.cp_undo_map.clear();
-                self.cp_all_rebuilt = false;
-            },
-            quote! {
-                cp_frames: Vec::new(),
-                cp_undo_map: runtime::MapUndoLog::default(),
-                cp_all_rebuilt: false,
-            },
-        ),
+            ),
         }
     } else {
         (quote! {}, quote! {}, quote! {}, quote! {})
@@ -1663,7 +1691,10 @@ fn codegen_serialize(
     let rel_ty = ident::rel_enode_ty(rel);
 
     let (entry_pat, skip_subsumed) = if can_subsume {
-        (quote! { (value, _timestamp, subsumed,) }, quote! { if subsumed { continue; } })
+        (
+            quote! { (value, _timestamp, subsumed,) },
+            quote! { if subsumed { continue; } },
+        )
     } else {
         (quote! { (value, _timestamp,) }, quote! {})
     };
@@ -1761,7 +1792,6 @@ fn codegen_serialize(
     }
 }
 
-
 fn codegen_update_dispatch(
     cfg: &TableConfig<'_>,
     primary: PrimaryKind<'_>,
@@ -1781,7 +1811,11 @@ fn codegen_update_dispatch(
     let theory = cfg.theory;
     let ctx_ty = &cfg.ctx_ty;
     let columns = rel.columns.enumerate().map(ident::column).collect_vec();
-    let cols_find = rel.columns.enumerate().map(|c| find_col_expr(rel, theory, c)).collect_vec();
+    let cols_find = rel
+        .columns
+        .enumerate()
+        .map(|c| find_col_expr(rel, theory, c))
+        .collect_vec();
     let reset_num_uprooted: TokenStream = rel
         .columns
         .iter()
@@ -1854,12 +1888,24 @@ fn codegen_update_dispatch(
     };
 
     let out = match primary {
-        PrimaryKind::UnaryFd { merge, val_is_symbolic, .. } => {
-            std_unary_fd::codegen_update(cfg, &uctx, merge, val_is_symbolic)
-        }
-        PrimaryKind::HashMapFd { primary_index, key_columns, value_columns, has_symbolic } => {
-            std_hashmap_fd::codegen_update(cfg, &uctx, primary_index, key_columns, value_columns, has_symbolic)
-        }
+        PrimaryKind::UnaryFd {
+            merge,
+            val_is_symbolic,
+            ..
+        } => std_unary_fd::codegen_update(cfg, &uctx, merge, val_is_symbolic),
+        PrimaryKind::HashMapFd {
+            primary_index,
+            key_columns,
+            value_columns,
+            has_symbolic,
+        } => std_hashmap_fd::codegen_update(
+            cfg,
+            &uctx,
+            primary_index,
+            key_columns,
+            value_columns,
+            has_symbolic,
+        ),
         PrimaryKind::UnaryRel { .. } => std_rel::codegen_unary_rel_update(cfg, &uctx),
         PrimaryKind::HashMapRel { has_symbolic, .. } => {
             std_rel::codegen_hashmap_rel_update(cfg, &uctx, has_symbolic)

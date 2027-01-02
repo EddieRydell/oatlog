@@ -127,7 +127,8 @@ impl<'a> TableConfig<'a> {
     }
 
     pub(crate) fn classify_primary(&self) -> PrimaryKind<'a> {
-        let is_symbolic = |c: ColumnId| self.theory.types[self.rel.columns[c]].kind == TypeKind::Symbolic;
+        let is_symbolic =
+            |c: ColumnId| self.theory.types[self.rel.columns[c]].kind == TypeKind::Symbolic;
         let is_slotted_col = |c: ColumnId| self.theory.types[self.rel.columns[c]].is_slotted();
         let is_unary_key = |c: ColumnId| {
             if self.is_slotted {
@@ -204,7 +205,12 @@ impl<'a> TableConfig<'a> {
 
     pub(crate) fn secondary_non_fds(
         &self,
-    ) -> Vec<(IndexId, &'a BTreeSet<ColumnId>, &'a BTreeSet<ColumnId>, &'a IndexInfo)> {
+    ) -> Vec<(
+        IndexId,
+        &'a BTreeSet<ColumnId>,
+        &'a BTreeSet<ColumnId>,
+        &'a IndexInfo,
+    )> {
         self.index_to_info
             .iter_enumerate()
             .filter_map(|(id, info)| match info {

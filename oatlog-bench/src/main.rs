@@ -47,7 +47,10 @@ fn record_timings() {
     }
     for (name, oatlog) in oatlog_bench::EXTENSION_BENCHMARKS {
         let (oatlog_time, enodes) = measure(oatlog);
-        println!("[`{name}` (extensions)], [{enodes}], [n/a], [{}], [n/a],", fmt(oatlog_time));
+        println!(
+            "[`{name}` (extensions)], [{enodes}], [n/a], [{}], [n/a],",
+            fmt(oatlog_time)
+        );
     }
     println!();
     println!("fixed_enodes={fixed_enodes:?}");

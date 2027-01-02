@@ -59,7 +59,10 @@ pub(crate) fn codegen_canonicalize(
     let ctx_arg_sole = &ctx.ctx_arg_sole;
     let ctx_local_bind = &ctx.ctx_local_bind;
 
-    let relation_ident: Vec<_> = table_rels.iter().map(|&(_, _, rel)| ident::rel_var(rel)).collect();
+    let relation_ident: Vec<_> = table_rels
+        .iter()
+        .map(|&(_, _, rel)| ident::rel_var(rel))
+        .collect();
 
     let types_used_in_global_variables = theory
         .global_variable_types
@@ -138,8 +141,10 @@ pub(crate) fn codegen_canonicalize(
 
         if *can_subsume {
             let s_field = ident::delta_subsume_field(rel);
-            subsume_raw_arms[w].push(quote! { #b => self.#rel_var.apply_subsumes_raw(&mut self.delta.#s_field), });
-            subsume_deferred_arms[w].push(quote! { #b => self.#rel_var.apply_subsumes_deferred(&mut self.uf), });
+            subsume_raw_arms[w]
+                .push(quote! { #b => self.#rel_var.apply_subsumes_raw(&mut self.delta.#s_field), });
+            subsume_deferred_arms[w]
+                .push(quote! { #b => self.#rel_var.apply_subsumes_deferred(&mut self.uf), });
         }
         if *can_delete {
             let d_field = ident::delta_delete_field(rel);
@@ -212,8 +217,10 @@ pub(crate) fn codegen_canonicalize(
     let dispatch_subsume_raw = emit_mask_dispatch(&format_ident!("__sm"), &subsume_raw_arms);
     let dispatch_update_begin = emit_mask_dispatch(&format_ident!("__im"), &update_begin_arms);
     let dispatch_update = emit_mask_dispatch(&format_ident!("__iter_mask"), &update_arms);
-    let dispatch_subsume_deferred =
-        emit_mask_dispatch(&format_ident!("__deferred_subsume_mask"), &subsume_deferred_arms);
+    let dispatch_subsume_deferred = emit_mask_dispatch(
+        &format_ident!("__deferred_subsume_mask"),
+        &subsume_deferred_arms,
+    );
     let dispatch_delete = emit_mask_dispatch(&format_ident!("__dm"), &delete_arms);
     let dispatch_finalize = emit_mask_dispatch(&format_ident!("__finalize_mask"), &finalize_arms);
     let dispatch_has_new = emit_mask_dispatch(&format_ident!("__finalize_mask"), &has_new_arms);
@@ -311,14 +318,37 @@ pub(crate) fn codegen_canonicalize(
             quote! { self.#fn_ident(#ctx_arg_sole); }
         }
     };
-    let inner_settle_body = quote! {
-        let mut __touched_mask = [0u64; #num_mask_words];
-        #(#seen_uprooted_inits)*
-        let mut any_deleted = false;
-        #settle_core
-        // eager e-class analyses
-        #call_analyses
-        #(#mark_analysis_targets)*
+    let any_analysis_modify = theory.analyses.iter().any(|a| a.modify_fn.is_some());
+    let inner_settle_body = if any_analysis_modify {
+        quote! {
+            let mut __touched_mask = [0u64; #num_mask_words];
+            #(#seen_uprooted_inits)*
+            let mut any_deleted = false;
+            for _ in 0..32 {
+                #settle_core
+                // eager e-class analyses (including `:modify` hooks)
+                #call_analyses
+                #(#mark_analysis_targets)*
+                let __more_delta = self.delta.insert_mask != [0u64; #num_mask_words]
+                    || self.delta.subsume_mask != [0u64; #num_mask_words]
+                    || self.delta.delete_mask != [0u64; #num_mask_words];
+                let mut __more_uproots = false;
+                #(#check_more_uproots_stmts)*
+                if !__more_delta && !__more_uproots {
+                    break;
+                }
+            }
+        }
+    } else {
+        quote! {
+            let mut __touched_mask = [0u64; #num_mask_words];
+            #(#seen_uprooted_inits)*
+            let mut any_deleted = false;
+            #settle_core
+            // eager e-class analyses
+            #call_analyses
+            #(#mark_analysis_targets)*
+        }
     };
 
     let confluent_steps: Vec<TokenStream> = theory

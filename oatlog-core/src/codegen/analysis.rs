@@ -47,6 +47,7 @@ pub(crate) fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
         let mut pending_inits = Vec::new();
         let mut pass1_hooks = Vec::new();
         let mut pass2_hooks = Vec::new();
+        let has_modify = analysis.modify_fn.is_some();
 
         for (h_idx, hook) in analysis.hooks.iter().enumerate() {
             let ctor_rel = theory.relations[hook.ctor_rel]
@@ -157,6 +158,9 @@ pub(crate) fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
             } else {
                 quote! { #out_ident }
             };
+            let push_modified_stmt = has_modify.then(|| {
+                quote! { __modified.push(#out_raw_expr); }
+            });
 
             let call = query::prim_call_expr(&make_fn, uf_arg, ctx_kind, &make_inputs);
 
@@ -195,6 +199,7 @@ pub(crate) fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
                 if __changed {
                     __pass1_progress = true;
                     #(self.#best_dirty_fields.push(#out_raw_expr);)*
+                    #push_modified_stmt
                 }
                 if __tightened {
                     self.#analysis_var.tightened_keys.push(#out_raw_expr);
@@ -238,6 +243,7 @@ pub(crate) fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
                     );
                     if __changed {
                         #(self.#best_dirty_fields.push(#out_raw_expr);)*
+                        #push_modified_stmt
                     }
                     if __tightened {
                         self.#analysis_var.tightened_keys.push(#out_raw_expr);
@@ -284,10 +290,13 @@ pub(crate) fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
             quote! { *__k = self.uf.#sort_uf.find(*__k); }
         };
         let pass2_block = if pass2_hooks.is_empty() {
-            if !best_dirty_fields.is_empty() {
+            if !best_dirty_fields.is_empty() || has_modify {
+                let mod_push = has_modify.then(|| quote! { __modified.push(__ck); });
                 quote! {
                     for __k in self.#analysis_var.tightened_keys.drain(..) {
-                        #(self.#best_dirty_fields.push(#canon_tightened_k);)*
+                        let __ck = #canon_tightened_k;
+                        #(self.#best_dirty_fields.push(__ck);)*
+                        #mod_push
                     }
                 }
             } else {
@@ -297,6 +306,9 @@ pub(crate) fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
             let record_best_stmt = quote! {
                 #(self.#best_dirty_fields.extend_from_slice(&__tightened);)*
             };
+            let record_mod_stmt = has_modify.then(|| {
+                quote! { __modified.extend_from_slice(&__tightened); }
+            });
             quote! {
                 let __tightened_contains = |keys: &[#sort_raw_ty], target: #sort_raw_ty| -> bool {
                     if keys.len() <= 8 {
@@ -316,14 +328,51 @@ pub(crate) fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
                     __tightened.sort_unstable();
                     __tightened.dedup();
                     #record_best_stmt
+                    #record_mod_stmt
                     #(#pass2_hooks)*
                 }
                 self.#analysis_var.tightened_keys.clear();
             }
         };
 
+        let modify_init = has_modify.then(|| {
+            quote! { let mut __modified: Vec<#sort_raw_ty> = Vec::new(); }
+        });
+        let modify_block = analysis.modify_fn.map(|modify_fn_str| {
+            let modify_fn_tok: TokenStream = modify_fn_str
+                .parse()
+                .expect("valid analysis :modify fn path");
+            let eclass_expr = if sort_is_slotted {
+                quote! { runtime::Applied::new(__k, self.uf.#sort_uf.live_slots(__k)) }
+            } else {
+                quote! { __k }
+            };
+            let call_stmt = if theory.context_ty.is_some() {
+                quote! { #modify_fn_tok(self, __eclass, __data, ctx); }
+            } else {
+                quote! { #modify_fn_tok(self, __eclass, __data); }
+            };
+            quote! {
+                if !__modified.is_empty() {
+                    for __k in &mut __modified {
+                        #canon_tightened_ref
+                    }
+                    __modified.sort_unstable();
+                    __modified.dedup();
+                    for __k in __modified {
+                        let __k = #canon_tightened_k;
+                        if let Some(__data) = self.#analysis_var.get_analysis(__k) {
+                            let __eclass = #eclass_expr;
+                            #call_stmt
+                        }
+                    }
+                }
+            }
+        });
+
         blocks.extend(quote! {
             {
+                #modify_init
                 #(#pending_inits)*
                 loop {
                     let mut __pass1_progress = false;
@@ -334,6 +383,7 @@ pub(crate) fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
                     }
                 }
                 #pass2_block
+                #modify_block
             }
         });
     }
@@ -346,4 +396,3 @@ pub(crate) fn codegen_analysis_propagate(theory: &Theory) -> TokenStream {
 
     blocks
 }
-

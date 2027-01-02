@@ -600,7 +600,8 @@ oatlog::compile_egraph_relaxed!(
 
     #[test]
     fn extracts_single_line_include_and_raw_string() {
-        let single = r#"oatlog::compile_egraph_strict!(((include "oatlog-bench/input/math.egg")));"#;
+        let single =
+            r#"oatlog::compile_egraph_strict!(((include "oatlog-bench/input/math.egg")));"#;
         assert_eq!(
             extract_egglog_from_rust(single),
             r#"(include "oatlog-bench/input/math.egg")"#
@@ -610,4 +611,3 @@ oatlog::compile_egraph_relaxed!(
         assert_eq!(extract_egglog_from_rust(raw), "(datatype D (D0))");
     }
 }
-

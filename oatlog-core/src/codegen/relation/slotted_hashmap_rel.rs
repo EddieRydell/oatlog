@@ -2,8 +2,7 @@ use crate::{
     codegen::{
         ident,
         relation::{
-            TableConfig, codegen_relation_trait_impl,
-            secondary::codegen_normalize_keys_fn,
+            TableConfig, codegen_relation_trait_impl, secondary::codegen_normalize_keys_fn,
             slotted_common::SlottedShared,
         },
     },
@@ -16,20 +15,57 @@ use quote::{format_ident, quote};
 use std::collections::BTreeSet;
 
 #[allow(unused_variables)]
-pub(crate) fn codegen(
-    cfg: &TableConfig<'_>,
-    primary_index: IndexId,
-) -> (TokenStream, TokenStream) {
-    let TableConfig { rel, theory, index_to_info, can_delete, is_aggregate_target, commutative, bound_slots, rel_ty, cost, ctx_ty, col_ty, all_cols, .. } = cfg;
-    let (can_delete, is_aggregate_target, commutative, cost) = (*can_delete, *is_aggregate_target, *commutative, *cost);
+pub(crate) fn codegen(cfg: &TableConfig<'_>, primary_index: IndexId) -> (TokenStream, TokenStream) {
+    let TableConfig {
+        rel,
+        theory,
+        index_to_info,
+        can_delete,
+        is_aggregate_target,
+        commutative,
+        bound_slots,
+        rel_ty,
+        cost,
+        ctx_ty,
+        col_ty,
+        all_cols,
+        ..
+    } = cfg;
+    let (can_delete, is_aggregate_target, commutative, cost) =
+        (*can_delete, *is_aggregate_target, *commutative, *cost);
     let emit_cp = theory.features.checkpoints;
     let sh = SlottedShared::new(cfg);
-    let SlottedShared { serde_attr, serde_skip, serde_map, secondary_fields, secondary_field_idents, secondary_deferred_fns, secondary_catchup_fns, secondary_apply_diff_fns, secondary_query_methods, secondary_deferred_methods, uf_num_uprooted_at_latest_retain, max_sym_fields, max_sym_u32, reset_num_uprooted, aux, agg_src_reset, agg_src_mark, .. } = &sh;
-    let crate::codegen::relation::CommonAuxFields { aggregate_source_field, clear_aggregate_source, clone_aggregate_source, aggregate_source_method, set_agg_changed, .. } = aux;
+    let SlottedShared {
+        serde_attr,
+        serde_skip,
+        serde_map,
+        secondary_fields,
+        secondary_field_idents,
+        secondary_deferred_fns,
+        secondary_catchup_fns,
+        secondary_apply_diff_fns,
+        secondary_query_methods,
+        secondary_deferred_methods,
+        uf_num_uprooted_at_latest_retain,
+        max_sym_fields,
+        max_sym_u32,
+        reset_num_uprooted,
+        aux,
+        agg_src_reset,
+        agg_src_mark,
+        ..
+    } = &sh;
+    let crate::codegen::relation::CommonAuxFields {
+        aggregate_source_field,
+        clear_aggregate_source,
+        clone_aggregate_source,
+        aggregate_source_method,
+        set_agg_changed,
+        ..
+    } = aux;
     let bump_sym = |c: ColumnId, expr: TokenStream| SlottedShared::bump_sym(cfg, c, expr);
     let all_col_set: BTreeSet<ColumnId> = rel.columns.enumerate().collect();
-    let normalize_fn =
-        codegen_normalize_keys_fn(rel, theory, &all_col_set, bound_slots, false);
+    let normalize_fn = codegen_normalize_keys_fn(rel, theory, &all_col_set, bound_slots, false);
     let p_info = &index_to_info[primary_index];
     let iter_all_ident = ident::index(ident::Q::IterAll, p_info);
     let iter_old_ident = ident::index(ident::Q::IterOld, p_info);

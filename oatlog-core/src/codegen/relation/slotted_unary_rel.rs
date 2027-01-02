@@ -10,16 +10,48 @@ use quote::{format_ident, quote};
 use std::collections::BTreeSet;
 
 #[allow(unused_variables)]
-pub(crate) fn codegen(
-    cfg: &TableConfig<'_>,
-    primary_index: IndexId,
-) -> (TokenStream, TokenStream) {
-    let TableConfig { rel, theory, index_to_info, can_delete, is_aggregate_target, rel_ty, cost, ctx_ty, .. } = cfg;
+pub(crate) fn codegen(cfg: &TableConfig<'_>, primary_index: IndexId) -> (TokenStream, TokenStream) {
+    let TableConfig {
+        rel,
+        theory,
+        index_to_info,
+        can_delete,
+        is_aggregate_target,
+        rel_ty,
+        cost,
+        ctx_ty,
+        ..
+    } = cfg;
     let (can_delete, is_aggregate_target, cost) = (*can_delete, *is_aggregate_target, *cost);
     let emit_cp = theory.features.checkpoints;
     let sh = SlottedShared::new(cfg);
-    let SlottedShared { serde_attr, serde_skip, secondary_fields, secondary_field_idents, secondary_deferred_fns, secondary_catchup_fns, secondary_apply_diff_fns, secondary_query_methods, secondary_deferred_methods, uf_num_uprooted_at_latest_retain, max_sym_fields, max_sym_u32, reset_num_uprooted, aux, agg_src_reset, agg_src_mark, .. } = &sh;
-    let crate::codegen::relation::CommonAuxFields { aggregate_source_field, clear_aggregate_source, clone_aggregate_source, aggregate_source_method, set_agg_changed, .. } = aux;
+    let SlottedShared {
+        serde_attr,
+        serde_skip,
+        secondary_fields,
+        secondary_field_idents,
+        secondary_deferred_fns,
+        secondary_catchup_fns,
+        secondary_apply_diff_fns,
+        secondary_query_methods,
+        secondary_deferred_methods,
+        uf_num_uprooted_at_latest_retain,
+        max_sym_fields,
+        max_sym_u32,
+        reset_num_uprooted,
+        aux,
+        agg_src_reset,
+        agg_src_mark,
+        ..
+    } = &sh;
+    let crate::codegen::relation::CommonAuxFields {
+        aggregate_source_field,
+        clear_aggregate_source,
+        clone_aggregate_source,
+        aggregate_source_method,
+        set_agg_changed,
+        ..
+    } = aux;
     let bump_raw_sym = |c: ColumnId, expr: TokenStream| SlottedShared::bump_raw_sym(cfg, c, expr);
     let k_type = &theory.types[rel.columns[ColumnId(0)]];
     let k_raw_ty = ident::type_raw_ty(k_type);

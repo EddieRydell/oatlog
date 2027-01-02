@@ -17,12 +17,73 @@ pub(crate) fn codegen(
     merge: &MergeTy,
     val_is_symbolic: bool,
 ) -> (TokenStream, TokenStream) {
-    let TableConfig { rel, theory, index_to_info, can_subsume, can_delete, is_analysis_target, is_analysis_source, is_aggregate_target, rel_ty, cost, ctx_ty, col_ty, all_cols, .. } = cfg;
-    let (can_subsume, can_delete, is_analysis_target, is_analysis_source, is_aggregate_target, cost) = (*can_subsume, *can_delete, *is_analysis_target, *is_analysis_source, *is_aggregate_target, *cost);
+    let TableConfig {
+        rel,
+        theory,
+        index_to_info,
+        can_subsume,
+        can_delete,
+        is_analysis_target,
+        is_analysis_source,
+        is_aggregate_target,
+        rel_ty,
+        cost,
+        ctx_ty,
+        col_ty,
+        all_cols,
+        ..
+    } = cfg;
+    let (
+        can_subsume,
+        can_delete,
+        is_analysis_target,
+        is_analysis_source,
+        is_aggregate_target,
+        cost,
+    ) = (
+        *can_subsume,
+        *can_delete,
+        *is_analysis_target,
+        *is_analysis_source,
+        *is_aggregate_target,
+        *cost,
+    );
     let emit_cp = theory.features.checkpoints;
     let sh = SlottedShared::new(cfg);
-    let SlottedShared { serde_attr, serde_skip, secondary_fields, secondary_field_idents, secondary_deferred_fns, secondary_catchup_fns, secondary_apply_diff_fns, secondary_query_methods, secondary_deferred_methods, uf_num_uprooted_at_latest_retain, max_sym_fields, max_sym_u32, no_fresh_uprooted, update_num_uprooted, reset_num_uprooted, aux, agg_src_reset, agg_src_mark, .. } = &sh;
-    let crate::codegen::relation::CommonAuxFields { analysis_target_field, clear_analysis_target, clone_analysis_target, analysis_source_field, clear_analysis_source, clone_analysis_source, aggregate_source_field, clear_aggregate_source, clone_aggregate_source, aggregate_source_method, set_agg_changed } = aux;
+    let SlottedShared {
+        serde_attr,
+        serde_skip,
+        secondary_fields,
+        secondary_field_idents,
+        secondary_deferred_fns,
+        secondary_catchup_fns,
+        secondary_apply_diff_fns,
+        secondary_query_methods,
+        secondary_deferred_methods,
+        uf_num_uprooted_at_latest_retain,
+        max_sym_fields,
+        max_sym_u32,
+        no_fresh_uprooted,
+        update_num_uprooted,
+        reset_num_uprooted,
+        aux,
+        agg_src_reset,
+        agg_src_mark,
+        ..
+    } = &sh;
+    let crate::codegen::relation::CommonAuxFields {
+        analysis_target_field,
+        clear_analysis_target,
+        clone_analysis_target,
+        analysis_source_field,
+        clear_analysis_source,
+        clone_analysis_source,
+        aggregate_source_field,
+        clear_aggregate_source,
+        clone_aggregate_source,
+        aggregate_source_method,
+        set_agg_changed,
+    } = aux;
     let bump_sym = |c: ColumnId, expr: TokenStream| SlottedShared::bump_sym(cfg, c, expr);
     let bump_raw_sym = |c: ColumnId, expr: TokenStream| SlottedShared::bump_raw_sym(cfg, c, expr);
     let k_type = &theory.types[rel.columns[ColumnId(0)]];
@@ -43,13 +104,8 @@ pub(crate) fn codegen(
     } else {
         quote! { x1 }
     };
-    let merge_stmt = crate::codegen::relation::codegen_merge_stmt_inner(
-        rel,
-        theory,
-        ColumnId(1),
-        merge,
-        None,
-    );
+    let merge_stmt =
+        crate::codegen::relation::codegen_merge_stmt_inner(rel, theory, ColumnId(1), merge, None);
 
     let push_tightened_on_merge = if is_analysis_target {
         quote! { self.tightened_keys.push(k); }

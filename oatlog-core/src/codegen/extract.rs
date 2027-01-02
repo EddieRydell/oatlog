@@ -372,7 +372,6 @@ pub(crate) fn codegen_extract(theory: &Theory) -> (TokenStream, TokenStream) {
     )
 }
 
-
 pub(crate) fn codegen_typed_api(theory: &Theory) -> TokenStream {
     use crate::lir::MergeTy;
     const RESERVED_GET_NAMES: &[&str] = &[
@@ -536,4 +535,3 @@ pub(crate) fn codegen_typed_api(theory: &Theory) -> TokenStream {
 
     methods
 }
-

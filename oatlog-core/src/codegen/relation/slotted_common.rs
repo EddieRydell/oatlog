@@ -163,11 +163,7 @@ impl SlottedShared {
         }
     }
 
-    pub(crate) fn bump_sym(
-        cfg: &TableConfig<'_>,
-        c: ColumnId,
-        expr: TokenStream,
-    ) -> TokenStream {
+    pub(crate) fn bump_sym(cfg: &TableConfig<'_>, c: ColumnId, expr: TokenStream) -> TokenStream {
         let type_ = &cfg.theory.types[cfg.rel.columns[c]];
         match type_.kind {
             TypeKind::Slotted => {

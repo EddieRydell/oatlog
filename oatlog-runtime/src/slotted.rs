@@ -1016,8 +1016,8 @@ impl StabilizerLevel {
         let mut gen_path = Vec::new();
         let mut cur = pt;
         while cur != self.base {
-            let (prev, g_idx) = self.schreier_prev[cur as usize]
-                .expect("coset_rep called for point outside orbit");
+            let (prev, g_idx) =
+                self.schreier_prev[cur as usize].expect("coset_rep called for point outside orbit");
             gen_path.push(g_idx as usize);
             cur = prev;
         }
@@ -2689,25 +2689,64 @@ mod tests {
         let x: Vec<Slot> = (10..15).map(Slot).collect();
 
         // Generate S_5 on c1 via self-unions: (0 1) and (0 1 2 3 4).
-        let id_map = arena.intern_sorted(&[(s[0], x[0]), (s[1], x[1]), (s[2], x[2]), (s[3], x[3]), (s[4], x[4])]);
-        let swap01 = arena.intern_sorted(&[(s[0], x[1]), (s[1], x[0]), (s[2], x[2]), (s[3], x[3]), (s[4], x[4])]);
-        let cyc5 = arena.intern_sorted(&[(s[0], x[1]), (s[1], x[2]), (s[2], x[3]), (s[3], x[4]), (s[4], x[0])]);
+        let id_map = arena.intern_sorted(&[
+            (s[0], x[0]),
+            (s[1], x[1]),
+            (s[2], x[2]),
+            (s[3], x[3]),
+            (s[4], x[4]),
+        ]);
+        let swap01 = arena.intern_sorted(&[
+            (s[0], x[1]),
+            (s[1], x[0]),
+            (s[2], x[2]),
+            (s[3], x[3]),
+            (s[4], x[4]),
+        ]);
+        let cyc5 = arena.intern_sorted(&[
+            (s[0], x[1]),
+            (s[1], x[2]),
+            (s[2], x[3]),
+            (s[3], x[4]),
+            (s[4], x[0]),
+        ]);
 
-        uf.union_applied(&mut arena, Applied::new(c1, id_map), Applied::new(c1, swap01));
+        uf.union_applied(
+            &mut arena,
+            Applied::new(c1, id_map),
+            Applied::new(c1, swap01),
+        );
         uf.union_applied(&mut arena, Applied::new(c1, id_map), Applied::new(c1, cyc5));
         assert_eq!(uf.symmetry_order(c1), 120);
         assert_eq!(uf.symmetry_order(c0), 1);
 
         // Any permutation of x[0..5] must canonicalize to the sorted ascending map!
-        let rev_map = arena.intern_sorted(&[(s[0], x[4]), (s[1], x[3]), (s[2], x[2]), (s[3], x[1]), (s[4], x[0])]);
-        assert!(uf.are_equal_applied(&mut arena, Applied::new(c1, id_map), Applied::new(c1, rev_map)));
-        assert_eq!(uf.find_applied(&mut arena, Applied::new(c1, rev_map)), Applied::new(c1, id_map));
+        let rev_map = arena.intern_sorted(&[
+            (s[0], x[4]),
+            (s[1], x[3]),
+            (s[2], x[2]),
+            (s[3], x[1]),
+            (s[4], x[0]),
+        ]);
+        assert!(uf.are_equal_applied(
+            &mut arena,
+            Applied::new(c1, id_map),
+            Applied::new(c1, rev_map)
+        ));
+        assert_eq!(
+            uf.find_applied(&mut arena, Applied::new(c1, rev_map)),
+            Applied::new(c1, id_map)
+        );
         assert!(uf.is_canonical_applied(&arena, Applied::new(c1, id_map)));
         assert!(!uf.is_canonical_applied(&arena, Applied::new(c1, rev_map)));
 
         // Cross-class union merges c1 (child with S_5) into c0 (root with trivial group),
         // conjugating S_5 generators onto c0!
-        uf.union_applied(&mut arena, Applied::new(c0, rev_map), Applied::new(c1, id_map));
+        uf.union_applied(
+            &mut arena,
+            Applied::new(c0, rev_map),
+            Applied::new(c1, id_map),
+        );
         let root = uf.find_root_imm(c1);
         assert_eq!(root, c0);
         assert_eq!(uf.symmetry_order(root), 120);
@@ -2734,13 +2773,19 @@ mod tests {
         let g4 = uf.add_eclass(&mut arena, 4);
         let m4 = arena.intern_sorted(&[(s[0], x[0]), (s[1], x[1]), (s[2], x[2]), (s[3], x[3])]);
         uf.union_applied(&mut arena, Applied::new(root, id_map), Applied::new(g4, m4));
-        assert_eq!(uf.find_applied(&mut arena, Applied::new(root, id_map)).map, SlotMapId::EMPTY);
+        assert_eq!(
+            uf.find_applied(&mut arena, Applied::new(root, id_map)).map,
+            SlotMapId::EMPTY
+        );
         assert_eq!(uf.symmetry_order(uf.find_root_imm(root)), 1);
 
         // Rollback restores S_5 cleanly!
         uf.rollback();
         assert_eq!(uf.symmetry_order(root), 120);
-        assert_eq!(uf.find_applied(&mut arena, Applied::new(root, rev_map)), Applied::new(root, id_map));
+        assert_eq!(
+            uf.find_applied(&mut arena, Applied::new(root, rev_map)),
+            Applied::new(root, id_map)
+        );
     }
 
     #[test]
@@ -2754,7 +2799,10 @@ mod tests {
         let s_tmp2 = arena.fresh_slot();
         assert!(s_tmp2.0 > s_tmp1.0);
         let tmp_map = arena.intern_sorted(&[(Slot(0), Slot(99)), (Slot(1), Slot(100))]);
-        assert_eq!(arena.get(tmp_map), &[(Slot(0), Slot(99)), (Slot(1), Slot(100))]);
+        assert_eq!(
+            arena.get(tmp_map),
+            &[(Slot(0), Slot(99)), (Slot(1), Slot(100))]
+        );
 
         arena.rewind(mark);
         assert_eq!(arena.mark(), mark);
@@ -2765,6 +2813,9 @@ mod tests {
         // Re-interning the rewound map works cleanly without stale hash-table hits.
         let re_interned = arena.intern_sorted(&[(Slot(0), Slot(99)), (Slot(1), Slot(100))]);
         assert_eq!(re_interned, tmp_map);
-        assert_eq!(arena.get(re_interned), &[(Slot(0), Slot(99)), (Slot(1), Slot(100))]);
+        assert_eq!(
+            arena.get(re_interned),
+            &[(Slot(0), Slot(99)), (Slot(1), Slot(100))]
+        );
     }
 }

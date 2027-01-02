@@ -121,21 +121,29 @@ pub fn aggregate_sum_f64<G: Ord>(rows: impl IntoIterator<Item = (G, OrdF64)>) ->
 /// Minimum value per group key `G`.
 #[inline(never)]
 pub fn aggregate_min<G: Ord, V: Ord>(rows: impl IntoIterator<Item = (G, V)>) -> Vec<(G, V)> {
-    aggregate_scalar(rows, |v| v, |acc, v| {
-        if v < *acc {
-            *acc = v;
-        }
-    })
+    aggregate_scalar(
+        rows,
+        |v| v,
+        |acc, v| {
+            if v < *acc {
+                *acc = v;
+            }
+        },
+    )
 }
 
 /// Maximum value per group key `G`.
 #[inline(never)]
 pub fn aggregate_max<G: Ord, V: Ord>(rows: impl IntoIterator<Item = (G, V)>) -> Vec<(G, V)> {
-    aggregate_scalar(rows, |v| v, |acc, v| {
-        if v > *acc {
-            *acc = v;
-        }
-    })
+    aggregate_scalar(
+        rows,
+        |v| v,
+        |acc, v| {
+            if v > *acc {
+                *acc = v;
+            }
+        },
+    )
 }
 
 /// Group `(group_key, score, item)` rows by `G`, filter out rows whose `score_i64(&score)` is
@@ -214,11 +222,7 @@ mod tests {
             vec![(1, 25), (2, -5)]
         );
         assert_eq!(
-            aggregate_sum_f64([
-                (1_u32, OrdF64(1.5)),
-                (1, OrdF64(2.25)),
-                (2, OrdF64(-0.5)),
-            ]),
+            aggregate_sum_f64([(1_u32, OrdF64(1.5)), (1, OrdF64(2.25)), (2, OrdF64(-0.5)),]),
             vec![(1, OrdF64(3.75)), (2, OrdF64(-0.5))]
         );
         assert_eq!(

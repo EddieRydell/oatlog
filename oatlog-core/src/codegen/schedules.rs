@@ -410,4 +410,3 @@ pub(crate) fn codegen_globals_and_initial(
 
     (global_variable_fields, assigned_indices, theory_initial)
 }
-

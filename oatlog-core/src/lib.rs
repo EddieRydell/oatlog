@@ -317,7 +317,9 @@ struct Configuration {
 
 enum CompileError {
     #[allow(unused)]
-    Panic { message: String },
+    Panic {
+        message: String,
+    },
     Err(frontend::span::MError),
 }
 
